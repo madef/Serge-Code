@@ -22,13 +22,36 @@ pub struct Skill {
     pub user_invocable: bool,
 }
 
-const BUILT_IN: &[&str] = &[
-    include_str!("../skills/review-diff/SKILL.md"),
-    include_str!("../skills/write-tests/SKILL.md"),
-    include_str!("../skills/fix-failing-tests/SKILL.md"),
-    include_str!("../skills/commit/SKILL.md"),
-    include_str!("../skills/explain-code/SKILL.md"),
+/// Skills shipped inside the program: each a folder name and its files.
+const BUILT_IN: &[(&str, &[(&str, &str)])] = &[
+    ("review-diff", &[("SKILL.md", include_str!("../skills/review-diff/SKILL.md"))]),
+    ("write-tests", &[("SKILL.md", include_str!("../skills/write-tests/SKILL.md"))]),
+    ("fix-failing-tests", &[("SKILL.md", include_str!("../skills/fix-failing-tests/SKILL.md"))]),
+    ("commit", &[("SKILL.md", include_str!("../skills/commit/SKILL.md"))]),
+    ("explain-code", &[("SKILL.md", include_str!("../skills/explain-code/SKILL.md"))]),
+    (
+        "browser-check",
+        &[("SKILL.md", include_str!("../skills/browser-check/SKILL.md")), ("scripts/layout.js", include_str!("../skills/browser-check/scripts/layout.js"))],
+    ),
 ];
+
+/// Writes a built-in skill to disk when it has files besides its
+/// instructions, so that a model can read and run them. Returns its folder.
+fn unpack(data_dir: &Path, name: &str, files: &[(&str, &str)]) -> Option<PathBuf> {
+    if files.len() < 2 {
+        return None;
+    }
+    let folder = data_dir.join("skills").join(name);
+    for (path, content) in files {
+        let target = folder.join(path);
+        if std::fs::read_to_string(&target).map(|existing| existing == *content).unwrap_or(false) {
+            continue;
+        }
+        std::fs::create_dir_all(target.parent()?).ok()?;
+        std::fs::write(&target, content).ok()?;
+    }
+    folder.canonicalize().ok()
+}
 
 fn unquote(value: &str) -> String {
     let value = value.trim();
@@ -137,7 +160,7 @@ fn scan(dir: &Path, origin: &'static str, found: &mut Vec<Skill>) {
 
 /// Every skill a session can use. A project's skills win over the user's,
 /// which win over the built-in ones. Claude's folders are read as they are.
-pub fn discover(cwd: &Path, config_dir: &Path) -> Vec<Skill> {
+pub fn discover(cwd: &Path, config_dir: &Path, data_dir: &Path) -> Vec<Skill> {
     let mut found = Vec::new();
     scan(&cwd.join(".serge-code/skills"), "project", &mut found);
     scan(&cwd.join(".claude/skills"), "project", &mut found);
@@ -145,11 +168,13 @@ pub fn discover(cwd: &Path, config_dir: &Path) -> Vec<Skill> {
     if let Some(home) = dirs::home_dir() {
         scan(&home.join(".claude/skills"), "user", &mut found);
     }
-    for text in BUILT_IN {
-        if let Some(skill) = parse(text, None, "built-in") {
-            if !found.iter().any(|s| s.name == skill.name) {
-                found.push(skill);
-            }
+    for (name, files) in BUILT_IN {
+        if found.iter().any(|s| s.name == *name) {
+            continue;
+        }
+        let folder = unpack(data_dir, name, files);
+        if let Some(skill) = parse(files[0].1, folder.as_deref(), "built-in") {
+            found.push(skill);
         }
     }
     found
@@ -244,11 +269,15 @@ mod tests {
     #[test]
     fn built_in_skills_are_all_valid() {
         let dir = tempfile::tempdir().unwrap();
-        let skills = discover(dir.path(), dir.path());
-        for name in ["review-diff", "write-tests", "fix-failing-tests", "commit", "explain-code"] {
+        let skills = discover(dir.path(), dir.path(), dir.path());
+        for name in ["review-diff", "write-tests", "fix-failing-tests", "commit", "explain-code", "browser-check"] {
             let skill = skills.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name} is missing"));
             assert!(skill.description.len() > 40 && skill.body.len() > 200);
         }
+        // A built-in skill with a script is unpacked, so that the script can be run.
+        let browser = skills.iter().find(|s| s.name == "browser-check").unwrap();
+        assert!(browser.dir.as_ref().unwrap().join("scripts/layout.js").is_file());
+        assert!(load(browser).contains("- scripts/layout.js"));
     }
 
     #[test]
@@ -258,7 +287,7 @@ mod tests {
         std::fs::create_dir_all(folder.join("scripts")).unwrap();
         std::fs::write(folder.join("SKILL.md"), "---\nname: commit\ndescription: Our way to commit.\n---\nUse scripts/check.sh first.").unwrap();
         std::fs::write(folder.join("scripts/check.sh"), "#!/bin/sh\n").unwrap();
-        let skills = discover(dir.path(), &dir.path().join("config"));
+        let skills = discover(dir.path(), &dir.path().join("config"), &dir.path().join("data"));
         let commit = skills.iter().find(|s| s.name == "commit").unwrap();
         assert_eq!(commit.origin, "project");
         assert!(load(commit).contains("- scripts/check.sh"));

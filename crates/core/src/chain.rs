@@ -703,7 +703,7 @@ mod tests {
         let plan = r#"{"tasks":[{"title":"Commit","brief":"Commit the change.","skills":["commit"]}]}"#;
         let provider = Arc::new(Scripted::new(vec![call("l1", "delegate", plan), say("Nothing to commit."), say("Nothing was changed.")]));
         let mut chain = chain(dir.path(), provider.clone(), Access::Full);
-        chain.tools.skills = Arc::new(skills::discover(dir.path(), dir.path()));
+        chain.tools.skills = Arc::new(skills::discover(dir.path(), dir.path(), dir.path()));
         let mut history = vec![Message::User { content: "Commit".into() }];
         run_chain(&chain, &mut history, &Recorder::default()).await;
         let requests = provider.requests.lock().unwrap();

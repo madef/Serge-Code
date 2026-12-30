@@ -230,7 +230,7 @@ impl Session {
                 }
             };
             let roots = config.allowed_roots();
-            let found = Arc::new(skills::discover(&inner.cwd, &self.shared.paths.config_dir));
+            let found = Arc::new(skills::discover(&inner.cwd, &self.shared.paths.config_dir, &self.shared.paths.data_dir));
             let tools = ToolContext {
                 cwd: inner.cwd.clone(),
                 roots: roots.clone(),

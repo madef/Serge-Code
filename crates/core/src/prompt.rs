@@ -125,7 +125,7 @@ fn environment() -> &'static str {
     static FOUND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     FOUND.get_or_init(|| {
         const COMMANDS: &[&str] = &[
-            "git", "make", "python3", "python", "pytest", "node", "npm", "pnpm", "yarn", "bun", "deno", "php", "composer", "cargo", "go", "java", "mvn", "gradle", "ruby", "docker",
+            "git", "make", "python3", "python", "pytest", "node", "npm", "pnpm", "yarn", "bun", "deno", "php", "composer", "cargo", "go", "java", "mvn", "gradle", "ruby", "docker", "playwright-cli",
         ];
         let path = std::env::var_os("PATH").unwrap_or_default();
         let exists = |name: &str| std::env::split_paths(&path).any(|dir| dir.join(name).is_file());

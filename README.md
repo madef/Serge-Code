@@ -9,9 +9,9 @@ own checks.
 travailler une équipe de modèles payés au jeton. L'interface est en français
 et en anglais.*
 
-**Status: early.** The service, the sessions, the tools, the team of models and
-skills work with Mistral. The browser, encrypted remote access and the
-follow-up site are being built.
+**Status: early.** The service, the sessions, the tools, the team of models,
+skills and the browser work with Mistral. Encrypted remote access, the
+follow-up site and other providers are being built.
 
 ## What works
 
@@ -26,9 +26,17 @@ follow-up site are being built.
   a `SKILL.md`. Serge Code reads `.claude/skills/` and `~/.claude/skills/` as
   they are, plus `.serge-code/skills/` and `~/.config/serge-code/skills/`, and
   ships a few of its own (`review-diff`, `write-tests`, `fix-failing-tests`,
-  `commit`, `explain-code`). Models see names and descriptions and load a
+  `commit`, `explain-code`, `browser-check`). Models see names and descriptions and load a
   skill when a task calls for it; the lead names the skills a developer must
   follow; `/skill-name` starts one by hand.
+- **A real browser.** The built-in skill `browser-check` drives
+  [`playwright-cli`](https://github.com/microsoft/playwright-cli) from the
+  shell: open the application, click, read the console. A text snapshot does
+  not show margins or overlaps, so the skill comes with a script that
+  measures the page at phone, tablet and desktop widths and reports texts
+  that overlap, content wider than the window and cut text. It needs
+  `npm install -g @playwright/cli@latest` and a browser
+  (`playwright-cli install-browser chromium --with-deps`).
 - One **service** owns every session; a terminal is only a view. Work goes on
   when the terminal is closed, and several terminals on one session show the
   same thing, because each replays the session's numbered journal.

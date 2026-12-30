@@ -162,7 +162,7 @@ impl Service {
                 Ok(json!({"sessions": infos}))
             }
             RequestBody::ListSkills { cwd } => {
-                let skills: Vec<Value> = crate::skills::discover(&cwd, &self.shared.paths.config_dir)
+                let skills: Vec<Value> = crate::skills::discover(&cwd, &self.shared.paths.config_dir, &self.shared.paths.data_dir)
                     .iter()
                     .filter(|s| s.user_invocable)
                     .map(|s| json!({"name": s.name, "description": s.description, "origin": s.origin}))

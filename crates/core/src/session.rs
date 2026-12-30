@@ -33,6 +33,8 @@ pub struct Session {
     shared: Arc<Shared>,
     inner: Mutex<Inner>,
     live: broadcast::Sender<ServerMessage>,
+    /// Raised while the session is in plan mode: see `ToolContext::frozen`.
+    frozen: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A message waiting for the work to start.
@@ -95,7 +97,8 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
 
 impl Session {
     fn build(shared: Arc<Shared>, id: String, dir: PathBuf, inner: Inner) -> Arc<Self> {
-        Arc::new(Self { id, dir, shared, inner: Mutex::new(inner), live: broadcast::channel(1024).0 })
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(inner.mode == Mode::Plan));
+        Arc::new(Self { id, dir, shared, inner: Mutex::new(inner), live: broadcast::channel(1024).0, frozen })
     }
 
     pub fn create(shared: Arc<Shared>, id: String, cwd: PathBuf, mode: Mode) -> Result<Arc<Self>> {
@@ -264,6 +267,9 @@ impl Session {
         let mut inner = self.inner.lock().unwrap();
         if inner.mode != mode {
             inner.mode = mode;
+            // A turn under way stops writing the moment plan mode is chosen,
+            // and may write again if automatic comes back before it ends.
+            self.frozen.store(mode == Mode::Plan, std::sync::atomic::Ordering::SeqCst);
             self.emit_locked(&mut inner, EventKind::ModeChanged { mode });
         }
     }
@@ -358,7 +364,7 @@ impl Session {
                     None => PathBuf::from(w),
                 })
                 .collect();
-            writable.extend([PathBuf::from("/tmp"), PathBuf::from("/dev"), self.shared.paths.worktrees_dir()]);
+            writable.extend([PathBuf::from("/tmp"), PathBuf::from("/dev"), self.shared.paths.worktrees_dir().join(&self.id)]);
             crate::tools::Sandbox { program: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("serge-code")), writable }
         })
     }
@@ -468,9 +474,16 @@ impl Session {
                     return false;
                 }
             };
+            // The folder may have been deleted or moved since the session began.
+            if !inner.cwd.is_dir() {
+                let message = format!("the folder of this session no longer exists: {}", inner.cwd.display());
+                self.emit_locked(&mut inner, EventKind::Error { message });
+                return false;
+            }
             let mut roots = config.allowed_roots();
-            // Worktrees made by Serge Code are places it may work in.
-            roots.extend(self.shared.paths.worktrees_dir().canonicalize());
+            // The worktree Serge Code made for this session is a place it may
+            // work in; those of the other sessions are not.
+            roots.extend(self.shared.paths.worktrees_dir().join(&self.id).canonicalize());
             let found = Arc::new(skills::discover(&inner.cwd, &self.shared.paths.config_dir, &self.shared.paths.data_dir));
             let mut readable: Vec<PathBuf> = found.iter().filter_map(|s| s.dir.clone()).collect();
             readable.extend(self.dir.join("attachments").canonicalize());
@@ -485,6 +498,7 @@ impl Session {
                 sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true),
                 asks: true,
                 sandbox: self.sandbox(&config),
+                frozen: self.frozen.clone(),
                 memory_dir: Some(self.shared.paths.config_dir.join("memory")),
                 ..ToolContext::new(inner.cwd.clone(), roots.clone(), Access::of(inner.mode))
             };
@@ -519,7 +533,7 @@ impl Session {
             (work, std::mem::take(&mut inner.history))
         };
         let session = self.clone();
-        tokio::spawn(async move {
+        let turn = tokio::spawn(async move {
             let mut history = history;
             let (reason, roles, context_tokens) = match work {
                 Work::Team(chain) => {
@@ -538,6 +552,17 @@ impl Session {
             };
             session.inner.lock().unwrap().context_tokens = context_tokens;
             session.finish(history, reason, roles);
+        });
+        // A turn that breaks down must not leave the session "working" for
+        // ever with its conversation gone: it ends on an error, and the
+        // conversation comes back as it was at its last finished step.
+        let session = self.clone();
+        tokio::spawn(async move {
+            if turn.await.is_err() {
+                let kept = std::fs::read_to_string(session.dir.join("history.json")).ok().and_then(|text| serde_json::from_str::<Vec<Message>>(&text).ok()).unwrap_or_default();
+                session.emit(EventKind::Error { message: "the work broke down on an internal error; what was done up to its last step is kept".into() });
+                session.finish(kept, EndReason::Error, Vec::new());
+            }
         });
         true
     }

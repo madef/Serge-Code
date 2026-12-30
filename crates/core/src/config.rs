@@ -100,7 +100,7 @@ pub struct Commands {
 
 impl Default for Commands {
     fn default() -> Self {
-        Self { isolation: "none".into(), writable: vec!["~/.cache".into(), "~/.npm".into(), "~/.cargo".into()] }
+        Self { isolation: "none".into(), writable: vec!["~/.cache".into(), "~/.npm".into(), "~/.cargo/registry".into(), "~/.cargo/git".into()] }
     }
 }
 
@@ -544,6 +544,11 @@ pub fn store_key(paths: &Paths, name: &str, key: &str) -> Result<()> {
         keys.insert(name.to_string(), toml::Value::String(key.to_string()));
     }
     write_whole(&file, toml::to_string(&stored)?.as_bytes(), true)
+}
+
+/// Whether the keys file holds a key for this provider.
+pub fn has_stored_key(paths: &Paths, name: &str) -> bool {
+    std::fs::read_to_string(paths.keys_file()).ok().and_then(|text| toml::from_str::<KeysFile>(&text).ok()).map(|file| file.keys.get(name).map(|k| !k.is_empty()).unwrap_or(false)).unwrap_or(false)
 }
 
 /// Finds the API key of a provider: `env:NAME`, a literal, or the keys file.

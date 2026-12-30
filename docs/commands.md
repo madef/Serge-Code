@@ -64,7 +64,7 @@ They are typed in place of a message. French and English names both work.
 | `/go` | | Starts the work on the queued messages |
 | `/unqueue N` (`/retire N`) | number of the queued message | Removes that message from the queue |
 | `/stop` | | Interrupts the work in progress |
-| `/mode [plan\|auto]` | no argument: toggles | `plan`: the model reads and proposes, writes nothing and runs nothing. `auto`: it works freely in the authorized folders |
+| `/mode [plan\|auto]` | no argument: toggles | `plan`: the model reads and proposes, writes nothing and runs nothing. `auto`: it works freely in the authorized folders. Choosing `plan` during the work stops the writes and the commands at once |
 | `/cost` (`/cout`) | | Cost of the session, in dollars and in tokens |
 
 ### Git

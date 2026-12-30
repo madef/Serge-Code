@@ -65,7 +65,7 @@ marchent tous les deux.
 | `/go` | | Lance le travail sur les messages en attente |
 | `/retire N` (`/unqueue N`) | numéro du message en attente | Retire ce message de la file |
 | `/stop` | | Interrompt le travail en cours |
-| `/mode [plan\|auto]` | sans argument : bascule | `plan` : le modèle lit et propose, sans rien écrire ni lancer. `auto` : il travaille librement dans les dossiers autorisés |
+| `/mode [plan\|auto]` | sans argument : bascule | `plan` : le modèle lit et propose, sans rien écrire ni lancer. `auto` : il travaille librement dans les dossiers autorisés. Choisir `plan` pendant un travail arrête tout de suite les écritures et les commandes |
 | `/cout` (`/cost`) | | Coût de la session, en dollars et en jetons |
 
 ### Git

@@ -1,0 +1,62 @@
+# Changelog
+
+## 0.2.0 (2026-12-30)
+
+The first version meant to be reached from another machine. The service and
+the remote channel were read by an independent reviewer; what was found is
+fixed, and each case is replayed by a test.
+
+### Remote access
+
+- `serge-code remote open --bind IP --port N --address ADDRESS`: where the
+  port listens and the address devices are given; remembered, and the port
+  moves without dropping connected devices. Status and pairing show the
+  address to type on the device.
+- A pairing token is checked and spent when the handshake ends: a handshake
+  kept waiting cannot use a token that has served, expired or been replaced.
+  A full host refuses a pairing without spending the token.
+- Devices are read and changed under one lock and recognised by their whole
+  key; revoking cuts connections and drops what they had queued.
+- One time limit for the whole handshake, a size limit on every message,
+  a limit on simultaneous handshakes; browsers are refused.
+- A reconnection counts once the device has sent a message that decrypts:
+  **clients must send a first request within 20 seconds of the welcome.**
+- Closing remote access ends the handshakes under way.
+
+### Service
+
+- API keys are kept out of the environment of commands and out of what tools
+  return.
+- The conversation is saved at every step; a service that stops lets its
+  turns end; a turn that breaks down ends on an error instead of hanging.
+- A journal cut in the middle of a line loses that line only; files that
+  matter are replaced whole.
+- A question nobody will answer is withdrawn (an `answered` event with
+  neither `allow` nor `text`); several questions may wait at once.
+- Plan mode chosen during a turn stops its writes at once.
+- One service per installation, decided by a lock; only the account that
+  runs the service may talk to it.
+- A link that points nowhere is not a file to create where it points; a
+  session only writes in its own worktree; reading a file returns a bounded
+  amount.
+
+### Follow-up site
+
+- `serge-code site --bind IP --port N --public-url ADDRESS`.
+- Only files really inside the project are served; HTML in documents is
+  shown as text; sessions are named without a word of their conversation;
+  the site answers at its own address only.
+
+### Console
+
+- Tab completes commands, their options and the skills.
+- `/authorize [PATH]`, `/folders`; `/worktree` before the first message;
+  `/remote` and `/site` say what can be typed next.
+- A write outside the authorized folders is put to the user instead of being
+  refused by the model.
+
+## 0.1.0 (2026-12-30)
+
+First version: the permanent service and its console, the team of models,
+skills, remote access encrypted from end to end, the follow-up site,
+providers, attachments, questions, worktrees, memory, command isolation.

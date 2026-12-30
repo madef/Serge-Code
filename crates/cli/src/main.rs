@@ -251,6 +251,17 @@ async fn service(action: ServiceAction, paths: &Paths) -> Result<()> {
             systemctl(&["daemon-reload"])?;
             anyhow::ensure!(systemctl(&["enable", "--now", UNIT])?, "systemd could not start the service");
             println!("{}", t(lang, Msg::ServiceInstalled));
+            // The permanent service does not see the variables of this shell:
+            // a key that only lives there would be missing once installed.
+            let config = serge_code_core::config::Config::load(paths).unwrap_or_default();
+            for (name, provider) in &config.providers {
+                if let Some(variable) = provider.key.as_deref().and_then(|key| key.strip_prefix("env:")) {
+                    let stored = serge_code_core::config::has_stored_key(paths, name);
+                    if std::env::var(variable).map(|v| !v.is_empty()).unwrap_or(false) && !stored {
+                        println!("{} {name} ({variable}) : serge-code provider add", t(lang, Msg::ServiceKeyInShell));
+                    }
+                }
+            }
         }
         ServiceAction::Uninstall => {
             let _ = systemctl(&["disable", "--now", UNIT]);

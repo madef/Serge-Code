@@ -159,7 +159,7 @@ longer one closes the connection.
 The first message from the host tells the device that it is accepted:
 
 ```json
-{"type":"welcome","version":"0.1.0","device":"c628-8e8f-0a6e-11f3","name":"my laptop","host":"d250-f800-92aa-fbf9"}
+{"type":"welcome","version":"0.2.0","device":"c628-8e8f-0a6e-11f3","name":"my laptop","host":"d250-f800-92aa-fbf9"}
 ```
 
 `device` is the fingerprint of the device's key as the host sees it, `host`
@@ -356,7 +356,9 @@ asking for two folders): keep them all, and answer each by its `id`.
 ### Modes
 
 A session works in one of two modes, changed at any time with `set_mode`; the
-change takes effect at the next turn and is recorded as a `mode_changed` event.
+change is recorded as a `mode_changed` event. Choosing `plan` while a turn is
+working stops its writes and its commands at once: the model is told, and
+says what remains to be done. Otherwise the change takes effect at the next turn.
 
 | `mode` | What the models may do |
 | --- | --- |

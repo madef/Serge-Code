@@ -37,6 +37,9 @@ pub struct ToolContext {
     pub memory_dir: Option<PathBuf>,
     /// When set, commands are run through this program, which confines their writes.
     pub sandbox: Option<Sandbox>,
+    /// Set when the user switches to plan mode during a turn: writes and
+    /// commands stop at once, for every role of that turn.
+    pub frozen: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The confinement of commands: the program that applies it, and where writing stays allowed.
@@ -145,18 +148,34 @@ fn lexical(path: &Path) -> PathBuf {
 /// Turns a path given by a model into a canonical path inside the authorized
 /// folders, or explains why it is refused. The file itself may not exist yet.
 pub fn resolve(ctx: &ToolContext, raw: &str) -> Result<PathBuf, String> {
-    resolve_in(ctx, raw, &[])
+    resolve_in(ctx, raw, &[]).map_err(Refusal::into_message)
+}
+
+/// Why a path is refused. Only one reason can be lifted by the user.
+enum Refusal {
+    /// A real place, outside every authorized folder: the user may authorize it.
+    Outside(PathBuf),
+    Other(String),
+}
+
+impl Refusal {
+    fn into_message(self) -> String {
+        match self {
+            Refusal::Outside(path) => format!("{} is outside the authorized folders. Tell the user; they can authorize the folder.", path.display()),
+            Refusal::Other(message) => message,
+        }
+    }
 }
 
 /// Like [`resolve`], for reading: the read-only folders are accepted too.
 pub fn resolve_read(ctx: &ToolContext, raw: &str) -> Result<PathBuf, String> {
-    resolve_in(ctx, raw, &ctx.readable)
+    resolve_in(ctx, raw, &ctx.readable).map_err(Refusal::into_message)
 }
 
-fn resolve_in(ctx: &ToolContext, raw: &str, also: &[PathBuf]) -> Result<PathBuf, String> {
+fn resolve_in(ctx: &ToolContext, raw: &str, also: &[PathBuf]) -> Result<PathBuf, Refusal> {
     let raw = raw.trim();
     if raw.is_empty() {
-        return Err("the path is empty".into());
+        return Err(Refusal::Other("the path is empty".into()));
     }
     let joined = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { ctx.cwd.join(raw) };
     let joined = lexical(&joined);
@@ -173,19 +192,16 @@ fn resolve_in(ctx: &ToolContext, raw: &str, also: &[PathBuf]) -> Result<PathBuf,
             _ => break,
         }
     }
-    let mut path = existing.canonicalize().map_err(|e| format!("{}: {e}", existing.display()))?;
+    let mut path = existing.canonicalize().map_err(|e| Refusal::Other(format!("{}: {e}", existing.display())))?;
     for name in rest.into_iter().rev() {
         path.push(name);
     }
     if ctx.denied.iter().any(|d| path.starts_with(d)) {
-        return Err(format!("{} is not accessible", path.display()));
+        return Err(Refusal::Other(format!("{} is not accessible", path.display())));
     }
     let granted = ctx.granted.lock().unwrap().clone();
     if !ctx.roots.iter().chain(also).chain(granted.iter()).any(|r| path.starts_with(r)) {
-        return Err(format!(
-            "{} is outside the authorized folders. Tell the user; they can authorize the folder.",
-            path.display()
-        ));
+        return Err(Refusal::Outside(path));
     }
     Ok(path)
 }
@@ -370,6 +386,11 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
     if !allowed {
         return ToolOutput::error("writing files and running commands are not available to you here.");
     }
+    // The user switched to plan mode while this turn was working: from that
+    // moment nothing is written and nothing is run.
+    if ctx.frozen.load(std::sync::atomic::Ordering::SeqCst) && matches!(name, "edit_file" | "write_file" | "remember" | "run_command") {
+        return ToolOutput::error("the user just switched to plan mode: nothing more may be written or run. Say what is done and what remains to be done.");
+    }
     // A write outside the authorized folders is put to the user rather than refused.
     if matches!(name, "edit_file" | "write_file") {
         if let (Some(asker), Some(path)) = (&ctx.asker, outside(ctx, &args)) {
@@ -412,15 +433,15 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
     }
 }
 
-/// The path a write aims at, when it is outside every authorized folder.
+/// The path a write aims at, when it is outside every authorized folder:
+/// its real place, links resolved. A path refused for another reason (empty,
+/// a broken link, a closed folder) is not something to ask the user about.
 fn outside(ctx: &ToolContext, args: &Value) -> Option<PathBuf> {
     let raw = text_arg(args, &["path", "file_path"])?;
-    if resolve(ctx, raw).is_ok() {
-        return None;
+    match resolve_in(ctx, raw, &[]) {
+        Err(Refusal::Outside(path)) => Some(path),
+        _ => None,
     }
-    let joined = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { ctx.cwd.join(raw) };
-    let path = lexical(&joined);
-    (!ctx.denied.iter().any(|d| path.starts_with(d))).then_some(path)
 }
 
 /// The folder to authorize for a path: its Git repository when it is in one,
@@ -443,7 +464,7 @@ fn folder_to_ask(path: &Path) -> PathBuf {
 impl ToolContext {
     /// A context with nothing but a folder: the starting point of every other.
     pub fn new(cwd: PathBuf, roots: Vec<PathBuf>, access: Access) -> Self {
-        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None }
+        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default() }
     }
 }
 

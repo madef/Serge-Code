@@ -35,19 +35,34 @@ pub struct Service {
     pub(crate) site: tokio::sync::Mutex<Option<crate::site::Listening>>,
 }
 
+/// The lock of each service this process runs, by its socket: given back
+/// when the service stops (and by the system if the process dies).
+static LOCKS: Mutex<BTreeMap<std::path::PathBuf, std::fs::File>> = Mutex::new(BTreeMap::new());
+
 /// Opens the local socket. A socket left by a dead service is replaced; a
 /// living service is not disturbed.
 pub fn bind(paths: &Paths) -> Result<UnixListener> {
     if let Some(parent) = paths.socket.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // One service per installation, decided by a lock the system releases
+    // when its holder dies: two services starting together cannot both think
+    // that the other one's socket is a leftover.
+    let lock_path = paths.socket.with_extension("lock");
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).with_context(|| format!("cannot open {}", lock_path.display()))?;
+    // SAFETY: flock on a descriptor this function owns.
+    let locked = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    if !locked {
+        bail!("a Serge Code service is already running on {}", paths.socket.display());
+    }
+    // Held until the service that binds here stops.
+    LOCKS.lock().unwrap().insert(paths.socket.clone(), lock);
     if paths.socket.exists() {
-        if std::os::unix::net::UnixStream::connect(&paths.socket).is_ok() {
-            bail!("a Serge Code service is already running on {}", paths.socket.display());
-        }
         std::fs::remove_file(&paths.socket)?;
     }
     let listener = UnixListener::bind(&paths.socket).with_context(|| format!("cannot open {}", paths.socket.display()))?;
+    // Closed to other users; whoever slipped in before this line is turned
+    // away when accepted, by the account it comes from.
     std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }
@@ -110,7 +125,12 @@ impl Service {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
-                        tokio::spawn(self.clone().connection(stream));
+                        // Only the account that runs the service talks to it.
+                        // SAFETY: getuid has no failure mode and touches nothing.
+                        let own = stream.peer_cred().map(|peer| peer.uid() == unsafe { libc::getuid() }).unwrap_or(false);
+                        if own {
+                            tokio::spawn(self.clone().connection(stream));
+                        }
                     }
                     Err(error) => {
                         // Out of file descriptors, most likely: wait instead of spinning.
@@ -133,6 +153,7 @@ impl Service {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let _ = std::fs::remove_file(&self.shared.paths.socket);
+        LOCKS.lock().unwrap().remove(&self.shared.paths.socket);
     }
 
     /// A screen connected to the local socket.
@@ -142,10 +163,14 @@ impl Service {
         let writer = tokio::spawn(async move {
             while let Some(mut line) = out_rx.recv().await {
                 line.push('\n');
-                if write.write_all(line.as_bytes()).await.is_err() {
+                // A screen that stopped reading (a suspended terminal) is let
+                // go: it would otherwise make this queue grow for ever. It
+                // reconnects and takes the journal up where it was.
+                if !matches!(tokio::time::timeout(std::time::Duration::from_secs(60), write.write_all(line.as_bytes())).await, Ok(Ok(()))) {
                     break;
                 }
             }
+            out_rx.close();
         });
         let (incoming_tx, incoming) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move {

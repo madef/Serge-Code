@@ -169,14 +169,15 @@ fn remote_state(lang: Lang, status: &serde_json::Value) -> Vec<String> {
 /// Largest file joined to a message: what a model can take, with room to spare.
 const MAX_UPLOAD: u64 = 30 * 1024 * 1024;
 
-pub fn uploads_in(text: &str) -> (Vec<Upload>, Vec<String>) {
+pub fn uploads_in(text: &str, base: &std::path::Path) -> (Vec<Upload>, Vec<String>) {
     use base64::Engine;
     let (mut uploads, mut missing) = (Vec::new(), Vec::new());
     for token in text.split_whitespace().filter(|t| t.starts_with('@') && t.len() > 1) {
         let raw = token[1..].trim_end_matches([',', ';', ')', '?', '!']);
         let path = match raw.strip_prefix("~/") {
             Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
-            None => PathBuf::from(raw),
+            // A relative path is read from the folder the user is working in.
+            None => base.join(raw),
         };
         // A regular file of a size that can be sent; anything else (a device, a
         // pipe, a file of gigabytes) is never opened.
@@ -362,7 +363,9 @@ impl Console {
     }
 
     fn attachments(&mut self, text: &str) -> Vec<Upload> {
-        let (uploads, missing) = uploads_in(text);
+        // On a remote host the folder of the session is over there: files are read from here.
+        let base = if self.remote.is_some() { std::env::current_dir().unwrap_or_default() } else { self.cwd.clone() };
+        let (uploads, missing) = uploads_in(text, &base);
         for raw in missing {
             let line = format!("{} {raw}", t(self.lang, Msg::NoFile));
             self.out.line(&line);
@@ -1023,7 +1026,7 @@ pub async fn run_once(paths: Paths, prompt: String, cwd: PathBuf, plan: bool, js
     client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
     let mut renderer = Renderer::new(lang, std::io::stdout().is_terminal());
     renderer.sent(&prompt);
-    let (attachments, _missing) = uploads_in(&prompt);
+    let (attachments, _missing) = uploads_in(&prompt, &std::env::current_dir().unwrap_or_default());
     client.request(RequestBody::Send { session: info.id, text: prompt, go: Some(true), attachments }).await?;
     Ok(match until_end(&mut events, &mut renderer, json).await {
         Some(EndReason::Done) => 0,

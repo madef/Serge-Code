@@ -266,7 +266,8 @@ impl Accumulator {
         let delta = if choice["delta"].is_object() { &choice["delta"] } else { &choice["message"] };
         if let Some(calls) = delta["tool_calls"].as_array() {
             for (position, call) in calls.iter().enumerate() {
-                let index = call["index"].as_u64().map(|i| i as usize).unwrap_or(position);
+                // No answer holds hundreds of calls: an absurd index is a broken stream, not a size to allocate.
+                let index = call["index"].as_u64().map(|i| i as usize).unwrap_or(position).min(255);
                 while self.calls.len() <= index {
                     self.calls.push(PartialCall::default());
                 }

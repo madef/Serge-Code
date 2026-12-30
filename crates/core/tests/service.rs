@@ -428,3 +428,92 @@ async fn a_journal_cut_in_the_middle_of_a_line_loses_that_line_only() {
     assert!(std::fs::metadata(&journal).unwrap().len() as usize >= whole);
     assert!(!std::fs::read(&journal).unwrap().ends_with(b"\xc3"));
 }
+
+async fn next_question(events: &mut Events) -> u64 {
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("a question").expect("connection open");
+        if let ServerMessage::Event { event, .. } = message {
+            if let EventKind::Question { id, .. } = event.kind {
+                return id;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_mode_chosen_during_the_work_stops_the_writes_at_once() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    // The model asks something, then tries to write: in between, the user chooses plan mode.
+    let provider = Arc::new(Scripted::new(vec![call("ask_user", r#"{"question":"Shall I?"}"#), call("write_file", r#"{"path":"late.txt","content":"x"}"#), say("I stopped there.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "go".into(), go: None, attachments: vec![] }).await.unwrap();
+    let question = next_question(&mut events).await;
+    client.request(RequestBody::SetMode { session: id.clone(), mode: serge_code_core::protocol::Mode::Plan }).await.unwrap();
+    client.request(RequestBody::Answer { session: id.clone(), question, allow: None, text: Some("yes".into()) }).await.unwrap();
+    let seen = until_turn_end(&mut events).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::ToolResult { ok: false, .. })), "{seen:?}");
+    assert!(!project.path().join("late.txt").exists());
+    let requests = provider.requests.lock().unwrap();
+    assert!(matches!(requests[2].messages.last().unwrap(), Message::Tool { content, .. } if content.contains("plan mode")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_real_place_outside_is_put_to_the_user() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path().join("nowhere.txt"), project.path().join("broken")).unwrap();
+    let paths = Paths::under(home.path());
+    // An empty path and a link that points nowhere are mistakes of the model, not questions for the user.
+    let provider = Arc::new(Scripted::new(vec![call("write_file", r#"{"path":"","content":"x"}"#), call("write_file", r#"{"path":"broken","content":"x"}"#), say("Neither worked.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "write".into(), go: None, attachments: vec![] }).await.unwrap();
+    let seen = until_turn_end(&mut events).await;
+    assert!(!seen.iter().any(|(_, kind)| matches!(kind, EventKind::Question { .. })), "{seen:?}");
+    assert!(!outside.path().join("nowhere.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_folder_is_gone_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let project = parent.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![say("unused")]));
+    start(&paths, config(parent.path(), SendMode::Queue), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.clone(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "hello".into(), go: Some(false), attachments: vec![] }).await.unwrap();
+    std::fs::remove_dir(&project).unwrap();
+    assert_eq!(client.request(RequestBody::Go { session: id.clone() }).await.unwrap()["started"], false);
+    let told = loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.expect("an error").expect("connection open");
+        if let ServerMessage::Event { event, .. } = message {
+            if let EventKind::Error { message } = event.kind {
+                break message;
+            }
+        }
+    };
+    assert!(told.contains("no longer exists"), "{told}");
+    assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_service_at_a_time_holds_an_installation() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let _first = bind(&paths).unwrap();
+    // Even with the socket removed by hand, a second service is refused while the first lives.
+    std::fs::remove_file(&paths.socket).unwrap();
+    assert!(bind(&paths).is_err());
+}

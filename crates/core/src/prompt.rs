@@ -177,6 +177,30 @@ pub fn integrator_prompt(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
     format!("{INTEGRATOR}\n\n{}", place(cwd, roots))
 }
 
+static SITE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Tells the models where the follow-up site is, as the user reaches it.
+pub fn set_site(address: Option<String>) {
+    *SITE.write().unwrap() = address;
+}
+
+/// What the models must know of the follow-up site: it exists, it is where
+/// the user looks at results, and how screenshots get there.
+fn site() -> String {
+    let Some(address) = SITE.read().unwrap().clone() else {
+        return String::new();
+    };
+    format!(
+        "\nFollow-up site: {address} (it is how the user looks at the project: before/after screenshots, documents, mock-ups; the user may be on another machine, a phone included).\n\
+- Screenshots get there by themselves: Serge Code takes them before and after each change, and when the user types /captures, as soon as the project says how to show itself in `.serge-code/project.toml`:\n\
+  [preview]\n  url = \"http://127.0.0.1:8000\"      # where the project answers once started\n  start = \"python3 -m http.server 8000 --bind 127.0.0.1\"   # how to start it, if it is not running\n  pages = [\"/\", \"/contact\"]\n  widths = [390, 768, 1440]\n\
+  When a project has pages to look at and no such section, write it (with the project's real start command and pages) and say so.\n\
+- Never build your own before/after page or gallery, and never keep screenshots in the project for that: the site does it.\n\
+- Documents (README.md, docs/*.md) and mock-ups (a `maquettes/` or `mockups/` folder) of the project show there too.\n\
+- Never give the user an address on 127.0.0.1 or localhost to look at a result: they may not be on this machine. Point them to the follow-up site, {address}.\n"
+    )
+}
+
 fn place(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
     let folders: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
     let language = match LANGUAGE.get() {
@@ -184,10 +208,11 @@ fn place(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
         None => String::new(),
     };
     format!(
-        "Working directory: {}\nAuthorized folders (with all their sub-folders): {}\n{}{language}",
+        "Working directory: {}\nAuthorized folders (with all their sub-folders): {}\n{}{}{language}",
         cwd.display(),
         if folders.is_empty() { "none".to_string() } else { folders.join(", ") },
-        environment()
+        environment(),
+        site()
     )
 }
 

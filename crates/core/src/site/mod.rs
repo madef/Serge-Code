@@ -395,6 +395,7 @@ fn listen(service: &Arc<Service>, config: &crate::config::Site) -> anyhow::Resul
 /// is logged and leaves the rest of the service running.
 pub async fn start(service: &Arc<Service>) {
     let config = service.shared().config.read().unwrap().site.clone();
+    tell_models(&config);
     if !config.enabled {
         return;
     }
@@ -441,6 +442,14 @@ pub async fn set(service: &Arc<Service>, bind: Option<String>, port: Option<u16>
         config.site = wanted.clone();
         config.save(&service.shared().paths)?;
     }
+    tell_models(&wanted);
     let networks = wanted.bind.parse::<std::net::IpAddr>().map(|ip| !ip.is_loopback()).unwrap_or(false);
     Ok(serde_json::json!({"enabled": wanted.enabled, "listening": running.is_some(), "bind": wanted.bind, "port": wanted.port, "public_url": wanted.public_url, "local_only": !networks}))
+}
+
+/// The address of the site as the user reaches it: the public one when there
+/// is one, the local one otherwise; none when the site is off.
+fn tell_models(config: &crate::config::Site) {
+    let local = format!("http://{}:{}", if config.bind == "0.0.0.0" { "127.0.0.1" } else { &config.bind }, config.port);
+    crate::prompt::set_site(config.enabled.then(|| config.public_url.clone().unwrap_or(local)));
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 (2026-12-30)
+
+- The models know the follow-up site: its address as the user reaches it
+  (the public one when there is one), how screenshots get there, and that a
+  local address is no place to send a user who may be on a phone. They write
+  the `[preview]` section of a project that has pages and none.
+
 ## 0.3.1 (2026-12-30)
 
 - A question of the model shows its suggested answers in a panel: choose

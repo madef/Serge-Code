@@ -24,6 +24,27 @@ pub struct ToolContext {
     /// Folders outside the roots that may be read but not written: the skills.
     pub readable: Vec<PathBuf>,
     pub skills: Arc<Vec<Skill>>,
+    /// Folders the user authorized while the turn was running.
+    pub granted: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// Asks the user when a tool wants to write outside the authorized folders.
+    pub asker: Option<Arc<dyn Asker>>,
+    /// Whether the model reads images: only then is `view_image` offered.
+    pub sees: bool,
+    /// Where what the model is asked to remember across sessions is kept.
+    pub memory_dir: Option<PathBuf>,
+}
+
+/// Puts a question to the user's screens and waits for the answer.
+#[async_trait::async_trait]
+pub trait Asker: Send + Sync {
+    /// Asks to authorize `folder`, wanted to reach `path`. True: authorized.
+    async fn authorize(&self, folder: &Path, path: &Path) -> bool;
+}
+
+impl std::fmt::Debug for dyn Asker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Asker")
+    }
 }
 
 /// What a role may do with the tools.
@@ -53,16 +74,18 @@ pub struct ToolOutput {
     pub content: String,
     /// One line for the screen.
     pub summary: String,
+    /// Images to show the model after the results of the step.
+    pub images: Vec<crate::provider::Attachment>,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>, summary: impl Into<String>) -> Self {
-        Self { ok: true, content: content.into(), summary: summary.into() }
+        Self { ok: true, content: content.into(), summary: summary.into(), images: Vec::new() }
     }
 
     pub fn error(message: impl Into<String>) -> Self {
         let message = message.into();
-        Self { ok: false, summary: first_line(&message, 120), content: format!("Error: {message}") }
+        Self { ok: false, summary: first_line(&message, 120), content: format!("Error: {message}"), images: Vec::new() }
     }
 }
 
@@ -140,7 +163,8 @@ fn resolve_in(ctx: &ToolContext, raw: &str, also: &[PathBuf]) -> Result<PathBuf,
     if ctx.denied.iter().any(|d| path.starts_with(d)) {
         return Err(format!("{} is not accessible", path.display()));
     }
-    if !ctx.roots.iter().chain(also).any(|r| path.starts_with(r)) {
+    let granted = ctx.granted.lock().unwrap().clone();
+    if !ctx.roots.iter().chain(also).chain(granted.iter()).any(|r| path.starts_with(r)) {
         return Err(format!(
             "{} is outside the authorized folders. Tell the user; they can authorize the folder.",
             path.display()
@@ -227,6 +251,23 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
             parameters: json!({"type": "object", "properties": {"name": {"type": "string", "enum": names}}, "required": ["name"]}),
         });
     }
+    if ctx.sees {
+        specs.push(ToolSpec {
+            name: "view_image",
+            description: "Look at an image file (PNG, JPEG, GIF, WebP), for example a screenshot you took. The image is shown to you after the results of this step.",
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+        });
+    }
+    if access != Access::Read && ctx.memory_dir.is_some() {
+        specs.push(ToolSpec {
+            name: "remember",
+            description: "Keep a fact for future sessions: a preference the user stated, a decision, a trap of this project. One fact per call, in one or two sentences. Do not keep what the code or Git already records.",
+            parameters: json!({"type": "object", "properties": {
+                "text": {"type": "string"},
+                "scope": {"type": "string", "enum": ["project", "user"], "description": "project: about this project. user: about the user, whatever the project."}
+            }, "required": ["text", "scope"]}),
+        });
+    }
     if access != Access::Read {
         specs.push(
             ToolSpec {
@@ -268,6 +309,8 @@ pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
         "write_file" => format!("write {path}"),
         "run_command" => format!("$ {}", first_line(args["command"].as_str().unwrap_or(""), 100)),
         "skill" => format!("skill {}", args["name"].as_str().unwrap_or("")),
+        "view_image" => format!("view {path}"),
+        "remember" => format!("remember: {}", first_line(args["text"].as_str().unwrap_or(""), 80)),
         other => other.to_string(),
     }
 }
@@ -285,7 +328,20 @@ pub async fn run(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cancel
     if !allowed {
         return ToolOutput::error("writing files and running commands are not available to you here.");
     }
+    // A write outside the authorized folders is put to the user rather than refused.
+    if matches!(name, "edit_file" | "write_file") {
+        if let (Some(asker), Some(path)) = (&ctx.asker, outside(ctx, &args)) {
+            let folder = folder_to_ask(&path);
+            if asker.authorize(&folder, &path).await {
+                ctx.granted.lock().unwrap().push(folder);
+            } else {
+                return ToolOutput::error(format!("the user did not authorize writing in {}", folder.display()));
+            }
+        }
+    }
     match name {
+        "view_image" => fs::view_image(ctx, &args).await,
+        "remember" => fs::remember(ctx, &args).await,
         "read_file" => fs::read_file(ctx, &args).await,
         "list_dir" => fs::list_dir(ctx, &args).await,
         "edit_file" => fs::edit_file(ctx, &args).await,
@@ -304,10 +360,45 @@ pub async fn run(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cancel
     }
 }
 
+/// The path a write aims at, when it is outside every authorized folder.
+fn outside(ctx: &ToolContext, args: &Value) -> Option<PathBuf> {
+    let raw = text_arg(args, &["path", "file_path"])?;
+    if resolve(ctx, raw).is_ok() {
+        return None;
+    }
+    let joined = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { ctx.cwd.join(raw) };
+    let path = lexical(&joined);
+    (!ctx.denied.iter().any(|d| path.starts_with(d))).then_some(path)
+}
+
+/// The folder to authorize for a path: its Git repository when it is in one,
+/// else the folder that holds it.
+fn folder_to_ask(path: &Path) -> PathBuf {
+    let mut folder = path.parent();
+    while let Some(candidate) = folder {
+        if candidate.join(".git").exists() {
+            return candidate.to_path_buf();
+        }
+        folder = candidate.parent();
+    }
+    let mut parent = path.parent().unwrap_or(path);
+    while !parent.exists() {
+        parent = parent.parent().unwrap_or(parent);
+    }
+    parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf())
+}
+
+impl ToolContext {
+    /// A context with nothing but a folder: the starting point of every other.
+    pub fn new(cwd: PathBuf, roots: Vec<PathBuf>, access: Access) -> Self {
+        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, memory_dir: None }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_context(dir: &Path) -> ToolContext {
     let root = dir.canonicalize().unwrap();
-    ToolContext { cwd: root.clone(), roots: vec![root], denied: vec![], access: Access::Full, readable: vec![], skills: Arc::default() }
+    ToolContext::new(root.clone(), vec![root], Access::Full)
 }
 
 #[cfg(test)]
@@ -388,6 +479,58 @@ mod tests {
         let out = run(&ctx, "write_file", "{\"path\":\"a\",\"content\":\"x\"}", &CancellationToken::new()).await;
         assert!(!out.ok);
         assert!(!ctx.cwd.join("a").exists());
+    }
+
+    struct Yes(std::sync::atomic::AtomicUsize, bool);
+
+    #[async_trait::async_trait]
+    impl Asker for Yes {
+        async fn authorize(&self, _folder: &Path, _path: &Path) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.1
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_outside_is_asked_once_then_allowed_or_refused() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let target = elsewhere.path().canonicalize().unwrap();
+        let cancel = CancellationToken::new();
+        let write = |name: &str| json!({"path": target.join(name), "content": "x"}).to_string();
+
+        let mut ctx = test_context(dir.path());
+        let yes = Arc::new(Yes(Default::default(), true));
+        ctx.asker = Some(yes.clone());
+        assert!(run(&ctx, "write_file", &write("a.txt"), &cancel).await.ok);
+        assert!(run(&ctx, "write_file", &write("b.txt"), &cancel).await.ok);
+        assert_eq!(yes.0.load(std::sync::atomic::Ordering::SeqCst), 1, "the folder is asked for once");
+        assert!(target.join("b.txt").exists());
+
+        let mut ctx = test_context(dir.path());
+        ctx.asker = Some(Arc::new(Yes(Default::default(), false)));
+        let refused = run(&ctx, "write_file", &write("c.txt"), &cancel).await;
+        assert!(!refused.ok && refused.content.contains("did not authorize"));
+        assert!(!target.join("c.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn an_image_is_shown_only_to_a_model_that_sees_and_a_fact_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_context(dir.path());
+        assert!(!specs(&ctx).iter().any(|s| s.name == "view_image" || s.name == "remember"));
+        ctx.sees = true;
+        ctx.memory_dir = Some(ctx.cwd.join("user-memory"));
+        assert!(specs(&ctx).iter().any(|s| s.name == "view_image"));
+        std::fs::write(ctx.cwd.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        let cancel = CancellationToken::new();
+        let seen = run(&ctx, "view_image", "{\"path\":\"shot.png\"}", &cancel).await;
+        assert!(seen.ok && seen.images.len() == 1 && seen.images[0].media_type == "image/png");
+        assert!(!run(&ctx, "view_image", "{\"path\":\"notes.txt\"}", &cancel).await.ok);
+
+        assert!(run(&ctx, "remember", "{\"text\":\"Tests run with make check.\",\"scope\":\"project\"}", &cancel).await.ok);
+        assert!(run(&ctx, "remember", "{\"text\":\"Answers in French.\",\"scope\":\"user\"}", &cancel).await.ok);
+        assert!(std::fs::read_to_string(ctx.cwd.join(".serge-code/memory.md")).unwrap().contains("Tests run with make check."));
+        assert!(std::fs::read_to_string(ctx.cwd.join("user-memory/memory.md")).unwrap().contains("Answers in French."));
     }
 
     #[test]

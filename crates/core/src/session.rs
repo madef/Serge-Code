@@ -1,16 +1,19 @@
 //! A session: its journal, its conversation with the model, its queue of
 //! messages waiting for the work to start.
 
-use crate::agent::{run_turn, Sink, Turn};
+use crate::agent::{run_turn, Compaction, Sink, Turn};
 use crate::chain::{run_chain, Chain};
 use crate::catalog;
 use crate::config::{Config, Paths};
 use crate::journal::{now_ms, Journal};
 use crate::prompt::system_prompt;
-use crate::protocol::{EndReason, Event, EventKind, Mode, RoleUsage, ServerMessage, SessionInfo, Usage};
-use crate::provider::{Message, Providers};
+use crate::protocol::{EndReason, Event, EventKind, Joined, Mode, RoleUsage, ServerMessage, SessionInfo, Upload, Usage};
+use crate::provider::{media_type_of, Attachment, Message, Providers};
 use crate::skills;
-use crate::tools::{Access, ToolContext};
+use crate::tools::{Access, Asker, ToolContext};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use tokio::sync::oneshot;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -32,11 +35,17 @@ pub struct Session {
     live: broadcast::Sender<ServerMessage>,
 }
 
+/// A message waiting for the work to start.
+struct Waiting {
+    id: u64,
+    text: String,
+    attachments: Vec<Attachment>,
+}
+
 struct Inner {
     journal: Journal,
     history: Vec<Message>,
-    /// Messages waiting for the work to start: (id, text).
-    queue: Vec<(u64, String)>,
+    queue: Vec<Waiting>,
     next_id: u64,
     mode: Mode,
     cwd: PathBuf,
@@ -44,6 +53,11 @@ struct Inner {
     running: Option<CancellationToken>,
     /// A start was asked while a turn was running: start again when it ends.
     go_again: bool,
+    /// Questions put to the screens and not answered yet.
+    questions: HashMap<u64, oneshot::Sender<bool>>,
+    next_question: u64,
+    /// Size of the conversation at the end of the last turn, as the provider counted it.
+    context_tokens: u64,
 }
 
 fn title_of(text: &str) -> String {
@@ -55,7 +69,26 @@ fn title_of(text: &str) -> String {
     title
 }
 
+/// Where the file joined to a message is kept: the place is derived from the
+/// message, so that a restart finds it again.
+fn attachment_path(dir: &Path, message: u64, index: usize, name: &str) -> PathBuf {
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    dir.join("attachments").join(format!("{message}-{index}-{safe}"))
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git").args(args).current_dir(cwd).stdin(std::process::Stdio::null()).output().context("git is not available")?;
+    if !output.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
 impl Session {
+    fn build(shared: Arc<Shared>, id: String, dir: PathBuf, inner: Inner) -> Arc<Self> {
+        Arc::new(Self { id, dir, shared, inner: Mutex::new(inner), live: broadcast::channel(1024).0 })
+    }
+
     pub fn create(shared: Arc<Shared>, id: String, cwd: PathBuf, mode: Mode) -> Result<Arc<Self>> {
         let dir = shared.paths.sessions_dir().join(&id);
         std::fs::create_dir_all(&dir)?;
@@ -64,8 +97,8 @@ impl Session {
         if mode != Mode::Auto {
             journal.append(EventKind::ModeChanged { mode })?;
         }
-        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false };
-        Ok(Arc::new(Self { id, dir, shared, inner: Mutex::new(inner), live: broadcast::channel(1024).0 }))
+        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, questions: HashMap::new(), next_question: 1, context_tokens: 0 };
+        Ok(Self::build(shared, id, dir, inner))
     }
 
     /// Rebuilds a session from its journal after a restart of the service.
@@ -73,8 +106,8 @@ impl Session {
         let id = dir.file_name().and_then(|n| n.to_str()).context("session folder without a name")?.to_string();
         let mut journal = Journal::open(&dir.join("journal.jsonl"))?;
         let (mut cwd, mut title, mut mode) = (PathBuf::new(), String::new(), Mode::Auto);
-        let mut queue: Vec<(u64, String)> = Vec::new();
-        let (mut next_id, mut open_turn) = (1, false);
+        let mut queue: Vec<Waiting> = Vec::new();
+        let (mut next_id, mut next_question, mut open_turn) = (1, 1, false);
         for event in journal.events() {
             match &event.kind {
                 EventKind::SessionCreated { cwd: c, title: t } => {
@@ -83,16 +116,23 @@ impl Session {
                 }
                 EventKind::TitleChanged { title: t } => title = t.clone(),
                 EventKind::ModeChanged { mode: m } => mode = *m,
-                EventKind::Queued { id, text } => {
-                    queue.push((*id, text.clone()));
+                EventKind::FolderChanged { cwd: c } => cwd = c.clone(),
+                EventKind::Queued { id, text, attachments } => {
+                    let attachments = attachments
+                        .iter()
+                        .enumerate()
+                        .map(|(index, joined)| Attachment { name: joined.name.clone(), media_type: joined.media_type.clone(), path: attachment_path(dir, *id, index, &joined.name) })
+                        .collect();
+                    queue.push(Waiting { id: *id, text: text.clone(), attachments });
                     next_id = next_id.max(id + 1);
                 }
-                EventKind::Unqueued { id } => queue.retain(|(q, _)| q != id),
+                EventKind::Unqueued { id } => queue.retain(|w| w.id != *id),
                 EventKind::TurnStarted { messages, .. } => {
-                    queue.retain(|(q, _)| !messages.contains(q));
+                    queue.retain(|w| !messages.contains(&w.id));
                     open_turn = true;
                 }
                 EventKind::TurnEnded { .. } => open_turn = false,
+                EventKind::Question { id, .. } => next_question = next_question.max(id + 1),
                 _ => {}
             }
         }
@@ -101,16 +141,17 @@ impl Session {
             journal.append(EventKind::Error { message: "the service stopped during this turn".into() })?;
             journal.append(EventKind::TurnEnded { reason: EndReason::Error, usage: Usage::default(), cost_usd: None, by_role: Vec::new() })?;
         }
-        let history = std::fs::read_to_string(dir.join("history.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false };
-        Ok(Arc::new(Self { id, dir: dir.to_path_buf(), shared, inner: Mutex::new(inner), live: broadcast::channel(1024).0 }))
+        let history = std::fs::read_to_string(dir.join("history.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0 };
+        Ok(Self::build(shared, id, dir.to_path_buf(), inner))
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn cwd(&self) -> PathBuf {
+        self.inner.lock().unwrap().cwd.clone()
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -136,7 +177,7 @@ impl Session {
         }
     }
 
-    fn emit(&self, kind: EventKind) {
+    pub(crate) fn emit(&self, kind: EventKind) {
         let mut inner = self.inner.lock().unwrap();
         self.emit_locked(&mut inner, kind);
     }
@@ -152,31 +193,43 @@ impl Session {
         self.inner.lock().unwrap().journal.since(seq)
     }
 
-    /// Queues a message. `go` starts the work at once.
-    pub fn send(self: &Arc<Self>, text: String, go: bool) -> u64 {
+    /// Queues a message, with the files joined to it. `go` starts the work at once.
+    pub fn send(self: &Arc<Self>, text: String, uploads: Vec<Upload>, go: bool) -> Result<u64> {
+        use base64::Engine;
         let id = {
             let mut inner = self.inner.lock().unwrap();
             let id = inner.next_id;
+            let mut attachments = Vec::new();
+            let mut joined = Vec::new();
+            for (index, upload) in uploads.iter().enumerate() {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(upload.data.trim()).with_context(|| format!("{}: the file did not arrive whole", upload.name))?;
+                let path = attachment_path(&self.dir, id, index, &upload.name);
+                std::fs::create_dir_all(path.parent().context("no folder for attachments")?)?;
+                std::fs::write(&path, &bytes)?;
+                let media_type = upload.media_type.clone().unwrap_or_else(|| media_type_of(&upload.name).to_string());
+                joined.push(Joined { name: upload.name.clone(), media_type: media_type.clone(), size: bytes.len() as u64 });
+                attachments.push(Attachment { name: upload.name.clone(), media_type, path });
+            }
             inner.next_id += 1;
             if inner.title.is_empty() {
                 inner.title = title_of(&text);
                 let title = inner.title.clone();
                 self.emit_locked(&mut inner, EventKind::TitleChanged { title });
             }
-            inner.queue.push((id, text.clone()));
-            self.emit_locked(&mut inner, EventKind::Queued { id, text });
+            inner.queue.push(Waiting { id, text: text.clone(), attachments });
+            self.emit_locked(&mut inner, EventKind::Queued { id, text, attachments: joined });
             id
         };
         if go {
             self.go();
         }
-        id
+        Ok(id)
     }
 
     pub fn unqueue(&self, id: u64) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let before = inner.queue.len();
-        inner.queue.retain(|(q, _)| *q != id);
+        inner.queue.retain(|w| w.id != id);
         if inner.queue.len() == before {
             return false;
         }
@@ -196,6 +249,8 @@ impl Session {
     pub fn stop(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
         inner.go_again = false;
+        // A question nobody will answer any more counts as a refusal.
+        inner.questions.clear();
         match &inner.running {
             Some(cancel) => {
                 cancel.cancel();
@@ -203,6 +258,55 @@ impl Session {
             }
             None => false,
         }
+    }
+
+    /// The answer of a screen to a question; the first one wins.
+    pub fn answer(&self, question: u64, allow: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(waiting) = inner.questions.remove(&question) else {
+            return false;
+        };
+        self.emit_locked(&mut inner, EventKind::Answered { id: question, allow });
+        let _ = waiting.send(allow);
+        true
+    }
+
+    /// The changes of the session's folder: a summary and the diff against the last commit.
+    pub fn diff(&self) -> Result<Value> {
+        let cwd = self.cwd();
+        let status = git(&cwd, &["status", "--short"])?;
+        let diff = git(&cwd, &["diff", "HEAD"]).or_else(|_| git(&cwd, &["diff"]))?;
+        Ok(json!({"status": status, "diff": crate::tools::clip(&diff)}))
+    }
+
+    /// Moves the session into a Git worktree of its own, on its own branch,
+    /// so that several sessions can work on one repository without touching
+    /// each other's files. Uncommitted changes stay where they are.
+    pub fn worktree(&self) -> Result<PathBuf> {
+        let mut inner = self.inner.lock().unwrap();
+        anyhow::ensure!(inner.running.is_none(), "busy: wait for the work in progress to end");
+        let top = PathBuf::from(git(&inner.cwd, &["rev-parse", "--show-toplevel"]).context("this folder is not in a Git repository")?.trim());
+        let inside = inner.cwd.strip_prefix(&top).unwrap_or(Path::new("")).to_path_buf();
+        let target = self.shared.paths.worktrees_dir().join(&self.id);
+        anyhow::ensure!(!target.exists(), "this session already has its worktree");
+        std::fs::create_dir_all(self.shared.paths.worktrees_dir())?;
+        let branch = format!("serge-code/{}", self.id);
+        git(&top, &["worktree", "add", "-b", &branch, &target.to_string_lossy(), "HEAD"])?;
+        let cwd = target.join(inside).canonicalize()?;
+        inner.cwd = cwd.clone();
+        self.emit_locked(&mut inner, EventKind::FolderChanged { cwd: cwd.clone() });
+        Ok(cwd)
+    }
+
+    /// The summarizer of conversations for a model: the `summary` role when it
+    /// is set and usable, else the model itself.
+    pub(crate) fn compaction(config: &Config, providers: &Providers, reference: &str) -> Option<Compaction> {
+        let share = (catalog::context(reference) as f64 * config.context.compact_at) as u64;
+        let limit = config.context.compact_at_tokens.map(|cap| cap.min(share)).unwrap_or(share);
+        let summary = config.roles.summary.as_ref().map(|r| r.model.clone()).filter(|m| !m.is_empty() && providers.resolve(m).is_ok());
+        let chosen = summary.unwrap_or_else(|| reference.to_string());
+        let (provider, model) = providers.resolve(&chosen).ok()?;
+        Some(Compaction { provider, model, reference: chosen, limit })
     }
 
     /// Starts the work on the queued messages. Returns false when there is
@@ -229,28 +333,38 @@ impl Session {
                     return false;
                 }
             };
-            let roots = config.allowed_roots();
+            let mut roots = config.allowed_roots();
+            // Worktrees made by Serge Code are places it may work in.
+            roots.extend(self.shared.paths.worktrees_dir().canonicalize());
             let found = Arc::new(skills::discover(&inner.cwd, &self.shared.paths.config_dir, &self.shared.paths.data_dir));
+            let mut readable: Vec<PathBuf> = found.iter().filter_map(|s| s.dir.clone()).collect();
+            readable.extend(self.dir.join("attachments").canonicalize());
             let tools = ToolContext {
-                cwd: inner.cwd.clone(),
-                roots: roots.clone(),
                 denied: vec![self.shared.paths.config_dir.canonicalize().unwrap_or_else(|_| self.shared.paths.config_dir.clone())],
-                access: Access::of(inner.mode),
-                readable: found.iter().filter_map(|s| s.dir.clone()).collect(),
+                readable,
                 skills: found.clone(),
+                asker: Some(Arc::new(Screens(self.clone()))),
+                sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true),
+                memory_dir: Some(self.shared.paths.config_dir.join("memory")),
+                ..ToolContext::new(inner.cwd.clone(), roots.clone(), Access::of(inner.mode))
             };
-            let queued: Vec<(u64, String)> = std::mem::take(&mut inner.queue);
-            let messages: Vec<u64> = queued.iter().map(|(id, _)| *id).collect();
+            let queued: Vec<Waiting> = std::mem::take(&mut inner.queue);
+            let messages: Vec<u64> = queued.iter().map(|w| w.id).collect();
+            let mut attachments = Vec::new();
             // `/name …` starts a skill: its instructions go in front of the request.
-            let text = queued.into_iter().map(|(_, text)| skills::expand(&found, &text).unwrap_or(text)).collect::<Vec<_>>().join("\n\n");
-            inner.history.push(Message::User { content: text });
+            let mut texts = Vec::new();
+            for waiting in queued {
+                texts.push(skills::expand(&found, &waiting.text).unwrap_or(waiting.text));
+                attachments.extend(waiting.attachments);
+            }
+            inner.history.push(Message::User { content: texts.join("\n\n"), attachments });
             let mode = inner.mode;
             self.emit_locked(&mut inner, EventKind::TurnStarted { messages, model: role.model.clone(), mode });
             let cancel = CancellationToken::new();
             inner.running = Some(cancel.clone());
             inner.go_again = false;
             let work = if team {
-                Work::Team(Box::new(Chain { providers, config, tools, cancel }))
+                Work::Team(Box::new(Chain { providers, config, tools, cancel, session_dir: Some(self.dir.clone()), start_tokens: inner.context_tokens }))
             } else {
                 let system = Message::System { content: system_prompt(&inner.cwd, &roots, inner.mode, &skills::listing(&found)) };
                 match inner.history.first_mut() {
@@ -258,7 +372,8 @@ impl Session {
                     _ => inner.history.insert(0, system),
                 }
                 let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
-                let turn = Turn { provider, model, effort, tools, max_steps: config.chain.max_steps, cancel, handoff_tools: Vec::new() };
+                let compaction = Self::compaction(&config, &providers, &role.model);
+                let turn = Turn { provider, model, effort, tools, max_steps: config.chain.max_steps, cancel, compaction, start_tokens: inner.context_tokens, handoff_tools: Vec::new() };
                 Work::Solo(Box::new(turn), role.model)
             };
             (work, std::mem::take(&mut inner.history))
@@ -266,17 +381,22 @@ impl Session {
         let session = self.clone();
         tokio::spawn(async move {
             let mut history = history;
-            let (reason, roles) = match work {
+            let (reason, roles, context_tokens) = match work {
                 Work::Team(chain) => {
                     let outcome = run_chain(&chain, &mut history, &*session).await;
-                    (outcome.reason, outcome.roles)
+                    (outcome.reason, outcome.roles, outcome.context_tokens)
                 }
                 Work::Solo(turn, model) => {
                     let outcome = run_turn(&turn, &mut history, &*session).await;
-                    let cost_usd = catalog::cost_usd(&model, &outcome.usage);
-                    (outcome.reason, vec![RoleUsage { role: "solo".into(), model, usage: outcome.usage, cost_usd }])
+                    let mut roles = vec![RoleUsage { role: "solo".into(), cost_usd: catalog::cost_usd(&model, &outcome.usage), model, usage: outcome.usage }];
+                    if let (Some(compaction), true) = (&turn.compaction, outcome.summary_usage.requests > 0) {
+                        let cost_usd = catalog::cost_usd(&compaction.reference, &outcome.summary_usage);
+                        roles.push(RoleUsage { role: "summary".into(), model: compaction.reference.clone(), usage: outcome.summary_usage, cost_usd });
+                    }
+                    (outcome.reason, roles, outcome.context_tokens)
                 }
             };
+            session.inner.lock().unwrap().context_tokens = context_tokens;
             session.finish(history, reason, roles);
         });
         true
@@ -295,6 +415,7 @@ impl Session {
                 Err(error) => tracing::error!("session {}: {error}", self.id),
             }
             inner.running = None;
+            inner.questions.clear();
             let mut usage = Usage::default();
             let mut cost_usd = Some(0.0);
             for role in &by_role {
@@ -318,6 +439,37 @@ impl Session {
 enum Work {
     Solo(Box<Turn>, String),
     Team(Box<Chain>),
+}
+
+/// Puts the questions of the tools to the screens of the session.
+struct Screens(Arc<Session>);
+
+#[async_trait::async_trait]
+impl Asker for Screens {
+    async fn authorize(&self, folder: &Path, path: &Path) -> bool {
+        let session = &self.0;
+        let waiting = {
+            let mut inner = session.inner.lock().unwrap();
+            let id = inner.next_question;
+            inner.next_question += 1;
+            let (answer, waiting) = oneshot::channel();
+            inner.questions.insert(id, answer);
+            let text = format!("Authorize writing in {} (asked for {})?", folder.display(), path.display());
+            session.emit_locked(&mut inner, EventKind::Question { id, text, path: folder.to_path_buf() });
+            waiting
+        };
+        // A stopped turn drops the question: that is a refusal.
+        if !waiting.await.unwrap_or(false) {
+            return false;
+        }
+        let mut config = session.shared.config.write().unwrap();
+        if config.authorize(folder) {
+            if let Err(error) = config.save(&session.shared.paths) {
+                tracing::error!("the authorization could not be saved: {error:#}");
+            }
+        }
+        true
+    }
 }
 
 impl Sink for Session {

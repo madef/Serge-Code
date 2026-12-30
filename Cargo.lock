@@ -1884,7 +1884,9 @@ name = "serge-code"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
+ "libc",
  "rustyline",
  "serde_json",
  "serge-code-core",

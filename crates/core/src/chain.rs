@@ -23,11 +23,16 @@ pub struct Chain {
     /// What the developers may touch. The lead and the reviewer only read.
     pub tools: ToolContext,
     pub cancel: CancellationToken,
+    /// The session's own folder, where before/after screenshots are kept.
+    pub session_dir: Option<std::path::PathBuf>,
+    /// Size of the lead's conversation at the end of the previous turn.
+    pub start_tokens: u64,
 }
 
 pub struct ChainOutcome {
     pub reason: EndReason,
     pub roles: Vec<RoleUsage>,
+    pub context_tokens: u64,
 }
 
 /// What each role spent.
@@ -249,22 +254,26 @@ impl Delegation<'_> {
             provider,
             model: name,
             effort,
-            tools: ToolContext { access: Access::Full, ..self.chain.tools.clone() },
+            tools: ToolContext { access: Access::Full, sees: catalog::lookup(model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
             cancel: self.chain.cancel.clone(),
+            compaction: crate::session::Session::compaction(&self.chain.config, &self.chain.providers, model),
+            start_tokens: 0,
             handoff_tools: Vec::new(),
         })
     }
 
+    /// Records what a developer spent, its summaries included.
+    fn account(&mut self, worker: &Worker, spent: (Usage, Usage)) {
+        self.ledger.add("developer", &worker.model, &spent.0);
+        if let Some(compaction) = &worker.turn.compaction {
+            self.ledger.add("summary", &compaction.reference, &spent.1);
+        }
+    }
+
     async fn work(&mut self, worker: &mut Worker) {
-        let outcome = run_turn(&worker.turn, &mut worker.history, &RoleSink { inner: self.sink, role: "developer" }).await;
-        self.ledger.add("developer", &worker.model, &outcome.usage);
-        worker.report = match outcome.reason {
-            EndReason::Done => last_text(&worker.history).unwrap_or_else(|| "[no report]".into()),
-            EndReason::Error => "[the developer stopped on an error from its provider; its work may be unfinished]".into(),
-            EndReason::StepLimit => "[the developer reached the step limit; its work may be unfinished]".into(),
-            EndReason::Stopped => "[stopped by the user]".into(),
-        };
+        let spent = work(self.sink, worker).await;
+        self.account(worker, spent);
     }
 
     async fn run_checks(&self, commands: &[String]) -> Vec<CheckResult> {
@@ -315,12 +324,14 @@ impl Delegation<'_> {
             provider,
             model,
             effort,
-            tools: ToolContext { access: Access::Read, ..self.chain.tools.clone() },
+            tools: ToolContext { access: Access::Read, asker: None, sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
             cancel: self.chain.cancel.clone(),
+            compaction: None,
+            start_tokens: 0,
             handoff_tools: vec![review_spec()],
         };
-        let mut history = vec![Message::System { content: prompt::reviewer_prompt(cwd, &self.chain.tools.roots) }, Message::User { content: input }];
+        let mut history = vec![Message::System { content: prompt::reviewer_prompt(cwd, &self.chain.tools.roots) }, Message::user(input)];
         for _ in 0..2 {
             let outcome = run_turn(&turn, &mut history, &RoleSink { inner: self.sink, role: "reviewer" }).await;
             self.ledger.add("reviewer", &role.model, &outcome.usage);
@@ -338,7 +349,7 @@ impl Delegation<'_> {
             if outcome.reason != EndReason::Done {
                 break;
             }
-            history.push(Message::User { content: "Finish by calling submit_review with your verdict.".into() });
+            history.push(Message::user("Finish by calling submit_review with your verdict."));
         }
         None
     }
@@ -362,6 +373,8 @@ impl Delegation<'_> {
         let outline: Vec<String> = plan.tasks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t.title)).collect();
 
         let mut workers: Vec<Worker> = Vec::new();
+        // Tasks that name different files are done at the same time; the others one after the other.
+        let together = total > 1 && disjoint(&plan.tasks);
         for (index, task) in plan.tasks.iter().enumerate() {
             let model = task.model.clone().filter(|m| models.contains(m)).unwrap_or_else(|| models[0].clone());
             let effort = task.effort.clone().filter(|e| efforts.contains(e)).or_else(|| default_effort.clone()).map(|e| catalog::fit_effort(&model, &e));
@@ -370,7 +383,6 @@ impl Delegation<'_> {
                 Err(error) => return format!("Error: {error}"),
             };
             let title = if total > 1 { format!("{}/{total} {}", index + 1, task.title) } else { task.title.clone() };
-            self.sink.event(EventKind::Stage { role: "developer".into(), title, model: model.clone(), effort });
             let mut brief = format!("Task: {}\n\n{}\n", task.title, task.brief);
             if !task.files.is_empty() {
                 brief.push_str(&format!("\nFiles concerned: {}\n", task.files.join(", ")));
@@ -383,16 +395,39 @@ impl Delegation<'_> {
             if total > 1 {
                 brief.push_str(&format!("\nThe whole work is split into these tasks; you do only number {}:\n{}\n", index + 1, outline.join("\n")));
             }
+            if together {
+                brief.push_str("\nOther developers work at the same time on the other tasks: touch only the files of your task.\n");
+            }
             if !plan.criteria.is_empty() {
                 brief.push_str(&format!("\nWhat must be true at the end of the whole work:\n{}\n", bullet(&plan.criteria)));
             }
             if !plan.checks.is_empty() {
                 brief.push_str(&format!("\nChecks that will be run after your work:\n{}\n", plan.checks.iter().map(|c| format!("$ {c}")).collect::<Vec<_>>().join("\n")));
             }
-            let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots, &listing) }, Message::User { content: brief }];
-            let mut worker = Worker { turn, history, model, report: String::new() };
+            let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots, &listing) }, Message::user(brief)];
+            let mut worker = Worker { turn, history, model: model.clone(), report: String::new() };
+            if together {
+                self.sink.event(EventKind::Stage { role: "developer".into(), title, model, effort });
+                workers.push(worker);
+                continue;
+            }
+            self.sink.event(EventKind::Stage { role: "developer".into(), title, model, effort });
             self.work(&mut worker).await;
             workers.push(worker);
+            if self.stopped() {
+                return "Stopped by the user.".into();
+            }
+        }
+        if together {
+            let sink = self.sink;
+            let spent = futures_util::future::join_all(workers.iter_mut().map(|worker| work(sink, worker))).await;
+            for (index, spent) in spent.into_iter().enumerate() {
+                let (model, summarizer) = (workers[index].model.clone(), workers[index].turn.compaction.as_ref().map(|c| c.reference.clone()));
+                self.ledger.add("developer", &model, &spent.0);
+                if let Some(summarizer) = summarizer {
+                    self.ledger.add("summary", &summarizer, &spent.1);
+                }
+            }
             if self.stopped() {
                 return "Stopped by the user.".into();
             }
@@ -454,7 +489,7 @@ impl Delegation<'_> {
             if workers.len() == 1 {
                 let mut worker = workers.remove(0);
                 self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: worker.model.clone(), effort: worker.turn.effort.clone() });
-                worker.history.push(Message::User { content: fix });
+                worker.history.push(Message::user(fix));
                 self.work(&mut worker).await;
                 workers.push(worker);
             } else {
@@ -467,7 +502,7 @@ impl Delegation<'_> {
                 };
                 self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: model.clone(), effort });
                 let brief = format!("Other developers did this work:\n{}\n\n{fix}\nThe changes so far:\n{}", outline.join("\n"), clip(&diff));
-                let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots, &listing) }, Message::User { content: brief }];
+                let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots, &listing) }, Message::user(brief)];
                 let mut worker = Worker { turn, history, model, report: String::new() };
                 self.work(&mut worker).await;
                 workers.push(worker);
@@ -510,6 +545,24 @@ impl Delegation<'_> {
     }
 }
 
+/// One developer does its task. Returns what it spent: its own requests, and the summaries.
+async fn work(sink: &dyn Sink, worker: &mut Worker) -> (Usage, Usage) {
+    let outcome = run_turn(&worker.turn, &mut worker.history, &RoleSink { inner: sink, role: "developer" }).await;
+    worker.report = match outcome.reason {
+        EndReason::Done => last_text(&worker.history).unwrap_or_else(|| "[no report]".into()),
+        EndReason::Error => "[the developer stopped on an error from its provider; its work may be unfinished]".into(),
+        EndReason::StepLimit => "[the developer reached the step limit; its work may be unfinished]".into(),
+        EndReason::Stopped => "[stopped by the user]".into(),
+    };
+    (outcome.usage, outcome.summary_usage)
+}
+
+/// True when no file is named by two tasks: such tasks can be done at the same time.
+fn disjoint(tasks: &[Task]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    tasks.iter().all(|task| !task.files.is_empty() && task.files.iter().all(|file| seen.insert(file.trim_start_matches("./").to_string())))
+}
+
 fn first_lines(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= count {
@@ -529,7 +582,7 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         Ok(resolved) => resolved,
         Err(error) => {
             sink.event(EventKind::Error { message: format!("{error:#}") });
-            return ChainOutcome { reason: EndReason::Error, roles: Vec::new() };
+            return ChainOutcome { reason: EndReason::Error, roles: Vec::new(), context_tokens: chain.start_tokens };
         }
     };
     let plan_only = chain.tools.access == Access::Read;
@@ -544,7 +597,7 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         .iter()
         .rev()
         .find_map(|m| match m {
-            Message::User { content } => Some(content.clone()),
+            Message::User { content, .. } => Some(content.clone()),
             _ => None,
         })
         .unwrap_or_default();
@@ -555,24 +608,30 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         tools: ToolContext { access: if plan_only { Access::Read } else { Access::ReadAndRun }, ..chain.tools.clone() },
         max_steps: config.chain.max_steps,
         cancel: chain.cancel.clone(),
+        compaction: crate::session::Session::compaction(config, &chain.providers, &lead_model),
+        start_tokens: chain.start_tokens,
         handoff_tools: if plan_only { Vec::new() } else { vec![delegate_spec(config, &skill_names)] },
     };
+    let summarizer = lead.compaction.as_ref().map(|c| c.reference.clone());
     let mut delegations = 0;
     loop {
         let outcome = run_turn(&lead, history, sink).await;
         ledger.add("lead", &lead_model, &outcome.usage);
+        if let Some(summarizer) = &summarizer {
+            ledger.add("summary", summarizer, &outcome.summary_usage);
+        }
         let Some((calls, index)) = outcome.handoff else {
-            return ChainOutcome { reason: outcome.reason, roles: ledger.finish() };
+            return ChainOutcome { reason: outcome.reason, roles: ledger.finish(), context_tokens: outcome.context_tokens };
         };
         delegations += 1;
         if delegations > config.chain.max_delegations {
             answer_handoff(history, &calls, index, "Not run: the limit of delegations for one turn is reached.".into());
-            return ChainOutcome { reason: EndReason::StepLimit, roles: ledger.finish() };
+            return ChainOutcome { reason: EndReason::StepLimit, roles: ledger.finish(), context_tokens: outcome.context_tokens };
         }
         let report = Delegation { chain, sink, ledger: &mut ledger, request: &request }.run(&calls[index].arguments).await;
         answer_handoff(history, &calls, index, report);
         if chain.cancel.is_cancelled() {
-            return ChainOutcome { reason: EndReason::Stopped, roles: ledger.finish() };
+            return ChainOutcome { reason: EndReason::Stopped, roles: ledger.finish(), context_tokens: outcome.context_tokens };
         }
     }
 }
@@ -600,7 +659,7 @@ mod tests {
         config.roles.reviewer = Some(crate::config::Role { model: "test/reviewer".into(), ..Default::default() });
         let mut tools = crate::tools::test_context(dir);
         tools.access = access;
-        Chain { providers: Providers::single("test", provider), config, tools, cancel: CancellationToken::new() }
+        Chain { providers: Providers::single("test", provider), config, tools, cancel: CancellationToken::new(), session_dir: None, start_tokens: 0 }
     }
 
     #[tokio::test]
@@ -618,7 +677,7 @@ mod tests {
             say("Done: out.txt is there and says good."),
         ]));
         let chain = chain(dir.path(), provider.clone(), Access::Full);
-        let mut history = vec![Message::User { content: "Create out.txt saying good".into() }];
+        let mut history = vec![Message::user("Create out.txt saying good")];
         let sink = Recorder::default();
         let outcome = run_chain(&chain, &mut history, &sink).await;
 
@@ -643,10 +702,10 @@ mod tests {
         assert!(names(1).contains(&"edit_file") && !names(1).contains(&"delegate"));
         assert!(names(3).contains(&"submit_review") && !names(3).contains(&"run_command"));
         // The reviewer sees the request, the new file and the failed check.
-        let Message::User { content: review_input } = &requests[3].messages[1] else { panic!("no review input") };
+        let Message::User { content: review_input, .. } = &requests[3].messages[1] else { panic!("no review input") };
         assert!(review_input.contains("Create out.txt saying good") && review_input.contains("new file: out.txt") && review_input.contains("FAILED"));
         // The developer gets the remark and the failing check back.
-        let Message::User { content: fix } = requests[4].messages.last().unwrap() else { panic!("no fix") };
+        let Message::User { content: fix, .. } = requests[4].messages.last().unwrap() else { panic!("no fix") };
         assert!(fix.contains("it must say good") && fix.contains("grep -q good out.txt"));
         // The lead gets the whole report.
         let Message::Tool { content: report, .. } = requests[7].messages.last().unwrap() else { panic!("no report") };
@@ -665,7 +724,7 @@ mod tests {
             say("Done, but the check could not run."),
         ]));
         let chain = chain(dir.path(), provider.clone(), Access::Full);
-        let mut history = vec![Message::User { content: "Create out.txt".into() }];
+        let mut history = vec![Message::user("Create out.txt")];
         let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
         assert_eq!(outcome.reason, EndReason::Done);
         let requests = provider.requests.lock().unwrap();
@@ -687,7 +746,7 @@ mod tests {
             say("The check still fails."),
         ]));
         let chain = chain(dir.path(), provider.clone(), Access::Full);
-        let mut history = vec![Message::User { content: "Create out.txt".into() }];
+        let mut history = vec![Message::user("Create out.txt")];
         let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
         assert_eq!(outcome.reason, EndReason::Done);
         let reviews = outcome.roles.iter().find(|r| r.role == "reviewer").unwrap().usage.requests;
@@ -704,13 +763,37 @@ mod tests {
         let provider = Arc::new(Scripted::new(vec![call("l1", "delegate", plan), say("Nothing to commit."), say("Nothing was changed.")]));
         let mut chain = chain(dir.path(), provider.clone(), Access::Full);
         chain.tools.skills = Arc::new(skills::discover(dir.path(), dir.path(), dir.path()));
-        let mut history = vec![Message::User { content: "Commit".into() }];
+        let mut history = vec![Message::user("Commit")];
         run_chain(&chain, &mut history, &Recorder::default()).await;
         let requests = provider.requests.lock().unwrap();
         // The lead sees the list and may name a skill; the developer gets the instructions themselves.
         assert!(matches!(&requests[0].messages[0], Message::System { content } if content.contains("- commit:")));
         assert!(requests[0].tools.iter().any(|t| t.name == "delegate" && t.parameters.to_string().contains("fix-failing-tests")));
-        assert!(matches!(&requests[1].messages[1], Message::User { content } if content.contains("Skill \"commit\"") && content.contains("Do not push")));
+        assert!(matches!(&requests[1].messages[1], Message::User { content, .. } if content.contains("Skill \"commit\"") && content.contains("Do not push")));
+    }
+
+    #[tokio::test]
+    async fn tasks_on_different_files_are_done_at_the_same_time() {
+        let dir = repo();
+        // Each developer waits a second: together they take one second, not two.
+        let plan = r#"{"tasks":[{"title":"A","brief":"wait","files":["a.txt"]},{"title":"B","brief":"wait","files":["b.txt"]}]}"#;
+        let provider = Arc::new(Scripted::new(vec![
+            call("l1", "delegate", plan),
+            call("d1", "run_command", r#"{"command":"sleep 1"}"#),
+            call("d2", "run_command", r#"{"command":"sleep 1"}"#),
+            say("Done A."),
+            say("Done B."),
+            say("Both done."),
+        ]));
+        let chain = chain(dir.path(), provider.clone(), Access::Full);
+        let mut history = vec![Message::user("Do A and B")];
+        let started = std::time::Instant::now();
+        let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
+        assert_eq!(outcome.reason, EndReason::Done);
+        assert!(started.elapsed() < std::time::Duration::from_millis(1800), "took {:?}", started.elapsed());
+        assert!(disjoint(&[Task { title: "a".into(), brief: "".into(), files: vec!["x".into()], model: None, effort: None, skills: vec![] }]));
+        let same = |f: &str| Task { title: "t".into(), brief: "".into(), files: vec![f.into()], model: None, effort: None, skills: vec![] };
+        assert!(!disjoint(&[same("x"), same("./x")]));
     }
 
     #[tokio::test]
@@ -718,7 +801,7 @@ mod tests {
         let dir = repo();
         let provider = Arc::new(Scripted::new(vec![call("l1", "read_file", r#"{"path":"README.md"}"#), say("It says start.")]));
         let chain = chain(dir.path(), provider, Access::Full);
-        let mut history = vec![Message::User { content: "What does the README say?".into() }];
+        let mut history = vec![Message::user("What does the README say?")];
         let sink = Recorder::default();
         let outcome = run_chain(&chain, &mut history, &sink).await;
         assert_eq!(outcome.reason, EndReason::Done);
@@ -731,7 +814,7 @@ mod tests {
         let dir = repo();
         let provider = Arc::new(Scripted::new(vec![say("Plan: change README.md.")]));
         let chain = chain(dir.path(), provider.clone(), Access::Read);
-        let mut history = vec![Message::User { content: "Plan it".into() }];
+        let mut history = vec![Message::user("Plan it")];
         run_chain(&chain, &mut history, &Recorder::default()).await;
         let requests = provider.requests.lock().unwrap();
         assert!(!requests[0].tools.iter().any(|t| t.name == "delegate"));
@@ -743,7 +826,7 @@ mod tests {
         let dir = repo();
         let provider = Arc::new(Scripted::new(vec![call("l1", "delegate", r#"{"tasks":"do it"}"#), say("I could not delegate.")]));
         let chain = chain(dir.path(), provider.clone(), Access::Full);
-        let mut history = vec![Message::User { content: "Do it".into() }];
+        let mut history = vec![Message::user("Do it")];
         let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
         assert_eq!(outcome.reason, EndReason::Done);
         let requests = provider.requests.lock().unwrap();

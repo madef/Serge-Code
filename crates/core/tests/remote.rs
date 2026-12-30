@@ -37,7 +37,7 @@ async fn host(answers: Vec<&str>, max_devices: usize) -> Host {
     let port = config.remote.port;
     let answers = answers
         .into_iter()
-        .map(|text| ChatResponse { content: text.into(), usage: Usage { input_tokens: 1, cached_tokens: 0, output_tokens: 1, requests: 1 }, ..ChatResponse::default() })
+        .map(|text| ChatResponse { content: text.into(), usage: Usage { input_tokens: 1, cached_tokens: 0, output_tokens: 1, requests: 1, ..Usage::default() }, ..ChatResponse::default() })
         .collect();
     let service = Service::new(paths.clone(), config, Providers::single("test", Arc::new(Scripted::new(answers)))).unwrap();
     tokio::spawn(service.serve(bind(&paths).unwrap()));
@@ -67,7 +67,7 @@ async fn ask(client: &Client, events: &mut Events, project: &std::path::Path, te
     let reply = client.request(RequestBody::NewSession { cwd: project.to_path_buf(), mode: None }).await.unwrap();
     let id = reply["session"]["id"].as_str().unwrap().to_string();
     client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
-    client.request(RequestBody::Send { session: id, text: text.into(), go: Some(true) }).await.unwrap();
+    client.request(RequestBody::Send { session: id, text: text.into(), go: Some(true), attachments: vec![] }).await.unwrap();
     until_turn_end(events).await
 }
 
@@ -241,7 +241,7 @@ async fn a_device_finds_its_session_again_after_the_host_restarts() {
     config.authorize(&project.path().canonicalize().unwrap());
     config.save(&paths).unwrap();
     let address = format!("127.0.0.1:{}", config.remote.port);
-    let say = |text: &str| ChatResponse { content: text.into(), usage: Usage { input_tokens: 1, cached_tokens: 0, output_tokens: 1, requests: 1 }, ..ChatResponse::default() };
+    let say = |text: &str| ChatResponse { content: text.into(), usage: Usage { input_tokens: 1, cached_tokens: 0, output_tokens: 1, requests: 1, ..Usage::default() }, ..ChatResponse::default() };
 
     let first = Service::new(paths.clone(), Config::load(&paths).unwrap(), Providers::single("test", Arc::new(Scripted::new(vec![say("Before.")])))).unwrap();
     tokio::spawn(first.clone().serve(bind(&paths).unwrap()));
@@ -254,7 +254,7 @@ async fn a_device_finds_its_session_again_after_the_host_restarts() {
     let reply = connected.client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap();
     let session = reply["session"]["id"].as_str().unwrap().to_string();
     connected.client.request(RequestBody::Attach { session: session.clone(), after_seq: 0 }).await.unwrap();
-    connected.client.request(RequestBody::Send { session: session.clone(), text: "one".into(), go: Some(true) }).await.unwrap();
+    connected.client.request(RequestBody::Send { session: session.clone(), text: "one".into(), go: Some(true), attachments: vec![] }).await.unwrap();
     let seen = until_turn_end(&mut connected.events).await;
     let last_seq = seen.len() as u64;
 
@@ -272,7 +272,7 @@ async fn a_device_finds_its_session_again_after_the_host_restarts() {
     let mut back = connect(&device, &address, None, "laptop").await.unwrap();
     assert!(!back.paired);
     back.client.request(RequestBody::Attach { session: session.clone(), after_seq: last_seq }).await.unwrap();
-    back.client.request(RequestBody::Send { session, text: "two".into(), go: Some(true) }).await.unwrap();
+    back.client.request(RequestBody::Send { session, text: "two".into(), go: Some(true), attachments: vec![] }).await.unwrap();
     let more = until_turn_end(&mut back.events).await;
     assert!(more.iter().any(|k| matches!(k, EventKind::AssistantText { text } if text == "After.")));
     assert!(!more.iter().any(|k| matches!(k, EventKind::AssistantText { text } if text == "Before.")), "nothing already seen is sent again");

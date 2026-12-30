@@ -9,7 +9,14 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-pub const MISTRAL_BASE: &str = "https://api.mistral.ai";
+/// The dialects of the chat-completions format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    Mistral,
+    OpenAi,
+    /// Ollama, OpenRouter, Z.ai and any other service that speaks the format.
+    Compatible,
+}
 
 /// Requests that start alike share the provider's prompt cache under this key.
 const CACHE_KEY: &str = "serge-code";
@@ -20,25 +27,24 @@ const RETRIES: u32 = 4;
 pub struct ChatCompletions {
     base: String,
     key: String,
+    flavor: Flavor,
+    /// Name of the provider in the configuration, to look models up in the catalogue.
+    name: String,
     http: reqwest::Client,
 }
 
 impl ChatCompletions {
-    pub fn new(base: String, key: String) -> Self {
+    pub fn new(base: String, key: String, flavor: Flavor, name: &str) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .user_agent(concat!("serge-code/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("HTTP client");
-        Self { base: base.trim_end_matches('/').to_string(), key, http }
+        Self { base: base.trim_end_matches('/').to_string(), key, flavor, name: name.to_string(), http }
     }
 
     fn url(&self) -> String {
-        if self.base.ends_with("/v1") {
-            format!("{}/chat/completions", self.base)
-        } else {
-            format!("{}/v1/chat/completions", self.base)
-        }
+        format!("{}/chat/completions", self.base)
     }
 
     async fn attempt(
@@ -106,7 +112,8 @@ impl Provider for ChatCompletions {
         request: ChatRequest,
         deltas: Option<UnboundedSender<String>>,
     ) -> Result<ChatResponse, ProviderError> {
-        let body = request_body(&request);
+        let sees = crate::catalog::lookup(&format!("{}/{}", self.name, request.model)).map(|m| m.images).unwrap_or(true);
+        let body = request_body(&request, self.flavor, sees);
         let mut tries = 0;
         loop {
             let mut sent_text = false;
@@ -135,16 +142,23 @@ fn is_mistral_5(model: &str) -> bool {
     model.starts_with("mistral-5")
 }
 
-pub fn request_body(request: &ChatRequest) -> Value {
-    let messages: Vec<Value> = request.messages.iter().map(wire_message).collect();
+/// `sees`: whether the model takes images; when it does not, it is told where they are.
+pub fn request_body(request: &ChatRequest, flavor: Flavor, sees: bool) -> Value {
+    let messages: Vec<Value> = request.messages.iter().map(|m| wire_message(m, flavor, sees)).collect();
     let mut body = json!({
         "model": request.model,
         "messages": messages,
         "stream": true,
-        "prompt_cache_key": CACHE_KEY,
     });
-    if !is_mistral_5(&request.model) {
-        body["temperature"] = json!(0.2);
+    match flavor {
+        Flavor::Mistral => {
+            body["prompt_cache_key"] = json!(CACHE_KEY);
+            if !is_mistral_5(&request.model) {
+                body["temperature"] = json!(0.2);
+            }
+        }
+        // Reasoning models refuse a temperature; usage must be asked for in a stream.
+        Flavor::OpenAi | Flavor::Compatible => body["stream_options"] = json!({"include_usage": true}),
     }
     if let Some(effort) = &request.effort {
         body["reasoning_effort"] = json!(effort);
@@ -161,14 +175,31 @@ pub fn request_body(request: &ChatRequest) -> Value {
     body
 }
 
-fn wire_message(message: &Message) -> Value {
+fn wire_message(message: &Message, flavor: Flavor, sees: bool) -> Value {
     match message {
         Message::System { content } => json!({"role": "system", "content": content}),
-        Message::User { content } => json!({"role": "user", "content": content}),
-        Message::Assistant { content, tool_calls } if tool_calls.is_empty() => {
+        Message::User { content, attachments } if attachments.is_empty() => json!({"role": "user", "content": content}),
+        Message::User { content, attachments } => {
+            let mut text = content.clone();
+            let mut parts: Vec<Value> = Vec::new();
+            for attachment in attachments {
+                let data = attachment.base64().map(|b64| format!("data:{};base64,{b64}", attachment.media_type));
+                match data {
+                    Some(url) if attachment.is_image() && sees => parts.push(match flavor {
+                        Flavor::Mistral => json!({"type": "image_url", "image_url": url}),
+                        _ => json!({"type": "image_url", "image_url": {"url": url}}),
+                    }),
+                    Some(url) if attachment.is_pdf() && flavor == Flavor::OpenAi => parts.push(json!({"type": "file", "file": {"file_data": url, "filename": attachment.name}})),
+                    _ => text.push_str(&format!("\n\n{}", attachment.as_text())),
+                }
+            }
+            parts.insert(0, json!({"type": "text", "text": text}));
+            json!({"role": "user", "content": parts})
+        }
+        Message::Assistant { content, tool_calls, .. } if tool_calls.is_empty() => {
             json!({"role": "assistant", "content": content})
         }
-        Message::Assistant { content, tool_calls } => {
+        Message::Assistant { content, tool_calls, .. } => {
             let calls: Vec<Value> = tool_calls
                 .iter()
                 .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}))
@@ -223,6 +254,7 @@ impl Accumulator {
                     cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
                     output_tokens: output,
                     requests: 1,
+                    ..Usage::default()
                 };
             }
         }
@@ -281,6 +313,7 @@ impl Accumulator {
                 .collect(),
             usage: self.usage,
             finish_reason: self.finish_reason,
+            raw: None,
         }
     }
 }
@@ -295,15 +328,19 @@ mod tests {
         let mut request = ChatRequest {
             model: "mistral-5-flash".into(),
             effort: Some("high".into()),
-            messages: vec![Message::User { content: "hi".into() }],
+            messages: vec![Message::user("hi")],
             tools: vec![],
         };
-        let body = request_body(&request);
+        let body = request_body(&request, Flavor::Mistral, true);
         assert!(body.get("temperature").is_none());
         assert_eq!(body["reasoning_effort"], "high");
         assert!(body.get("tools").is_none());
         request.model = "mistral-large-4".into();
-        assert_eq!(request_body(&request)["temperature"], 0.2);
+        assert_eq!(request_body(&request, Flavor::Mistral, true)["temperature"], 0.2);
+        // OpenAI: no temperature, and the usage asked for in the stream.
+        let openai = request_body(&request, Flavor::OpenAi, true);
+        assert!(openai.get("temperature").is_none() && openai.get("prompt_cache_key").is_none());
+        assert_eq!(openai["stream_options"]["include_usage"], true);
     }
 
     #[test]
@@ -312,18 +349,39 @@ mod tests {
             model: "m".into(),
             effort: None,
             messages: vec![
-                Message::Assistant {
-                    content: String::new(),
-                    tool_calls: vec![ToolCall { id: "abc".into(), name: "read_file".into(), arguments: "{\"path\":\"a\"}".into() }],
-                },
+                Message::assistant("", vec![ToolCall { id: "abc".into(), name: "read_file".into(), arguments: "{\"path\":\"a\"}".into() }]),
                 Message::Tool { tool_call_id: "abc".into(), name: "read_file".into(), content: "x".into() },
             ],
             tools: vec![ToolSpec { name: "read_file", description: "d", parameters: json!({"type": "object"}) }],
         };
-        let body = request_body(&request);
+        let body = request_body(&request, Flavor::Mistral, true);
         assert_eq!(body["messages"][0]["tool_calls"][0]["function"]["name"], "read_file");
         assert_eq!(body["messages"][1]["tool_call_id"], "abc");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+    }
+
+    #[test]
+    fn an_image_goes_as_an_image_only_to_a_model_that_sees() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = dir.path().join("shot.png");
+        std::fs::write(&picture, [0x89, b'P', b'N', b'G']).unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, "remember the milk").unwrap();
+        let attachments = vec![
+            crate::provider::Attachment { name: "shot.png".into(), media_type: "image/png".into(), path: picture },
+            crate::provider::Attachment { name: "notes.txt".into(), media_type: "text/plain".into(), path: notes },
+        ];
+        let request = ChatRequest { model: "m".into(), effort: None, messages: vec![Message::User { content: "look".into(), attachments }], tools: vec![] };
+        let seeing = request_body(&request, Flavor::OpenAi, true);
+        let parts = seeing["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0]["text"].as_str().unwrap().contains("remember the milk"));
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,iVBORw==");
+        assert_eq!(request_body(&request, Flavor::Mistral, true)["messages"][0]["content"][1]["image_url"], "data:image/png;base64,iVBORw==");
+        let blind = request_body(&request, Flavor::Mistral, false);
+        let parts = blind["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0]["text"].as_str().unwrap().contains("shot.png (image/png, 4 bytes), saved at"));
     }
 
     #[test]

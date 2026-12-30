@@ -3,7 +3,7 @@
 use serde_json::Value;
 use serge_code_core::client::{Client, Events};
 use serge_code_core::config::{Config, Paths, SendMode};
-use serge_code_core::protocol::{EndReason, EventKind, RequestBody, ServerMessage, Usage};
+use serge_code_core::protocol::{EndReason, EventKind, RequestBody, ServerMessage, Upload, Usage};
 use serge_code_core::provider::scripted::Scripted;
 use serge_code_core::provider::{ChatResponse, Message, Providers, ToolCall};
 use serge_code_core::service::{bind, Service};
@@ -12,13 +12,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn say(text: &str) -> ChatResponse {
-    ChatResponse { content: text.into(), usage: Usage { input_tokens: 10, cached_tokens: 0, output_tokens: 2, requests: 1 }, ..ChatResponse::default() }
+    ChatResponse { content: text.into(), usage: Usage { input_tokens: 10, cached_tokens: 0, output_tokens: 2, requests: 1, ..Usage::default() }, ..ChatResponse::default() }
 }
 
 fn call(name: &str, arguments: &str) -> ChatResponse {
     ChatResponse {
         tool_calls: vec![ToolCall { id: "c1".into(), name: name.into(), arguments: arguments.into() }],
-        usage: Usage { input_tokens: 5, cached_tokens: 0, output_tokens: 1, requests: 1 },
+        usage: Usage { input_tokens: 5, cached_tokens: 0, output_tokens: 1, requests: 1, ..Usage::default() },
         ..ChatResponse::default()
     }
 }
@@ -69,10 +69,10 @@ async fn queued_messages_wait_for_go_and_two_screens_see_the_same_journal() {
     let (first, mut first_events) = Client::connect(&paths.socket).await.unwrap();
     let id = session_id(&first.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
     first.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
-    let sent = first.request(RequestBody::Send { session: id.clone(), text: "first part".into(), go: None }).await.unwrap();
+    let sent = first.request(RequestBody::Send { session: id.clone(), text: "first part".into(), go: None, attachments: vec![] }).await.unwrap();
     assert_eq!(sent["started"], false);
-    first.request(RequestBody::Send { session: id.clone(), text: "second part".into(), go: None }).await.unwrap();
-    first.request(RequestBody::Send { session: id.clone(), text: "a mistake".into(), go: None }).await.unwrap();
+    first.request(RequestBody::Send { session: id.clone(), text: "second part".into(), go: None, attachments: vec![] }).await.unwrap();
+    first.request(RequestBody::Send { session: id.clone(), text: "a mistake".into(), go: None, attachments: vec![] }).await.unwrap();
     assert_eq!(first.request(RequestBody::Unqueue { session: id.clone(), message: 3 }).await.unwrap()["removed"], true);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(provider.requests.lock().unwrap().is_empty(), "no model is called before /go");
@@ -93,7 +93,7 @@ async fn queued_messages_wait_for_go_and_two_screens_see_the_same_journal() {
     assert_eq!(std::fs::read_to_string(project.path().join("out.txt")).unwrap(), "made\n");
     {
         let requests = provider.requests.lock().unwrap();
-        assert!(matches!(&requests[0].messages[1], Message::User { content } if content == "first part\n\nsecond part"));
+        assert!(matches!(&requests[0].messages[1], Message::User { content, .. } if content == "first part\n\nsecond part"));
     }
 
     // The service stops and starts again: the session is still there, whole.
@@ -107,7 +107,7 @@ async fn queued_messages_wait_for_go_and_two_screens_see_the_same_journal() {
     assert_eq!(listed["sessions"][0]["title"], "first part");
     let last = seqs.len() as u64;
     third.request(RequestBody::Attach { session: id.clone(), after_seq: last }).await.unwrap();
-    third.request(RequestBody::Send { session: id.clone(), text: "and now?".into(), go: None }).await.unwrap();
+    third.request(RequestBody::Send { session: id.clone(), text: "and now?".into(), go: None, attachments: vec![] }).await.unwrap();
     let seen_third = until_turn_end(&mut third_events).await;
     assert_eq!(seen_third[0].0, last + 1, "only what is new is sent to a screen that knows the rest");
     // The model gets the whole earlier conversation back.
@@ -142,11 +142,102 @@ async fn a_message_sent_during_the_work_starts_when_it_ends() {
     let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
     let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
     client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
-    client.request(RequestBody::Send { session: id.clone(), text: "one".into(), go: None }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "one".into(), go: None, attachments: vec![] }).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    client.request(RequestBody::Send { session: id.clone(), text: "two".into(), go: None }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "two".into(), go: None, attachments: vec![] }).await.unwrap();
     until_turn_end(&mut events).await;
     let second = until_turn_end(&mut events).await;
     assert!(second.iter().any(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text == "Two.")));
     assert_eq!(provider.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_joined_to_a_message_reaches_the_model_and_survives_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![say("I see the picture.")]));
+    let service = start(&paths, config(project.path(), SendMode::Queue), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    // "iVBORw==" is the four bytes that start a PNG file.
+    let picture = Upload { name: "mock up.png".into(), media_type: None, data: "iVBORw==".into() };
+    client.request(RequestBody::Send { session: id.clone(), text: "look at @mock".into(), go: Some(false), attachments: vec![picture] }).await.unwrap();
+
+    // The service restarts before the work starts: the file is still joined.
+    service.shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(events);
+    start(&paths, config(project.path(), SendMode::Queue), provider.clone()).await;
+    let (client, fresh) = Client::connect(&paths.socket).await.unwrap();
+    events = fresh;
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Go { session: id.clone() }).await.unwrap();
+    let seen = until_turn_end(&mut events).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Queued { attachments, .. } if attachments.len() == 1 && attachments[0].media_type == "image/png" && attachments[0].size == 4)));
+    let requests = provider.requests.lock().unwrap();
+    let Message::User { attachments, .. } = &requests[0].messages[1] else { panic!("no user message") };
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(std::fs::read(&attachments[0].path).unwrap(), [0x89, b'P', b'N', b'G']);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writing_outside_the_authorized_folders_is_put_to_the_screens() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().canonicalize().unwrap().join("note.txt");
+    let paths = Paths::under(home.path());
+    let write = format!("{{\"path\":{:?},\"content\":\"hello\"}}", target.to_string_lossy());
+    let provider = Arc::new(Scripted::new(vec![call("write_file", &write), say("Written.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "write it".into(), go: None, attachments: vec![] }).await.unwrap();
+    // The work waits for the answer of a screen.
+    let question = loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
+        if let ServerMessage::Event { event, .. } = message {
+            if let EventKind::Question { id, path, .. } = event.kind {
+                assert_eq!(path, elsewhere.path().canonicalize().unwrap());
+                break id;
+            }
+        }
+    };
+    assert!(!target.exists());
+    client.request(RequestBody::Answer { session: id.clone(), question, allow: true }).await.unwrap();
+    let seen = until_turn_end(&mut events).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Answered { allow: true, .. })));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+    // The folder is now authorized for good.
+    assert!(Config::load(&paths).unwrap().is_allowed(&target));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_moves_into_its_own_worktree_and_shows_its_diff() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("a.txt"), "one\n").unwrap();
+    for args in [vec!["init", "-q"], vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "start"]] {
+        assert!(std::process::Command::new("git").args(&args).current_dir(project.path()).status().unwrap().success());
+    }
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![call("edit_file", r#"{"path":"a.txt","old_string":"one","new_string":"two"}"#), say("Changed.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    let moved = client.request(RequestBody::Worktree { session: id.clone() }).await.unwrap();
+    let worktree = std::path::PathBuf::from(moved["cwd"].as_str().unwrap());
+    assert!(worktree.starts_with(home.path().canonicalize().unwrap()) && worktree.join("a.txt").exists());
+    client.request(RequestBody::Send { session: id.clone(), text: "change it".into(), go: None, attachments: vec![] }).await.unwrap();
+    until_turn_end(&mut events).await;
+    // The change is in the worktree; the original folder is untouched.
+    assert_eq!(std::fs::read_to_string(worktree.join("a.txt")).unwrap(), "two\n");
+    assert_eq!(std::fs::read_to_string(project.path().join("a.txt")).unwrap(), "one\n");
+    let diff = client.request(RequestBody::Diff { session: id }).await.unwrap();
+    assert!(diff["diff"].as_str().unwrap().contains("-one") && diff["diff"].as_str().unwrap().contains("+two"));
+    assert!(diff["status"].as_str().unwrap().contains("a.txt"));
 }

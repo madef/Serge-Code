@@ -11,7 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.192"
 rustyline = "19.0.0"
 serde_json = "1.0.157"
 serge-code-core = { path = "../core" }

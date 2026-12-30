@@ -27,8 +27,29 @@ Study the code, then answer with a concrete plan: the files to change, what chan
 /// Longest project instruction file passed to a model, in characters.
 const MAX_INSTRUCTIONS: usize = 20_000;
 
-fn instructions(cwd: &Path) -> String {
+static MEMORY_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Where the user's memory file is, so that every prompt can include it.
+pub fn set_memory_dir(dir: std::path::PathBuf) {
+    let _ = MEMORY_DIR.set(dir);
+}
+
+/// What was remembered in earlier sessions, about the user and about this project.
+fn memory(cwd: &Path) -> String {
     let mut out = String::new();
+    let files = [(MEMORY_DIR.get().map(|d| d.join("memory.md")), "about the user"), (Some(cwd.join(".serge-code/memory.md")), "about this project")];
+    for (file, what) in files {
+        let Some(text) = file.and_then(|f| std::fs::read_to_string(f).ok()).filter(|t| !t.trim().is_empty()) else {
+            continue;
+        };
+        let text: String = text.chars().take(8_000).collect();
+        out.push_str(&format!("\n\nRemembered from earlier sessions, {what}:\n{}", text.trim()));
+    }
+    out
+}
+
+fn instructions(cwd: &Path) -> String {
+    let mut out = memory(cwd);
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let Ok(text) = std::fs::read_to_string(cwd.join(name)) else {
             continue;

@@ -86,13 +86,15 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
             ok: false,
             content: format!("exit code {}\n{text}", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown (killed by a signal)".into())),
             summary: format!("exit {} {last}", code.unwrap_or(-1)).trim().to_string(),
+            images: Vec::new(),
         },
         End::Timeout => ToolOutput {
             ok: false,
             content: format!("The command was stopped after {} seconds without finishing. Output so far:\n{text}", timeout.as_secs()),
             summary: format!("stopped after {} s", timeout.as_secs()),
+            images: Vec::new(),
         },
-        End::Stopped => ToolOutput { ok: false, content: format!("The user stopped the command. Output so far:\n{text}"), summary: "stopped by the user".into() },
+        End::Stopped => ToolOutput { ok: false, content: format!("The user stopped the command. Output so far:\n{text}"), summary: "stopped by the user".into(), images: Vec::new() },
     }
 }
 

@@ -22,6 +22,10 @@ pub struct Renderer {
     pub total: Usage,
     pub cost: f64,
     pub cost_unknown: bool,
+    /// A question of the service waiting for an answer on this screen.
+    pub question: Option<u64>,
+    /// Address of the follow-up site, as this screen must show it.
+    pub site: Option<String>,
 }
 
 impl Renderer {
@@ -40,6 +44,8 @@ impl Renderer {
             total: Usage::default(),
             cost: 0.0,
             cost_unknown: false,
+            question: None,
+            site: None,
         }
     }
 
@@ -121,7 +127,29 @@ impl Renderer {
         let replay = event.seq <= self.replay_until;
         match &event.kind {
             EventKind::SessionCreated { .. } | EventKind::TitleChanged { .. } => {}
-            EventKind::Queued { id, text } => {
+            EventKind::Question { id, path, .. } => {
+                self.flush(&mut out);
+                if !replay {
+                    self.question = Some(*id);
+                    out.push(format!("{}\n  {}\n{}", t(self.lang, Msg::AskWrite), path.display(), t(self.lang, Msg::AskWriteHow)));
+                }
+            }
+            EventKind::Answered { id, allow } => {
+                if self.question == Some(*id) {
+                    self.question = None;
+                }
+                out.push(self.dim(t(self.lang, if *allow { Msg::Answered } else { Msg::Refused })));
+            }
+            EventKind::Compacted { tokens } => out.push(self.dim(&format!("⇣ {} {}", t(self.lang, Msg::Compacted), number(self.lang, *tokens)))),
+            EventKind::FolderChanged { cwd } => out.push(self.dim(&format!("{} {}", t(self.lang, Msg::FolderNow), cwd.display()))),
+            EventKind::Captures { path, pages } => {
+                let base = self.site.clone().unwrap_or_default();
+                out.push(format!("{} {pages} · {base}{path}", t(self.lang, Msg::CapturesReady)));
+            }
+            EventKind::Queued { id, text, attachments } => {
+                for joined in attachments {
+                    out.push(self.dim(&format!("  📎 {} ({}, {})", joined.name, joined.media_type, number(self.lang, joined.size))));
+                }
                 self.queued.push(*id);
                 let mine = !replay && self.own.front().map(|own| own == text).unwrap_or(false);
                 if mine {
@@ -277,8 +305,8 @@ mod tests {
     fn own_messages_are_not_echoed_but_others_are() {
         let mut r = Renderer::new(Lang::En, false);
         r.sent("mine");
-        assert!(r.handle(&event(1, EventKind::Queued { id: 1, text: "mine".into() })).is_empty());
-        let other = r.handle(&event(2, EventKind::Queued { id: 2, text: "theirs".into() }));
+        assert!(r.handle(&event(1, EventKind::Queued { id: 1, text: "mine".into(), attachments: vec![] })).is_empty());
+        let other = r.handle(&event(2, EventKind::Queued { id: 2, text: "theirs".into(), attachments: vec![] }));
         assert_eq!(other[0], "› theirs");
         assert_eq!(r.queued, [1, 2]);
         r.handle(&event(3, EventKind::TurnStarted { messages: vec![1, 2], model: "m".into(), mode: Mode::Auto }));
@@ -288,7 +316,7 @@ mod tests {
     #[test]
     fn the_end_of_a_turn_shows_its_cost() {
         let mut r = Renderer::new(Lang::Fr, false);
-        let usage = Usage { input_tokens: 12000, cached_tokens: 8000, output_tokens: 300, requests: 2 };
+        let usage = Usage { input_tokens: 12000, cached_tokens: 8000, output_tokens: 300, requests: 2, ..Usage::default() };
         let lines = r.handle(&event(1, EventKind::TurnEnded { reason: EndReason::Done, usage, cost_usd: Some(0.0042), by_role: Vec::new() }));
         assert_eq!(lines, ["■ terminé · 12\u{202f}000 jetons en entrée (8\u{202f}000 en cache) · 300 en sortie · 0,0042 $"]);
         assert!(!r.working);

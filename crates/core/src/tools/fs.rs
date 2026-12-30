@@ -53,6 +53,57 @@ pub async fn read_file(ctx: &ToolContext, args: &Value) -> ToolOutput {
     ToolOutput::ok(out, format!("{shown} ({shown_lines} lines)"))
 }
 
+pub async fn view_image(ctx: &ToolContext, args: &Value) -> ToolOutput {
+    let Some(raw) = text_arg(args, &["path", "file_path"]) else {
+        return ToolOutput::error("missing \"path\"");
+    };
+    let path = match resolve_read(ctx, raw) {
+        Ok(path) => path,
+        Err(message) => return ToolOutput::error(message),
+    };
+    let shown = display(ctx, &path);
+    let media_type = crate::provider::media_type_of(&shown);
+    if !media_type.starts_with("image/") {
+        return ToolOutput::error(format!("{shown} is not an image this tool can show (PNG, JPEG, GIF, WebP)"));
+    }
+    match tokio::fs::metadata(&path).await {
+        Err(e) => return ToolOutput::error(format!("{shown}: {e}")),
+        Ok(meta) if meta.len() > 10 * 1024 * 1024 => return ToolOutput::error(format!("{shown} is too large to show ({} bytes)", meta.len())),
+        Ok(_) => {}
+    }
+    let mut output = ToolOutput::ok(format!("{shown} is shown to you after the results of this step."), format!("{shown} shown"));
+    output.images.push(crate::provider::Attachment { name: shown, media_type: media_type.to_string(), path });
+    output
+}
+
+/// Appends a fact to the memory file of the project or of the user.
+pub async fn remember(ctx: &ToolContext, args: &Value) -> ToolOutput {
+    let Some(text) = text_arg(args, &["text"]).map(str::trim).filter(|t| !t.is_empty()) else {
+        return ToolOutput::error("missing \"text\"");
+    };
+    let file = match (args["scope"].as_str(), &ctx.memory_dir) {
+        (Some("user"), Some(dir)) => dir.join("memory.md"),
+        _ => ctx.cwd.join(".serge-code/memory.md"),
+    };
+    if let Some(parent) = file.parent() {
+        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+            return ToolOutput::error(format!("{}: {e}", parent.display()));
+        }
+    }
+    let mut existing = tokio::fs::read_to_string(&file).await.unwrap_or_default();
+    if existing.contains(text) {
+        return ToolOutput::ok("Already remembered.", "already remembered");
+    }
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push('\n');
+    }
+    existing.push_str(&format!("- {}\n", text.replace('\n', " ")));
+    match tokio::fs::write(&file, existing).await {
+        Ok(()) => ToolOutput::ok("Remembered.", format!("remembered in {}", display(ctx, &file))),
+        Err(e) => ToolOutput::error(format!("{}: {e}", file.display())),
+    }
+}
+
 pub async fn list_dir(ctx: &ToolContext, args: &Value) -> ToolOutput {
     let raw = text_arg(args, &["path"]).unwrap_or(".");
     let path = match resolve_read(ctx, raw) {

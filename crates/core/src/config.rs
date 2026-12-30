@@ -58,6 +58,11 @@ impl Paths {
         self.config_dir.join("remote")
     }
 
+    /// Worktrees made for sessions. On disk, never in /tmp.
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.data_dir.join("worktrees")
+    }
+
     pub fn log_file(&self) -> PathBuf {
         self.data_dir.join("service.log")
     }
@@ -76,6 +81,46 @@ pub struct Config {
     pub chain: Chain,
     pub console: Console,
     pub remote: Remote,
+    pub context: ContextLimits,
+    pub site: Site,
+}
+
+/// How long conversations are kept within what a model can read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextLimits {
+    /// Share of a model's context window at which the conversation is
+    /// replaced by its summary.
+    pub compact_at: f64,
+    /// Summarize earlier than the share above says: at this many tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_at_tokens: Option<u64>,
+}
+
+impl Default for ContextLimits {
+    fn default() -> Self {
+        Self { compact_at: 0.7, compact_at_tokens: None }
+    }
+}
+
+/// The follow-up site: before/after screenshots, documents, mock-ups.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Site {
+    pub port: u16,
+    /// Address the site listens on: plain HTTP, local by default.
+    pub bind: String,
+    /// Address of the site as seen from outside, when a tunnel or a proxy
+    /// publishes it. Unset: links use the local address everywhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    pub enabled: bool,
+}
+
+impl Default for Site {
+    fn default() -> Self {
+        Self { port: 4781, bind: "127.0.0.1".into(), public_url: None, enabled: true }
+    }
 }
 
 /// Remote access: other machines reach this service through an encrypted channel.
@@ -120,6 +165,8 @@ impl Default for Config {
             chain: Chain::default(),
             console: Console::default(),
             remote: Remote::default(),
+            context: ContextLimits::default(),
+            site: Site::default(),
         }
     }
 }
@@ -321,6 +368,21 @@ pub fn split_model(reference: &str) -> Result<(&str, &str)> {
 struct KeysFile {
     #[serde(default)]
     keys: BTreeMap<String, String>,
+}
+
+/// Writes the API key of a provider in the keys file, readable by its owner only.
+pub fn store_key(paths: &Paths, name: &str, key: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = paths.keys_file();
+    let mut stored: toml::Table = std::fs::read_to_string(&file).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+    let keys = stored.entry("keys").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let Some(keys) = keys.as_table_mut() {
+        keys.insert(name.to_string(), toml::Value::String(key.to_string()));
+    }
+    std::fs::create_dir_all(&paths.config_dir)?;
+    std::fs::write(&file, toml::to_string(&stored)?)?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
 }
 
 /// Finds the API key of a provider: `env:NAME`, a literal, or the keys file.

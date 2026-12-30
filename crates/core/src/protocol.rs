@@ -40,6 +40,39 @@ pub enum RequestBody {
         text: String,
         #[serde(default)]
         go: Option<bool>,
+        /// Files joined to the message: images, documents, anything.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Upload>,
+    },
+    /// Answers a question the service asked the screens of a session.
+    Answer { session: String, question: u64, allow: bool },
+    /// The changes of the session's folder against its last commit.
+    Diff { session: String },
+    /// Moves the session into a Git worktree of its own.
+    Worktree { session: String },
+    ProviderList,
+    /// Adds or replaces a provider, then lists its models: the test of the key.
+    ProviderAdd {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        base_url: Option<String>,
+    },
+    ProviderRemove { name: String },
+    /// The models a provider offers, with what the catalogue knows of them.
+    ProviderModels { name: String },
+    /// The models of a provider kept for the roles.
+    ModelsSet { provider: String, models: Vec<String> },
+    RoleList,
+    /// Changes the model or the effort of a role, for every session.
+    RoleSet {
+        role: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
     },
     /// Starts the work on the queued messages.
     Go { session: String },
@@ -62,6 +95,25 @@ pub enum RequestBody {
     /// Forgets a device, by name or fingerprint, and drops its connections.
     RemoteRevoke { device: String },
     Shutdown,
+}
+
+/// A file sent with a message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Upload {
+    pub name: String,
+    /// Guessed from the name when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    /// The content, in base64.
+    pub data: String,
+}
+
+/// A file joined to a queued message, as the journal records it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Joined {
+    pub name: String,
+    pub media_type: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,7 +152,21 @@ pub enum EventKind {
     SessionCreated { cwd: PathBuf, title: String },
     TitleChanged { title: String },
     /// A user message waiting for the work to start.
-    Queued { id: u64, text: String },
+    Queued {
+        id: u64,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Joined>,
+    },
+    /// The service asks the screens; the first answer wins.
+    Question { id: u64, text: String, path: PathBuf },
+    Answered { id: u64, allow: bool },
+    /// The conversation grew too long and was replaced by its summary.
+    Compacted { tokens: u64 },
+    /// The session now works in another folder (a worktree).
+    FolderChanged { cwd: PathBuf },
+    /// Before/after screenshots are ready on the follow-up site, at this path.
+    Captures { path: String, pages: usize },
     Unqueued { id: u64 },
     TurnStarted { messages: Vec<u64>, model: String, mode: Mode },
     AssistantText { text: String },
@@ -157,6 +223,9 @@ pub struct Usage {
     /// Part of `input_tokens` read from the provider's cache.
     #[serde(default)]
     pub cached_tokens: u64,
+    /// Part of `input_tokens` written to the cache, where that is billed apart.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_tokens: u64,
     pub output_tokens: u64,
     #[serde(default)]
     pub requests: u64,
@@ -173,10 +242,15 @@ pub struct RoleUsage {
     pub cost_usd: Option<f64>,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 impl Usage {
     pub fn add(&mut self, other: &Usage) {
         self.input_tokens += other.input_tokens;
         self.cached_tokens += other.cached_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
         self.output_tokens += other.output_tokens;
         self.requests += other.requests;
     }
@@ -202,7 +276,7 @@ mod tests {
     fn request_is_one_flat_object() {
         let request = Request {
             id: 3,
-            body: RequestBody::Send { session: "ab".into(), text: "hi".into(), go: Some(false) },
+            body: RequestBody::Send { session: "ab".into(), text: "hi".into(), go: Some(false), attachments: vec![] },
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["op"], "send");
@@ -225,7 +299,7 @@ mod tests {
     fn event_message_round_trips() {
         let message = ServerMessage::Event {
             session: "ab".into(),
-            event: Event { seq: 7, time: 1, kind: EventKind::Queued { id: 2, text: "x".into() } },
+            event: Event { seq: 7, time: 1, kind: EventKind::Queued { id: 2, text: "x".into(), attachments: vec![] } },
         };
         let line = serde_json::to_string(&message).unwrap();
         let back: ServerMessage = serde_json::from_str(&line).unwrap();
@@ -233,7 +307,7 @@ mod tests {
             ServerMessage::Event { session, event } => {
                 assert_eq!(session, "ab");
                 assert_eq!(event.seq, 7);
-                assert_eq!(event.kind, EventKind::Queued { id: 2, text: "x".into() });
+                assert_eq!(event.kind, EventKind::Queued { id: 2, text: "x".into(), attachments: vec![] });
             }
             other => panic!("unexpected {other:?}"),
         }

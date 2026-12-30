@@ -87,6 +87,7 @@ impl Service {
     /// Reads the configuration and the keys, then builds the service.
     pub fn from_disk(paths: Paths) -> Result<Arc<Self>> {
         let config = Config::load(&paths)?;
+        crate::prompt::set_memory_dir(paths.config_dir.join("memory"));
         crate::prompt::set_language(match crate::i18n::Lang::detect(config.language.as_deref()) {
             crate::i18n::Lang::Fr => "French",
             crate::i18n::Lang::En => "English",
@@ -150,7 +151,7 @@ impl Service {
                 continue;
             }
             let reply = match serde_json::from_str::<Request>(&line) {
-                Ok(request) => match self.handle(request.body, &out, &mut follows, &origin) {
+                Ok(request) => match self.handle(request.body, &out, &mut follows, &origin).await {
                     Ok(data) => ServerMessage::Reply { id: request.id, ok: true, data, error: None },
                     Err(error) => ServerMessage::Reply { id: request.id, ok: false, data: Value::Null, error: Some(format!("{error:#}")) },
                 },
@@ -163,6 +164,21 @@ impl Service {
         }
     }
 
+    /// The models a provider lists, with what the catalogue knows of each.
+    fn describe(provider: &str, listed: Vec<crate::provider::Listed>) -> Vec<Value> {
+        let mut models: Vec<Value> = listed
+            .into_iter()
+            .map(|model| {
+                let known = crate::catalog::lookup(&format!("{provider}/{}", model.id));
+                json!({"id": model.id, "context": known.map(|k| k.context).or(model.context), "images": known.map(|k| k.images).or(model.images),
+                       "known": known.is_some(), "input": known.map(|k| k.input), "output": known.map(|k| k.output)})
+            })
+            .collect();
+        // The models the catalogue knows come first: they are the ones with a price.
+        models.sort_by_key(|m| !m["known"].as_bool().unwrap_or(false));
+        models
+    }
+
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }
@@ -171,12 +187,18 @@ impl Service {
         self.sessions.lock().unwrap().get(id).cloned().with_context(|| format!("unknown_session: {id}"))
     }
 
-    fn handle(self: &Arc<Self>, body: RequestBody, out: &UnboundedSender<String>, follows: &mut HashMap<String, JoinHandle<()>>, origin: &Origin) -> Result<Value> {
+    async fn handle(self: &Arc<Self>, body: RequestBody, out: &UnboundedSender<String>, follows: &mut HashMap<String, JoinHandle<()>>, origin: &Origin) -> Result<Value> {
         // A remote screen does everything a local one does, except stopping
         // the service and managing remote access itself.
         let local_only = matches!(
             body,
-            RequestBody::Shutdown | RequestBody::RemoteOpen | RequestBody::RemoteClose | RequestBody::RemotePair { .. } | RequestBody::RemoteRevoke { .. }
+            RequestBody::Shutdown
+                | RequestBody::RemoteOpen
+                | RequestBody::RemoteClose
+                | RequestBody::RemotePair { .. }
+                | RequestBody::RemoteRevoke { .. }
+                | RequestBody::ProviderAdd { .. }
+                | RequestBody::ProviderRemove { .. }
         );
         if local_only && matches!(origin, Origin::Remote { .. }) {
             bail!("not_allowed_remotely");
@@ -193,8 +215,11 @@ impl Service {
                     "send": config.console.send,
                     "language": config.language,
                     "folders": config.folders.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
-                    "model": solo.model,
-                    "model_ready": providers.resolve(&solo.model).is_ok(),
+                    "site": if config.site.enabled { json!({"local": format!("http://{}:{}", if config.site.bind == "0.0.0.0" { "127.0.0.1" } else { &config.site.bind }, config.site.port), "public": config.site.public_url}) } else { Value::Null },
+                    "team": config.chain.team,
+                    "model": if config.chain.team { config.roles.lead.model.clone() } else { solo.model.clone() },
+                    "solo_model": solo.model,
+                    "model_ready": providers.resolve(if config.chain.team { &config.roles.lead.model } else { &solo.model }).is_ok(),
                     "sessions": self.sessions.lock().unwrap().len(),
                 }))
             }
@@ -266,14 +291,106 @@ impl Service {
                 }
                 Ok(Value::Null)
             }
-            RequestBody::Send { session, text, go } => {
-                if text.trim().is_empty() {
+            RequestBody::Send { session, text, go, attachments } => {
+                if text.trim().is_empty() && attachments.is_empty() {
                     bail!("empty_message");
                 }
                 let session = self.session(&session)?;
                 let go = go.unwrap_or_else(|| self.shared.config.read().unwrap().console.send == SendMode::Direct);
-                let id = session.send(text, go);
+                let id = session.send(text, attachments, go)?;
                 Ok(json!({"id": id, "started": go}))
+            }
+            RequestBody::Answer { session, question, allow } => Ok(json!({"answered": self.session(&session)?.answer(question, allow)})),
+            RequestBody::Diff { session } => self.session(&session)?.diff(),
+            RequestBody::Worktree { session } => Ok(json!({"cwd": self.session(&session)?.worktree()?})),
+            RequestBody::ProviderList => {
+                let config = self.shared.config.read().unwrap();
+                let providers: Vec<Value> = config
+                    .providers
+                    .iter()
+                    .map(|(name, provider)| {
+                        json!({"name": name, "kind": provider.kind, "base_url": crate::provider::base_url(provider),
+                               "has_key": crate::config::resolve_key(&self.shared.paths, name, provider).is_some() || provider.kind == "ollama",
+                               "models": provider.models})
+                    })
+                    .collect();
+                Ok(json!({"providers": providers, "kinds": crate::provider::KINDS.iter().map(|(kind, _)| *kind).collect::<Vec<_>>()}))
+            }
+            RequestBody::ProviderAdd { name, kind, key, base_url } => {
+                anyhow::ensure!(crate::provider::KINDS.iter().any(|(k, _)| *k == kind), "unknown_kind: {kind}");
+                anyhow::ensure!(!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "the name of a provider is made of letters, digits and dashes");
+                let provider = crate::config::ProviderConfig { kind, key: None, base_url, models: Vec::new() };
+                // The key goes to the keys file, never to the configuration.
+                if let Some(key) = key.filter(|k| !k.trim().is_empty()) {
+                    crate::config::store_key(&self.shared.paths, &name, key.trim())?;
+                }
+                let listed = crate::provider::list_models(&self.shared.paths, &name, &provider).await;
+                {
+                    let mut config = self.shared.config.write().unwrap();
+                    let kept = config.providers.get(&name).map(|p| p.models.clone()).unwrap_or_default();
+                    config.providers.insert(name.clone(), crate::config::ProviderConfig { models: kept, ..provider });
+                    config.save(&self.shared.paths)?;
+                    *self.shared.providers.write().unwrap() = Providers::from_config(&self.shared.paths, &config);
+                }
+                match listed {
+                    Ok(models) => Ok(json!({"models": Self::describe(&name, models)})),
+                    // The provider is kept: its list of models may simply not exist.
+                    Err(error) => Ok(json!({"models": [], "warning": format!("{error:#}")})),
+                }
+            }
+            RequestBody::ProviderRemove { name } => {
+                let mut config = self.shared.config.write().unwrap();
+                config.providers.remove(&name).with_context(|| format!("unknown_provider: {name}"))?;
+                config.save(&self.shared.paths)?;
+                *self.shared.providers.write().unwrap() = Providers::from_config(&self.shared.paths, &config);
+                Ok(Value::Null)
+            }
+            RequestBody::ProviderModels { name } => {
+                let provider = self.shared.config.read().unwrap().providers.get(&name).cloned().with_context(|| format!("unknown_provider: {name}"))?;
+                let listed = crate::provider::list_models(&self.shared.paths, &name, &provider).await?;
+                Ok(json!({"models": Self::describe(&name, listed), "kept": provider.models}))
+            }
+            RequestBody::ModelsSet { provider, models } => {
+                let mut config = self.shared.config.write().unwrap();
+                config.providers.get_mut(&provider).with_context(|| format!("unknown_provider: {provider}"))?.models = models;
+                config.save(&self.shared.paths)?;
+                Ok(Value::Null)
+            }
+            RequestBody::RoleList => {
+                let config = self.shared.config.read().unwrap();
+                Ok(json!({"roles": config.roles, "team": config.chain.team}))
+            }
+            RequestBody::RoleSet { role, model, effort } => {
+                let mut config = self.shared.config.write().unwrap();
+                if let Some(model) = &model {
+                    crate::config::split_model(model)?;
+                    self.shared.providers.read().unwrap().resolve(model)?;
+                }
+                let empty = crate::config::Role::default;
+                let roles = &mut config.roles;
+                let target = match role.as_str() {
+                    "lead" | "chef" => &mut roles.lead,
+                    "developer" | "developpeur" => &mut roles.developer,
+                    "reviewer" | "relecteur" => roles.reviewer.get_or_insert_with(empty),
+                    "integrator" | "integrateur" => roles.integrator.get_or_insert_with(empty),
+                    "summary" | "resume" => roles.summary.get_or_insert_with(empty),
+                    "solo" => roles.solo.get_or_insert_with(empty),
+                    other => bail!("unknown_role: {other}"),
+                };
+                if let Some(model) = model {
+                    // Developers are a list the lead picks from: the model given leads it.
+                    if matches!(role.as_str(), "developer" | "developpeur") {
+                        target.models.retain(|m| m != &model);
+                        target.models.insert(0, model);
+                    } else {
+                        target.model = model;
+                    }
+                }
+                if let Some(effort) = effort {
+                    target.effort = Some(effort);
+                }
+                config.save(&self.shared.paths)?;
+                Ok(json!({"roles": config.roles}))
             }
             RequestBody::Go { session } => Ok(json!({"started": self.session(&session)?.go()})),
             RequestBody::Unqueue { session, message } => Ok(json!({"removed": self.session(&session)?.unqueue(message)})),

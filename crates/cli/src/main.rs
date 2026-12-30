@@ -51,6 +51,11 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Model providers: add one with its key, list, remove
+    Provider {
+        #[command(subcommand)]
+        action: ProviderAction,
+    },
     /// Remote access to this machine: status, open, close, pair, revoke
     Remote {
         #[command(subcommand)]
@@ -72,6 +77,101 @@ enum Command {
         #[command(subcommand)]
         action: FolderAction,
     },
+}
+
+#[derive(Subcommand)]
+enum ProviderAction {
+    /// Add a provider: where the key comes from, the key, then the models to keep
+    Add,
+    /// List the providers
+    List,
+    /// Remove a provider
+    Remove { name: String },
+}
+
+fn ask(prompt: &str) -> Result<String> {
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+/// Reads a line without showing it: for an API key.
+fn ask_secret(prompt: &str) -> Result<String> {
+    use std::os::fd::AsRawFd;
+    let fd = std::io::stdin().as_raw_fd();
+    let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+    let terminal = unsafe { libc::tcgetattr(fd, &mut settings) } == 0;
+    if terminal {
+        let mut hidden = settings;
+        hidden.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) };
+    }
+    let typed = ask(prompt);
+    if terminal {
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) };
+        println!();
+    }
+    typed
+}
+
+async fn provider(action: ProviderAction, paths: &Paths) -> Result<()> {
+    let (client, _events) = connect_or_start(paths).await?;
+    let lang = Lang::detect(client.request(RequestBody::Status).await?["language"].as_str());
+    let fr = lang == Lang::Fr;
+    let listing = client.request(RequestBody::ProviderList).await?;
+    match action {
+        ProviderAction::List => {
+            for provider in listing["providers"].as_array().into_iter().flatten() {
+                let key = t(lang, if provider["has_key"].as_bool().unwrap_or(false) { Msg::ProviderKey } else { Msg::ProviderNoKey });
+                println!("{} ({}) · {} · {key}", provider["name"].as_str().unwrap_or(""), provider["kind"].as_str().unwrap_or(""), provider["base_url"].as_str().unwrap_or(""));
+            }
+        }
+        ProviderAction::Remove { name } => {
+            client.request(RequestBody::ProviderRemove { name }).await?;
+            println!("{}", t(lang, Msg::ProviderRemoved));
+        }
+        ProviderAction::Add => {
+            let kinds: Vec<String> = listing["kinds"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
+            println!("{}", if fr { "D'où vient la clé ?" } else { "Where does the key come from?" });
+            for (index, kind) in kinds.iter().enumerate() {
+                println!("{:>3}. {kind}", index + 1);
+            }
+            let chosen = ask(if fr { "Numéro : " } else { "Number: " })?;
+            let kind = chosen.parse::<usize>().ok().and_then(|n| kinds.get(n.wrapping_sub(1))).cloned().context(if fr { "choix inconnu" } else { "unknown choice" })?;
+            let name = Some(ask(&format!("{} [{kind}] : ", if fr { "Nom" } else { "Name" }))?).filter(|n| !n.is_empty()).unwrap_or_else(|| kind.clone());
+            let base_url = match kind.as_str() {
+                "openai-compatible" => Some(ask(if fr { "Adresse de l'API (jusqu'à /v1) : " } else { "API address (up to /v1): " })?),
+                "ollama" => Some(ask(if fr { "Adresse [http://localhost:11434/v1] : " } else { "Address [http://localhost:11434/v1]: " })?).filter(|a| !a.is_empty()),
+                _ => None,
+            };
+            let key = if kind == "ollama" { None } else { Some(ask_secret(if fr { "Clé d'API (masquée) : " } else { "API key (hidden): " })?) };
+            let reply = client.request(RequestBody::ProviderAdd { name: name.clone(), kind, key, base_url }).await?;
+            if let Some(warning) = reply["warning"].as_str() {
+                println!("{} {warning}", t(lang, Msg::Error));
+            }
+            let models: Vec<serde_json::Value> = reply["models"].as_array().cloned().unwrap_or_default();
+            if models.is_empty() {
+                println!("{}", if fr { "Fournisseur enregistré. Sa liste de modèles n'a pas pu être lue : donne les noms avec /model." } else { "Provider saved. Its list of models could not be read: give the names with /model." });
+                return Ok(());
+            }
+            for (index, model) in models.iter().enumerate() {
+                println!("{}", console::model_line(lang, index, model, &[]));
+            }
+            let chosen = ask(if fr { "Modèles à garder (numéros séparés par des virgules ; Entrée : ceux dont le prix est connu) : " } else { "Models to keep (numbers separated by commas; Enter: those with a known price): " })?;
+            let kept: Vec<String> = if chosen.is_empty() {
+                models.iter().filter(|m| m["known"].as_bool().unwrap_or(false)).filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
+            } else {
+                chosen.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).filter_map(|n| models.get(n.wrapping_sub(1))).filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
+            };
+            println!("{} {}", t(lang, Msg::ModelsKept), kept.join(", "));
+            client.request(RequestBody::ModelsSet { provider: name.clone(), models: kept }).await?;
+            println!("{}", t(lang, Msg::ModelUsage));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -242,6 +342,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Service { action }) => service(action, &paths).await,
+        Some(Command::Provider { action }) => provider(action, &paths).await,
         Some(Command::Connect { address, token, name }) => console::run_remote(paths, address, token, name, cli.plan).await,
         Some(Command::Remote { action }) => {
             let (client, _events) = connect_or_start(&paths).await?;

@@ -29,6 +29,7 @@ const BUILT_IN: &[(&str, &[(&str, &str)])] = &[
     ("fix-failing-tests", &[("SKILL.md", include_str!("../skills/fix-failing-tests/SKILL.md"))]),
     ("commit", &[("SKILL.md", include_str!("../skills/commit/SKILL.md"))]),
     ("explain-code", &[("SKILL.md", include_str!("../skills/explain-code/SKILL.md"))]),
+    ("merge-request", &[("SKILL.md", include_str!("../skills/merge-request/SKILL.md"))]),
     (
         "browser-check",
         &[("SKILL.md", include_str!("../skills/browser-check/SKILL.md")), ("scripts/layout.js", include_str!("../skills/browser-check/scripts/layout.js"))],
@@ -238,6 +239,7 @@ pub fn load(skill: &Skill) -> String {
 pub fn expand(skills: &[Skill], message: &str) -> Option<String> {
     let rest = message.trim_start().strip_prefix('/')?;
     let (name, arguments) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let name = if name == "mr" || name == "pr" { "merge-request" } else { name };
     let skill = skills.iter().find(|s| s.name == name && s.user_invocable)?;
     let arguments = arguments.trim();
     let request = if arguments.is_empty() { "Do it now.".to_string() } else { format!("The user's request: {arguments}") };

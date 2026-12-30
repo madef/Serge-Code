@@ -8,7 +8,7 @@ use rustyline::{DefaultEditor, ExternalPrinter};
 use serge_code_core::client::{connect_or_start, Client, Events};
 use serge_code_core::config::Paths;
 use serge_code_core::i18n::{t, Lang, Msg};
-use serge_code_core::protocol::{EndReason, EventKind, Mode, RequestBody, ServerMessage, SessionInfo};
+use serge_code_core::protocol::{EndReason, EventKind, Mode, RequestBody, ServerMessage, SessionInfo, Upload};
 use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -126,6 +126,47 @@ pub fn remote_lines(lang: Lang, status: &serde_json::Value) -> Vec<String> {
     lines
 }
 
+/// The files named in a message as `@path`: they are read on this machine
+/// and sent with the message, wherever the service runs. Also returns the
+/// names that look like paths and are not files.
+pub fn uploads_in(text: &str) -> (Vec<Upload>, Vec<String>) {
+    use base64::Engine;
+    let (mut uploads, mut missing) = (Vec::new(), Vec::new());
+    for token in text.split_whitespace().filter(|t| t.starts_with('@') && t.len() > 1) {
+        let raw = token[1..].trim_end_matches([',', ';', ')', '?', '!']);
+        let path = match raw.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+            None => PathBuf::from(raw),
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) if path.is_file() => {
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| raw.to_string());
+                uploads.push(Upload { name, media_type: None, data: base64::engine::general_purpose::STANDARD.encode(bytes) });
+            }
+            // `@word` that is not a file is just text, unless it looks like a path.
+            _ if raw.contains('/') || raw.contains('.') => missing.push(raw.to_string()),
+            _ => {}
+        }
+    }
+    (uploads, missing)
+}
+
+/// One model of a provider's list: its number, what is known of it, and whether it is kept.
+pub fn model_line(lang: Lang, index: usize, model: &serde_json::Value, kept: &[&str]) -> String {
+    let id = model["id"].as_str().unwrap_or("");
+    let mark = if kept.contains(&id) { "✓" } else { " " };
+    let price = match (model["input"].as_f64(), model["output"].as_f64()) {
+        (Some(input), Some(output)) => format!("  ${input} / ${output}"),
+        _ => String::new(),
+    };
+    let context = model["context"].as_u64().map(|c| format!("  {} jetons", serge_code_core::i18n::number(lang, c))).unwrap_or_default();
+    let images = match model["images"].as_bool() {
+        Some(true) => "  images",
+        _ => "",
+    };
+    format!("{mark}{:>3}. {id}{price}{context}{images}", index + 1)
+}
+
 pub fn token_lines(lang: Lang, reply: &serde_json::Value) -> Vec<String> {
     vec![
         format!("{} {}", t(lang, Msg::RemoteToken), reply["minutes"]),
@@ -144,6 +185,11 @@ impl Console {
             let line = format!("{} {host}", t(self.lang, Msg::ConnectedTo));
             self.out.line(&line);
         }
+        // The local address everywhere, unless a public one is set and this screen is remote.
+        self.renderer.site = match (&self.remote, status["site"]["public"].as_str()) {
+            (Some(_), Some(public)) => Some(public.trim_end_matches('/').to_string()),
+            _ => status["site"]["local"].as_str().map(str::to_string),
+        };
         let send = if status["send"] == "queue" { Msg::SendQueue } else { Msg::SendDirect };
         let line = format!(
             "Serge Code {} · {} · {} · {}",
@@ -217,7 +263,9 @@ impl Console {
         if let Some(session) = self.session.take() {
             let _ = self.client.request(RequestBody::Detach { session }).await;
         }
+        let site = self.renderer.site.take();
         self.renderer = Renderer::new(self.lang, self.color);
+        self.renderer.site = site;
         self.expecting = false;
     }
 
@@ -238,8 +286,9 @@ impl Console {
             self.session = Some(info.id);
         }
         let session = self.session.clone().unwrap_or_default();
+        let attachments = self.attachments(&text);
         self.renderer.sent(&text);
-        let reply = self.client.request(RequestBody::Send { session, text, go: None }).await?;
+        let reply = self.client.request(RequestBody::Send { session, text, go: None, attachments }).await?;
         if reply["started"].as_bool().unwrap_or(false) {
             self.expecting = true;
         } else {
@@ -247,6 +296,15 @@ impl Console {
             self.out.line(&line);
         }
         Ok(())
+    }
+
+    fn attachments(&mut self, text: &str) -> Vec<Upload> {
+        let (uploads, missing) = uploads_in(text);
+        for raw in missing {
+            let line = format!("{} {raw}", t(self.lang, Msg::NoFile));
+            self.out.line(&line);
+        }
+        uploads
     }
 
     async fn command(&mut self, command: &str) -> Result<bool> {
@@ -416,6 +474,106 @@ impl Console {
                 let line = format!("{} {}", t(self.lang, Msg::FolderIs), self.cwd.display());
                 self.out.line(&line);
             }
+            "diff" => match self.session.clone() {
+                Some(session) => {
+                    let reply = self.client.request(RequestBody::Diff { session }).await?;
+                    let (status, diff) = (reply["status"].as_str().unwrap_or(""), reply["diff"].as_str().unwrap_or(""));
+                    if status.trim().is_empty() && diff.trim().is_empty() {
+                        self.say(Msg::NoDiff);
+                    }
+                    for line in status.lines().chain(diff.lines()) {
+                        let shown = match (self.color, line.as_bytes().first()) {
+                            (true, Some(b'+')) if !line.starts_with("+++") => format!("\x1b[32m{line}\x1b[0m"),
+                            (true, Some(b'-')) if !line.starts_with("---") => format!("\x1b[31m{line}\x1b[0m"),
+                            (true, Some(b'@')) => format!("\x1b[36m{line}\x1b[0m"),
+                            _ => line.to_string(),
+                        };
+                        self.out.line(&shown);
+                    }
+                }
+                None => self.say(Msg::NoSession),
+            },
+            "worktree" => match self.session.clone() {
+                Some(session) => {
+                    let reply = self.client.request(RequestBody::Worktree { session }).await?;
+                    if let Some(cwd) = reply["cwd"].as_str() {
+                        self.cwd = PathBuf::from(cwd);
+                    }
+                }
+                None => self.say(Msg::NoSession),
+            },
+            "site" => {
+                let line = format!("{} {}", t(self.lang, Msg::SiteAt), self.renderer.site.clone().unwrap_or_else(|| "—".into()));
+                self.out.line(&line);
+            }
+            "fournisseur" | "fournisseurs" | "provider" | "providers" => match (argument, parts.next()) {
+                (Some("retirer" | "remove"), Some(name)) => {
+                    self.client.request(RequestBody::ProviderRemove { name: name.to_string() }).await?;
+                    self.say(Msg::ProviderRemoved);
+                }
+                (Some("ajouter" | "add"), _) => self.say(Msg::ProviderAddHow),
+                _ => {
+                    let reply = self.client.request(RequestBody::ProviderList).await?;
+                    for provider in reply["providers"].as_array().into_iter().flatten() {
+                        let key = t(self.lang, if provider["has_key"].as_bool().unwrap_or(false) { Msg::ProviderKey } else { Msg::ProviderNoKey });
+                        let kept = provider["models"].as_array().map(Vec::len).unwrap_or(0);
+                        let line = format!("  {} ({}) · {key} · {} {kept}", provider["name"].as_str().unwrap_or(""), provider["kind"].as_str().unwrap_or(""), t(self.lang, Msg::ModelsKept));
+                        self.out.line(&line);
+                    }
+                    self.say(Msg::ProviderAddHow);
+                    self.say(Msg::ModelsHow);
+                }
+            },
+            "modeles" | "modèles" | "models" => {
+                let Some(name) = argument else {
+                    self.say(Msg::ModelsHow);
+                    return Ok(false);
+                };
+                let reply = self.client.request(RequestBody::ProviderModels { name: name.to_string() }).await?;
+                let models: Vec<serde_json::Value> = reply["models"].as_array().cloned().unwrap_or_default();
+                match parts.next() {
+                    Some(choice) => {
+                        let wanted: Vec<String> = if matches!(choice, "tout" | "all") {
+                            models.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
+                        } else {
+                            choice.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).filter_map(|n| models.get(n.wrapping_sub(1))).filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
+                        };
+                        let line = format!("{} {}", t(self.lang, Msg::ModelsKept), wanted.join(", "));
+                        self.client.request(RequestBody::ModelsSet { provider: name.to_string(), models: wanted }).await?;
+                        self.out.line(&line);
+                    }
+                    None => {
+                        let kept: Vec<&str> = reply["kept"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+                        for (index, model) in models.iter().enumerate() {
+                            let line = model_line(self.lang, index, model, &kept);
+                            self.out.line(&line);
+                        }
+                        self.say(Msg::ModelsHow);
+                    }
+                }
+            }
+            "model" | "modele" | "modèle" => {
+                let reply = match (argument, parts.next()) {
+                    (Some(role), Some(model)) => {
+                        // `/model lead high` changes the effort alone.
+                        let (model, effort) = if model.contains('/') { (Some(model.to_string()), parts.next().map(str::to_string)) } else { (None, Some(model.to_string())) };
+                        self.client.request(RequestBody::RoleSet { role: role.to_string(), model, effort }).await?
+                    }
+                    _ => self.client.request(RequestBody::RoleList).await?,
+                };
+                for (role, value) in reply["roles"].as_object().into_iter().flatten() {
+                    let model = match value["model"].as_str().filter(|m| !m.is_empty()) {
+                        Some(model) => model.to_string(),
+                        None => value["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", "),
+                    };
+                    if model.is_empty() {
+                        continue;
+                    }
+                    let effort = value["effort"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
+                    self.out.line(&format!("  {role:<11} {model}{effort}"));
+                }
+                self.say(Msg::ModelUsage);
+            }
             "skills" => {
                 let skills = self.skills().await?;
                 if skills.is_empty() {
@@ -472,6 +630,17 @@ impl Console {
                 self.say(Msg::NotAuthorized);
             }
             return Ok(false);
+        }
+        if let (Some(question), Some(session)) = (self.renderer.question, self.session.clone()) {
+            let allow = match text.to_lowercase().as_str() {
+                "o" | "oui" | "y" | "yes" => Some(true),
+                "n" | "non" | "no" => Some(false),
+                _ => None,
+            };
+            if let Some(allow) = allow {
+                self.client.request(RequestBody::Answer { session, question, allow }).await?;
+                return Ok(false);
+            }
         }
         if let Some(command) = text.strip_prefix('/') {
             return self.command(command).await;
@@ -667,7 +836,8 @@ pub async fn run_once(paths: Paths, prompt: String, cwd: PathBuf, plan: bool, js
     client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
     let mut renderer = Renderer::new(lang, std::io::stdout().is_terminal());
     renderer.sent(&prompt);
-    client.request(RequestBody::Send { session: info.id, text: prompt, go: Some(true) }).await?;
+    let (attachments, _missing) = uploads_in(&prompt);
+    client.request(RequestBody::Send { session: info.id, text: prompt, go: Some(true), attachments }).await?;
     Ok(match until_end(&mut events, &mut renderer, json).await {
         Some(EndReason::Done) => 0,
         Some(_) => 1,

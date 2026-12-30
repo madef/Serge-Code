@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.0 (2026-12-30)
+
+The two faces of the product, redone after its first real use.
+
+### Console
+
+- A full-screen application: the conversation above, the input line below,
+  the state of the session (mode, model, cost, queue) under it. Leaving gives
+  the terminal back as it was.
+- Typing `/` opens the list of commands with what each one does; a command
+  followed by a space proposes what it takes; `@` proposes files and folders
+  to attach. A grey line under the input says what the command being typed
+  expects.
+- Sessions, projects and devices are picked from lists with the arrows.
+- `/remove`, `/remote close` and `/remote revoke` ask for confirmation;
+  `/remote pair` asks for the name of the device and shows the token, the
+  address and the fingerprint as a card.
+- Several commands pasted at once run one after the other.
+- **Command names are English only** (`/authorize`, `/folders`, `/cost`,
+  `/unqueue`, `/providers`, `/models`, `/projects`, `/help`; `--project`).
+  What the console says still follows the language of the machine.
+- `/copy` puts the last answer in the clipboard. `[console] mouse = false`
+  gives the mouse back to the terminal.
+
+### Follow-up site
+
+- Redesigned: see below.
+
 ## 0.2.0 (2026-12-30)
 
 The first version meant to be reached from another machine. The service and

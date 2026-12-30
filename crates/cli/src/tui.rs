@@ -826,7 +826,7 @@ impl Tui {
 
         // Header: what this is and where it works.
         let folder = home_short(&self.status.folder);
-        let mut header = vec![Span::styled(" Serge Code ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::styled(format!("{} ", self.status.version), Style::new().fg(FAINT)), Span::styled(clip(&folder, width.saturating_sub(40)), Style::new().fg(GREY))];
+        let mut header = vec![Span::styled(" Serge Code ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::styled(format!("{} ", self.status.version), Style::new().fg(FAINT)), Span::styled(clip(&folder, width.saturating_sub(22 + self.status.version.len() + self.status.host.as_ref().map(|h| h.len() + 4).unwrap_or(0))), Style::new().fg(GREY))];
         if let Some(host) = &self.status.host {
             header.push(Span::styled(format!("  ⇄ {host}"), Style::new().fg(GREY)));
         }

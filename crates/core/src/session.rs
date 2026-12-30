@@ -179,6 +179,17 @@ impl Session {
         self.inner.lock().unwrap().cwd.clone()
     }
 
+    /// The folder the session started in: its project, even after the
+    /// session moved into a worktree of its own.
+    pub fn origin(&self) -> PathBuf {
+        let inner = self.inner.lock().unwrap();
+        let started = inner.journal.events().iter().find_map(|event| match &event.kind {
+            EventKind::SessionCreated { cwd, .. } => Some(cwd.clone()),
+            _ => None,
+        });
+        started.unwrap_or_else(|| inner.cwd.clone())
+    }
+
     pub fn info(&self) -> SessionInfo {
         let inner = self.inner.lock().unwrap();
         SessionInfo {

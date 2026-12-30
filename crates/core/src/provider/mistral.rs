@@ -20,8 +20,9 @@ pub enum Flavor {
 
 /// Requests that start alike share the provider's prompt cache under this key.
 const CACHE_KEY: &str = "serge-code";
-/// A stream that stays silent this long is given up.
-const IDLE: Duration = Duration::from_secs(180);
+/// A stream that stays silent this long is given up. A model thinking hard
+/// sends nothing for minutes: a short limit cuts real work off.
+const IDLE: Duration = Duration::from_secs(600);
 const RETRIES: u32 = 4;
 
 pub struct ChatCompletions {

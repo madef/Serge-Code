@@ -310,6 +310,24 @@ impl Session {
         Ok(json!({"status": status, "diff": crate::tools::clip(&diff)}))
     }
 
+    /// How commands are confined, when the configuration asks for it.
+    fn sandbox(&self, config: &crate::config::Config) -> Option<crate::tools::Sandbox> {
+        (config.commands.isolation == "landlock").then(|| {
+            let home = dirs::home_dir().unwrap_or_default();
+            let mut writable: Vec<PathBuf> = config
+                .commands
+                .writable
+                .iter()
+                .map(|w| match w.strip_prefix("~/") {
+                    Some(rest) => home.join(rest),
+                    None => PathBuf::from(w),
+                })
+                .collect();
+            writable.extend([PathBuf::from("/tmp"), PathBuf::from("/dev"), self.shared.paths.worktrees_dir()]);
+            crate::tools::Sandbox { program: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("serge-code")), writable }
+        })
+    }
+
     /// Moves the session into a Git worktree of its own, on its own branch,
     /// so that several sessions can work on one repository without touching
     /// each other's files. Uncommitted changes stay where they are.
@@ -367,7 +385,11 @@ impl Session {
         let cwd = self.cwd();
         let preview = crate::project::Project::load(&cwd).preview.context("no_preview: the project does not say how to show itself (.serge-code/project.toml, [preview] url = …)")?;
         let set = crate::captures::next_set(&self.dir);
-        let pages = crate::captures::take(&cwd, &preview, &set, "after").await?;
+        let tools = {
+            let config = self.shared.config.read().unwrap();
+            ToolContext { sandbox: self.sandbox(&config), ..ToolContext::new(cwd.clone(), config.allowed_roots(), Access::Full) }
+        };
+        let pages = crate::captures::take(&tools, &preview, &set, "after", &CancellationToken::new()).await?;
         let path = format!("/s/{}#set-{}", self.id, set.file_name().and_then(|n| n.to_str()).unwrap_or(""));
         self.emit(EventKind::Captures { path: path.clone(), pages });
         Ok(json!({"path": path, "pages": pages}))
@@ -427,15 +449,7 @@ impl Session {
                 asker: Some(Arc::new(Screens(self.clone()))),
                 sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true),
                 asks: true,
-                sandbox: (config.commands.isolation == "landlock").then(|| {
-                    let home = dirs::home_dir().unwrap_or_default();
-                    let mut writable: Vec<PathBuf> = config.commands.writable.iter().map(|w| match w.strip_prefix("~/") {
-                        Some(rest) => home.join(rest),
-                        None => PathBuf::from(w),
-                    }).collect();
-                    writable.extend([PathBuf::from("/tmp"), PathBuf::from("/dev"), self.shared.paths.worktrees_dir()]);
-                    crate::tools::Sandbox { program: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("serge-code")), writable }
-                }),
+                sandbox: self.sandbox(&config),
                 memory_dir: Some(self.shared.paths.config_dir.join("memory")),
                 ..ToolContext::new(inner.cwd.clone(), roots.clone(), Access::of(inner.mode))
             };

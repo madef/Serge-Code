@@ -67,6 +67,7 @@ fn push(out: &UnboundedSender<String>, message: &ServerMessage) {
 
 impl Service {
     pub fn new(paths: Paths, config: Config, providers: Providers) -> Result<Arc<Self>> {
+        crate::secrets::learn(&paths, &config);
         std::fs::create_dir_all(paths.sessions_dir())?;
         let shared = Arc::new(Shared { paths, config: RwLock::new(config), providers: RwLock::new(providers) });
         let mut sessions = BTreeMap::new();
@@ -349,6 +350,7 @@ impl Service {
                     let kept = config.providers.get(&name).map(|p| p.models.clone()).unwrap_or_default();
                     config.providers.insert(name.clone(), crate::config::ProviderConfig { models: kept, ..provider });
                     config.save(&self.shared.paths)?;
+                    crate::secrets::learn(&self.shared.paths, &config);
                     *self.shared.providers.write().unwrap() = Providers::from_config(&self.shared.paths, &config);
                 }
                 match listed {
@@ -361,7 +363,8 @@ impl Service {
                 let mut config = self.shared.config.write().unwrap();
                 config.providers.remove(&name).with_context(|| format!("unknown_provider: {name}"))?;
                 config.save(&self.shared.paths)?;
-                *self.shared.providers.write().unwrap() = Providers::from_config(&self.shared.paths, &config);
+                crate::secrets::learn(&self.shared.paths, &config);
+                    *self.shared.providers.write().unwrap() = Providers::from_config(&self.shared.paths, &config);
                 Ok(Value::Null)
             }
             RequestBody::ProviderModels { name } => {

@@ -57,14 +57,17 @@ pub struct Link {
 /// leaving everything else in it untouched.
 pub fn save_role(dir: &Path, role: &str, model: Option<String>, effort: Option<String>) -> anyhow::Result<()> {
     let file = dir.join(".serge-code/project.toml");
-    let mut table: toml::Table = std::fs::read_to_string(&file).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+    // A file that cannot be understood holds other settings: it is not written over.
+    let mut table: toml::Table = match std::fs::read_to_string(&file) {
+        Ok(text) => toml::from_str(&text).map_err(|error| anyhow::anyhow!("{} cannot be understood: {error}", file.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(anyhow::anyhow!("cannot read {}: {error}", file.display())),
+    };
     let mut current: crate::config::RoleOverrides = table.get("roles").cloned().map(toml::Value::try_into).transpose()?.unwrap_or_default();
     let slot = current.slot(role).ok_or_else(|| anyhow::anyhow!("unknown_role: {role}"))?;
     crate::config::set_role(slot.get_or_insert_with(Default::default), role, model, effort);
     table.insert("roles".into(), toml::Value::try_from(&current)?);
-    std::fs::create_dir_all(dir.join(".serge-code"))?;
-    std::fs::write(&file, toml::to_string(&table)?)?;
-    Ok(())
+    crate::config::write_whole(&file, toml::to_string(&table)?.as_bytes(), false)
 }
 
 impl Project {
@@ -72,39 +75,62 @@ impl Project {
         std::fs::read_to_string(dir.join(".serge-code/project.toml")).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default()
     }
 
-    /// The Markdown documents of the project, as paths relative to it.
+    /// The Markdown documents of the project, as paths relative to it. What
+    /// the project's file names is only followed inside the project.
     pub fn documents(&self, dir: &Path) -> Vec<PathBuf> {
+        const KINDS: [&str; 3] = ["md", "markdown", "txt"];
         let sources: Vec<String> = if self.site.docs.is_empty() { vec!["README.md".into(), "docs".into()] } else { self.site.docs.clone() };
         let mut found = Vec::new();
+        let Ok(base) = dir.canonicalize() else {
+            return found;
+        };
         for source in sources {
-            let path = dir.join(&source);
+            let Some(path) = inside(&base, &base.join(&source)) else {
+                continue;
+            };
             if path.is_file() {
-                found.push(PathBuf::from(source));
+                if has_kind(&path, &KINDS) {
+                    found.extend(path.strip_prefix(&base).map(Path::to_path_buf));
+                }
             } else if path.is_dir() {
-                collect(&path, dir, &["md", "markdown", "txt"], 3, &mut found);
+                collect(&path, &base, &KINDS, 3, &mut found);
             }
         }
         found.truncate(300);
         found
     }
 
+    /// The folder of the mock-ups, at its real place inside the project.
     pub fn mockups_dir(&self, dir: &Path) -> Option<PathBuf> {
         let names: Vec<String> = match &self.site.mockups {
             Some(name) => vec![name.clone()],
             None => vec!["maquettes".into(), "mockups".into()],
         };
-        names.into_iter().map(|name| dir.join(name)).find(|path| path.is_dir())
+        let base = dir.canonicalize().ok()?;
+        names.into_iter().filter_map(|name| inside(&base, &base.join(name))).find(|path| path.is_dir())
     }
 
     /// The mock-ups: pages and images, relative to the project.
     pub fn mockups(&self, dir: &Path) -> Vec<PathBuf> {
         let mut found = Vec::new();
-        if let Some(folder) = self.mockups_dir(dir) {
-            collect(&folder, dir, &["html", "htm", "png", "jpg", "jpeg", "webp", "svg", "pdf"], 3, &mut found);
+        if let (Some(folder), Ok(base)) = (self.mockups_dir(dir), dir.canonicalize()) {
+            collect(&folder, &base, &["html", "htm", "png", "jpg", "jpeg", "webp", "svg", "pdf"], 3, &mut found);
         }
         found.truncate(300);
         found
     }
+}
+
+/// The real place of `path` when it is inside `base` (itself a real path):
+/// neither a path written in the project's file nor a link found in the
+/// project leads the site anywhere else.
+pub fn inside(base: &Path, path: &Path) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    path.starts_with(base).then_some(path)
+}
+
+fn has_kind(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().and_then(|e| e.to_str()).map(|e| extensions.contains(&e.to_lowercase().as_str())).unwrap_or(false)
 }
 
 fn collect(folder: &Path, base: &Path, extensions: &[&str], depth: usize, found: &mut Vec<PathBuf>) {
@@ -115,14 +141,16 @@ fn collect(folder: &Path, base: &Path, extensions: &[&str], depth: usize, found:
     paths.sort();
     for path in paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with('.') {
+        // Links are not followed: what is listed is in the project for real.
+        let link = path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(true);
+        if name.starts_with('.') || link {
             continue;
         }
         if path.is_dir() {
             if depth > 0 {
                 collect(&path, base, extensions, depth - 1, found);
             }
-        } else if path.extension().and_then(|e| e.to_str()).map(|e| extensions.contains(&e.to_lowercase().as_str())).unwrap_or(false) {
+        } else if has_kind(&path, extensions) {
             if let Ok(relative) = path.strip_prefix(base) {
                 found.push(relative.to_path_buf());
             }

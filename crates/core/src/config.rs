@@ -532,7 +532,13 @@ pub fn write_whole(path: &Path, content: &[u8], private: bool) -> Result<()> {
 /// Writes the API key of a provider in the keys file, readable by its owner only.
 pub fn store_key(paths: &Paths, name: &str, key: &str) -> Result<()> {
     let file = paths.keys_file();
-    let mut stored: toml::Table = std::fs::read_to_string(&file).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
+    // A file that exists but cannot be understood holds other keys: it is not written over.
+    let mut stored: toml::Table = match std::fs::read_to_string(&file) {
+        Ok(text) => toml::from_str(&text).with_context(|| format!("{} cannot be understood; fix it or remove it first", file.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
+    };
+    crate::secrets::register(key);
     let keys = stored.entry("keys").or_insert_with(|| toml::Value::Table(toml::Table::new()));
     if let Some(keys) = keys.as_table_mut() {
         keys.insert(name.to_string(), toml::Value::String(key.to_string()));
@@ -542,6 +548,14 @@ pub fn store_key(paths: &Paths, name: &str, key: &str) -> Result<()> {
 
 /// Finds the API key of a provider: `env:NAME`, a literal, or the keys file.
 pub fn resolve_key(paths: &Paths, name: &str, provider: &ProviderConfig) -> Option<String> {
+    let key = find_key(paths, name, provider);
+    if let Some(key) = &key {
+        crate::secrets::register(key);
+    }
+    key
+}
+
+fn find_key(paths: &Paths, name: &str, provider: &ProviderConfig) -> Option<String> {
     if let Some(key) = &provider.key {
         if let Some(var) = key.strip_prefix("env:") {
             if let Ok(value) = std::env::var(var) {

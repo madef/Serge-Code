@@ -34,13 +34,11 @@ async fn drain(mut reader: impl AsyncRead + Unpin, sink: Arc<Mutex<Vec<u8>>>) {
     }
 }
 
-pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationToken) -> ToolOutput {
-    let Some(command) = text_arg(args, &["command", "cmd"]) else {
-        return ToolOutput::error("missing \"command\"");
-    };
-    let timeout = Duration::from_secs(args["timeout_seconds"].as_u64().filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT));
-    // Confined, the command runs through the program that applies the rules,
-    // then becomes bash: it may read everything but write only where allowed.
+/// bash, ready to be given `-c` and a command. Confined, the command runs
+/// through the program that applies the rules, then becomes bash: it may
+/// read everything but write only where allowed. The keys of the providers
+/// stay with the service either way.
+pub fn launcher(ctx: &ToolContext) -> tokio::process::Command {
     let mut launcher = match &ctx.sandbox {
         Some(sandbox) => {
             let mut launcher = tokio::process::Command::new(&sandbox.program);
@@ -54,6 +52,17 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
         }
         None => tokio::process::Command::new("bash"),
     };
+    crate::secrets::keep_from(&mut launcher);
+    launcher
+}
+
+pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationToken) -> ToolOutput {
+    let Some(command) = text_arg(args, &["command", "cmd"]) else {
+        return ToolOutput::error("missing \"command\"");
+    };
+    // A day at most: beyond, a number is a mistake, and the wait could not be computed.
+    let timeout = Duration::from_secs(args["timeout_seconds"].as_u64().filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT).min(86_400));
+    let mut launcher = launcher(ctx);
     let mut child = match launcher
         .arg("-c")
         .arg(command)
@@ -89,8 +98,10 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
         let _ = child.wait().await;
     }
     // A background child may keep the pipes open: do not wait for it forever.
-    for reader in readers {
-        let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+    for mut reader in readers {
+        if tokio::time::timeout(Duration::from_secs(2), &mut reader).await.is_err() {
+            reader.abort();
+        }
     }
     let text = String::from_utf8_lossy(&output.lock().unwrap()).to_string();
     let text = clip(text.trim_end());

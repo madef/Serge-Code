@@ -4,6 +4,8 @@ use serde_json::Value;
 const DEFAULT_LINES: usize = 2000;
 const MAX_LINE: usize = 2000;
 const MAX_FILE: u64 = 20 * 1024 * 1024;
+/// Bytes one read returns at most, about 25 000 tokens.
+const MAX_READ: usize = 100_000;
 
 pub async fn read_file(ctx: &ToolContext, args: &Value) -> ToolOutput {
     let Some(raw) = text_arg(args, &["path", "file_path"]) else {
@@ -17,6 +19,8 @@ pub async fn read_file(ctx: &ToolContext, args: &Value) -> ToolOutput {
     match tokio::fs::metadata(&path).await {
         Err(e) => return ToolOutput::error(format!("{shown}: {e}")),
         Ok(meta) if meta.is_dir() => return ToolOutput::error(format!("{shown} is a directory; use list_dir")),
+        // A pipe or a device would never end.
+        Ok(meta) if !meta.is_file() => return ToolOutput::error(format!("{shown} is not a regular file")),
         Ok(meta) if meta.len() > MAX_FILE => return ToolOutput::error(format!("{shown} is too large to read ({} bytes)", meta.len())),
         Ok(_) => {}
     }
@@ -29,7 +33,7 @@ pub async fn read_file(ctx: &ToolContext, args: &Value) -> ToolOutput {
     }
     let text = String::from_utf8_lossy(&bytes);
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = args["limit"].as_u64().map(|l| l as usize).filter(|l| *l > 0).unwrap_or(DEFAULT_LINES);
+    let limit = args["limit"].as_u64().map(|l| l as usize).filter(|l| *l > 0).unwrap_or(DEFAULT_LINES).min(DEFAULT_LINES);
     let total = text.lines().count();
     let mut out = String::new();
     let mut shown_lines = 0;
@@ -40,6 +44,10 @@ pub async fn read_file(ctx: &ToolContext, args: &Value) -> ToolOutput {
         } else {
             line.to_string()
         };
+        // One read never brings more than a model can hold: the rest is read with offset.
+        if shown_lines > 0 && out.len() + line.len() > MAX_READ {
+            break;
+        }
         out.push_str(&format!("{:>6}\t{}\n", index + 1, line));
         shown_lines += 1;
     }
@@ -90,7 +98,21 @@ pub async fn remember(ctx: &ToolContext, args: &Value) -> ToolOutput {
             return ToolOutput::error(format!("{}: {e}", parent.display()));
         }
     }
-    let mut existing = tokio::fs::read_to_string(&file).await.unwrap_or_default();
+    // The project's memory is a file of the project: it obeys the same rule as any write.
+    let file = if args["scope"].as_str() == Some("user") && ctx.memory_dir.is_some() {
+        file
+    } else {
+        match resolve(ctx, &file.to_string_lossy()) {
+            Ok(file) => file,
+            Err(message) => return ToolOutput::error(message),
+        }
+    };
+    let mut existing = match tokio::fs::read_to_string(&file).await {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // Unreadable is not empty: writing would erase what is there.
+        Err(e) => return ToolOutput::error(format!("{}: {e}", file.display())),
+    };
     if existing.contains(text) {
         return ToolOutput::ok("Already remembered.", "already remembered");
     }
@@ -177,6 +199,11 @@ pub async fn edit_file(ctx: &ToolContext, args: &Value) -> ToolOutput {
         Err(message) => return ToolOutput::error(message),
     };
     let shown = display(ctx, &path);
+    match tokio::fs::metadata(&path).await {
+        Ok(meta) if !meta.is_file() => return ToolOutput::error(format!("{shown} is not a regular file")),
+        Ok(meta) if meta.len() > MAX_FILE => return ToolOutput::error(format!("{shown} is too large to edit ({} bytes)", meta.len())),
+        _ => {}
+    }
     let text = match tokio::fs::read_to_string(&path).await {
         Ok(text) => text,
         Err(e) => return ToolOutput::error(format!("{shown}: {e}")),

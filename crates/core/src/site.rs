@@ -57,7 +57,7 @@ fn page(title: &str, body: &str) -> Response {
         esc(title)
     );
     // Pages show files written by models and by projects: no script runs here.
-    ([(header::CONTENT_SECURITY_POLICY, "default-src 'self'; img-src * data:; style-src 'unsafe-inline'")], Html(html)).into_response()
+    ([(header::CONTENT_SECURITY_POLICY, "default-src 'none'; img-src * data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")], Html(html)).into_response()
 }
 
 fn not_found() -> Response {
@@ -67,8 +67,35 @@ fn not_found() -> Response {
 /// A folder given in an address, if it is one the user authorized.
 fn allowed(service: &Service, dir: &str) -> Option<PathBuf> {
     let path = Path::new(dir).canonicalize().ok()?;
-    let config = service.shared().config.read().unwrap();
-    (path.is_dir() && config.is_allowed(&path)).then_some(path)
+    let shared = service.shared();
+    // A session moved to a worktree of its own works there.
+    let worktree = shared.paths.worktrees_dir().canonicalize().map(|w| path.starts_with(w)).unwrap_or(false);
+    let known = worktree || shared.config.read().unwrap().is_allowed(&path);
+    (path.is_dir() && known).then_some(path)
+}
+
+/// How a session is named on the site: by its project and its last
+/// activity. Its title comes from what the user wrote, and conversations
+/// are not shown here.
+fn label(info: &crate::protocol::SessionInfo) -> String {
+    let project = info.cwd.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| info.cwd.display().to_string());
+    format!("{} · {} · {}", esc(&project), day(info.updated), esc(&info.id))
+}
+
+/// A date and time in UTC from milliseconds since 1970: `2026-12-30 14:05`.
+fn day(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
+    // Civil date from a day count (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60)
 }
 
 async fn home(State(service): Site) -> Response {
@@ -84,7 +111,7 @@ async fn home(State(service): Site) -> Response {
         } else {
             String::new()
         };
-        let title = if info.title.is_empty() { "—".to_string() } else { esc(&info.title) };
+        let title = label(info);
         body.push_str(&format!("<li><a href=\"/s/{}\">{title}</a>{state}<br><span class=\"muted\">{}</span></li>", info.id, esc(&info.cwd.display().to_string())));
     }
     if sessions.is_empty() {
@@ -132,7 +159,7 @@ async fn session(State(service): Site, UrlPath(id): UrlPath<String>) -> Response
     let folder = info.cwd.display().to_string();
     let mut body = format!(
         "<h1>{}</h1><p class=\"muted\">{} · <a href=\"/p?dir={}\">{}</a></p>",
-        esc(if info.title.is_empty() { "—" } else { &info.title }),
+        label(&info),
         esc(&folder),
         urlencode(&folder),
         pick(lang, "documents et maquettes du projet", "documents and mock-ups of the project")
@@ -158,7 +185,7 @@ async fn session(State(service): Site, UrlPath(id): UrlPath<String>) -> Response
             body.push_str("</div>");
         }
     }
-    page(&info.title, &body)
+    page(&info.id, &body)
 }
 
 async fn capture(State(service): Site, UrlPath((id, set, label, file)): UrlPath<(String, u32, String, String)>) -> Response {
@@ -209,7 +236,7 @@ async fn project(State(service): Site, Query(query): Query<HashMap<String, Strin
     }
     body.push_str(&format!("</ul><h2>{}</h2><ul class=\"plain\">", pick(lang, "Sessions de ce projet", "Sessions of this project")));
     for info in service.sessions().iter().map(|s| s.info()).filter(|i| i.cwd.starts_with(&dir)) {
-        body.push_str(&format!("<li><a href=\"/s/{}\">{}</a></li>", info.id, esc(if info.title.is_empty() { "—" } else { &info.title })));
+        body.push_str(&format!("<li><a href=\"/s/{}\">{}</a></li>", info.id, label(&info)));
     }
     body.push_str("</ul>");
     page(&shown, &body)
@@ -224,14 +251,23 @@ async fn document(State(service): Site, Query(query): Query<HashMap<String, Stri
     let Some(relative) = declared.documents(&dir).into_iter().find(|d| d.display().to_string() == *file) else {
         return not_found();
     };
-    let Ok(text) = tokio::fs::read_to_string(dir.join(&relative)).await else {
+    // Checked again where it is read: the file must be in the project for real.
+    let Some(real) = crate::project::inside(&dir, &dir.join(&relative)) else {
+        return not_found();
+    };
+    let Ok(text) = tokio::fs::read_to_string(real).await else {
         return not_found();
     };
     let mut rendered = String::new();
     if file.ends_with(".txt") {
         rendered = format!("<pre>{}</pre>", esc(&text));
     } else {
-        let parser = pulldown_cmark::Parser::new_ext(&text, pulldown_cmark::Options::ENABLE_TABLES | pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
+        // HTML written in a document is shown as text, not run as part of the site.
+        use pulldown_cmark::Event;
+        let parser = pulldown_cmark::Parser::new_ext(&text, pulldown_cmark::Options::ENABLE_TABLES | pulldown_cmark::Options::ENABLE_STRIKETHROUGH).map(|event| match event {
+            Event::Html(html) | Event::InlineHtml(html) => Event::Text(html),
+            other => other,
+        });
         pulldown_cmark::html::push_html(&mut rendered, parser);
     }
     let back = format!("<p class=\"muted\"><a href=\"/p?dir={}\">{}</a> / {}</p>", urlencode(&dir.display().to_string()), esc(&dir.display().to_string()), esc(file));
@@ -279,7 +315,23 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/p", get(project))
         .route("/doc", get(document))
         .route("/files/{project}/{*rest}", get(mockup))
+        .layer(axum::middleware::from_fn_with_state(service.clone(), own_address))
         .with_state(service)
+}
+
+/// Answers only when it is asked for by an address of its own: an IP
+/// address, `localhost`, or the public address of the configuration. A page
+/// on another site that points a name of its own at this machine would
+/// otherwise read the site through the visitor's browser.
+async fn own_address(State(service): Site, request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let asked = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_lowercase();
+    let host = asked.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map(|(host, _)| host).unwrap_or(&asked).trim_matches(['[', ']']);
+    let public = service.shared().config.read().unwrap().site.public_url.clone().unwrap_or_default().to_lowercase();
+    let public = public.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("").to_string();
+    if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() || (!public.is_empty() && host == public) {
+        return next.run(request).await;
+    }
+    (StatusCode::FORBIDDEN, "This site answers at its own address only. To publish it under a name, set [site] public_url to that address.").into_response()
 }
 
 /// Starts the site when the configuration enables it. A port already taken

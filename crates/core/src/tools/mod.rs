@@ -2,7 +2,7 @@
 
 mod fs;
 mod search;
-mod shell;
+pub(crate) mod shell;
 
 use crate::protocol::Mode;
 use crate::provider::ToolSpec;
@@ -162,7 +162,9 @@ fn resolve_in(ctx: &ToolContext, raw: &str, also: &[PathBuf]) -> Result<PathBuf,
     let joined = lexical(&joined);
     let mut existing = joined.as_path();
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    while !existing.exists() {
+    // A link that points nowhere exists as a link: it must be resolved, and
+    // refused, rather than taken for a file to create where it points.
+    while existing.symlink_metadata().is_err() {
         match (existing.file_name(), existing.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name);
@@ -341,13 +343,27 @@ pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
     }
 }
 
+/// Runs a tool. Whatever it returns goes to a model, a journal and the
+/// screens: the keys are taken out here, once, for every tool.
 pub async fn run(ctx: &ToolContext, name: &str, arguments: &str, cancel: &CancellationToken) -> ToolOutput {
+    // A tool that reads or searches may take long on a large tree: stopping the work stops it.
+    let mut output = tokio::select! {
+        output = run_tool(ctx, name, arguments, cancel) => output,
+        _ = cancel.cancelled() => ToolOutput::error("stopped"),
+    };
+    output.content = crate::secrets::redact(&output.content);
+    output.summary = crate::secrets::redact(&output.summary);
+    output
+}
+
+async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &CancellationToken) -> ToolOutput {
     let args = match parse(arguments) {
         Ok(args) => args,
         Err(message) => return ToolOutput::error(message),
     };
     let allowed = match name {
-        "edit_file" | "write_file" => ctx.access == Access::Full,
+        // Memory is a file like another: who may not write may not remember.
+        "edit_file" | "write_file" | "remember" => ctx.access == Access::Full,
         "run_command" => ctx.access != Access::Read,
         _ => true,
     };
@@ -460,6 +476,69 @@ mod tests {
         let ctx = test_context(dir.path());
         std::os::unix::fs::symlink(outside.path(), ctx.cwd.join("link")).unwrap();
         assert!(resolve(&ctx, "link/secret.txt").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_link_to_nowhere_is_not_a_file_to_create_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let target = outside.path().join("planted.txt");
+        std::os::unix::fs::symlink(&target, ctx.cwd.join("out")).unwrap();
+        assert!(resolve(&ctx, "out").is_err());
+        let written = run(&ctx, "write_file", r#"{"path":"out","content":"x"}"#, &CancellationToken::new()).await;
+        assert!(!written.ok, "{}", written.content);
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn a_key_never_comes_back_from_a_tool_nor_reaches_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let key = "sk-test-key-that-must-not-be-shown-1234";
+        crate::secrets::register(key);
+        std::fs::write(ctx.cwd.join("notes.txt"), format!("token = {key}\n")).unwrap();
+        // SAFETY: tests of this module do not read this variable elsewhere.
+        unsafe { std::env::set_var("SERGE_CODE_TEST_KEY", key) };
+        let cancel = CancellationToken::new();
+        let read = run(&ctx, "read_file", r#"{"path":"notes.txt"}"#, &cancel).await;
+        assert!(read.content.contains("[key hidden]") && !read.content.contains(key), "{}", read.content);
+        let found = run(&ctx, "grep", r#"{"pattern":"token"}"#, &cancel).await;
+        assert!(!found.content.contains(key), "{}", found.content);
+        // The command does not even inherit the variable; what it prints is cleaned anyway.
+        let env = run(&ctx, "run_command", r#"{"command":"echo \"[${SERGE_CODE_TEST_KEY:-absent}]\"; cat notes.txt"}"#, &cancel).await;
+        assert!(env.content.contains("[absent]"), "{}", env.content);
+        assert!(!env.content.contains(key) && !env.summary.contains(key), "{}", env.content);
+    }
+
+    #[tokio::test]
+    async fn who_may_not_write_may_not_remember() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_context(dir.path());
+        ctx.access = Access::Read;
+        let refused = run(&ctx, "remember", r#"{"text":"the build needs make"}"#, &CancellationToken::new()).await;
+        assert!(!refused.ok);
+        assert!(!ctx.cwd.join(".serge-code/memory.md").exists());
+        // The memory of a project is a file of the project: a link does not take it elsewhere.
+        ctx.access = Access::Full;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ctx.cwd.join(".serge-code")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("memory.md"), ctx.cwd.join(".serge-code/memory.md")).unwrap();
+        let refused = run(&ctx, "remember", r#"{"text":"the build needs make"}"#, &CancellationToken::new()).await;
+        assert!(!refused.ok);
+        assert!(!outside.path().join("memory.md").exists());
+    }
+
+    #[tokio::test]
+    async fn one_read_never_brings_more_than_a_model_can_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let line = "x".repeat(900);
+        std::fs::write(ctx.cwd.join("big.csv"), format!("{line}\n").repeat(5000)).unwrap();
+        let read = run(&ctx, "read_file", r#"{"path":"big.csv","limit":100000}"#, &CancellationToken::new()).await;
+        assert!(read.ok);
+        assert!(read.content.len() < 110_000, "{}", read.content.len());
+        assert!(read.content.contains("use offset to read further"));
     }
 
     #[test]

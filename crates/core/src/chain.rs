@@ -458,7 +458,7 @@ impl Delegation<'_> {
         let mut shots: Option<std::path::PathBuf> = None;
         if let (Some(preview), Some(session_dir)) = (&preview, &self.chain.session_dir) {
             let set = crate::captures::next_set(session_dir);
-            match crate::captures::take(&cwd, preview, &set, "before").await {
+            match crate::captures::take(&self.chain.tools, preview, &set, "before", &self.chain.cancel).await {
                 Ok(_) => shots = Some(set),
                 Err(error) => self.sink.event(EventKind::Notice { text: format!("no before/after screenshots: {error:#}") }),
             }
@@ -608,7 +608,7 @@ impl Delegation<'_> {
 
         let mut visual = String::new();
         if let (Some(preview), Some(set)) = (&preview, &shots) {
-            match crate::captures::take(&cwd, preview, set, "after").await {
+            match crate::captures::take(&self.chain.tools, preview, set, "after", &self.chain.cancel).await {
                 Ok(pages) => {
                     let session = self.chain.session_dir.as_ref().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
                     let number = set.file_name().and_then(|n| n.to_str()).unwrap_or("");

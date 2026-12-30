@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 
 const MAX_FILES: usize = 300;
 const MAX_GREP_FILE: u64 = 2 * 1024 * 1024;
+const MAX_MATCHES: usize = 1000;
 
-fn walker(base: &Path) -> ignore::Walk {
+/// Walks a folder, without the Git data and without what the context keeps
+/// closed (the configuration of Serge Code, where the keys are).
+fn walker(base: &Path, denied: &[PathBuf]) -> ignore::Walk {
+    let denied = denied.to_vec();
     WalkBuilder::new(base)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(move |entry| entry.file_name() != ".git" && !denied.iter().any(|d| entry.path().starts_with(d)))
         .build()
 }
 
@@ -42,7 +46,7 @@ pub async fn glob(ctx: &ToolContext, args: &Value) -> ToolOutput {
     let pattern = pattern.to_string();
     tokio::task::spawn_blocking(move || {
         let mut found: Vec<PathBuf> = Vec::new();
-        for entry in walker(&base).flatten() {
+        for entry in walker(&base, &ctx.denied).flatten() {
             if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
@@ -82,14 +86,14 @@ pub async fn grep(ctx: &ToolContext, args: &Value) -> ToolOutput {
         Ok(filter) => filter,
         Err(message) => return ToolOutput::error(message),
     };
-    let max = args["max_results"].as_u64().map(|m| m as usize).filter(|m| *m > 0).unwrap_or(200);
+    let max = args["max_results"].as_u64().map(|m| m as usize).filter(|m| *m > 0).unwrap_or(200).min(MAX_MATCHES);
     let ctx = ctx.clone();
     let pattern = pattern.to_string();
     tokio::task::spawn_blocking(move || {
         let mut lines: Vec<String> = Vec::new();
         let mut matches = 0usize;
         let mut files = 0usize;
-        'walk: for entry in walker(&base).flatten() {
+        'walk: for entry in walker(&base, &ctx.denied).flatten() {
             if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }

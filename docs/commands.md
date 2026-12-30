@@ -1,0 +1,139 @@
+# Serge Code commands
+
+Two kinds of commands: those of the program, typed in a terminal
+(`serge-code …`), and those of the console, typed inside Serge Code itself
+(`/…`). This page lists them all, with what they take.
+
+*Version française : [commandes.md](commandes.md).*
+
+## Program commands
+
+In brackets: optional. In capitals: a value to give.
+
+| Command | Arguments and options | What it does |
+| --- | --- | --- |
+| `serge-code` | `[--plan]` | Opens the console in the current folder. Starts the service if it is not running. `--plan`: the session starts in plan mode |
+| `serge-code run REQUEST…` | `[--cwd FOLDER]` `[--plan]` `[--json]` | Sends one request, prints the answer and exits. Exit code 0 when the work ended well. `--cwd`: working folder (default: the current folder). `--json`: prints the events as JSON, one per line, for a script. `@path` in the request attaches a file |
+| `serge-code sessions` | | Lists the sessions |
+| `serge-code status` | | State of the service: version, model, authorized folders, address of the follow-up site |
+| `serge-code stop` | | Stops the service |
+| `serge-code daemon` | | Runs the service in the foreground. Not needed normally: it starts by itself |
+| `serge-code service install` | | Installs the permanent service: it starts with the machine and restarts if it stops |
+| `serge-code service restart` | | Restarts the service, for example after an update of the program |
+| `serge-code service uninstall` | | Removes the permanent service |
+| `serge-code folder add [PATH]` | | Authorizes a folder and its sub-folders (default: the current folder) |
+| `serge-code folder list` | | Lists the authorized folders |
+| `serge-code provider add` | | Adds a model provider. Asks one question at a time: where the key comes from, the name, the key (hidden input), then the models to keep |
+| `serge-code provider list` | | Lists the providers and says whether each has its key |
+| `serge-code provider remove NAME` | | Removes a provider |
+| `serge-code remote` | | State of remote access: port, fingerprint of this host, paired devices |
+| `serge-code remote open` | | Opens the remote access port |
+| `serge-code remote close` | | Closes the port and every remote connection |
+| `serge-code remote pair [NAME]` | | Opens the port if needed and shows a pairing token, valid 10 minutes, for one device. `NAME`: a name given to the device in advance |
+| `serge-code remote revoke DEVICE` | | Forgets a device, by name or fingerprint, and closes its connections |
+| `serge-code connect ADDRESS` | `[--token TOKEN]` `[--name NAME]` `[--plan]` | Opens the console on a remote Serge Code. `ADDRESS`: `host:port`, or the `https://` address of a tunnel. `--token`: the token, the first time only. `--name`: the name of this device on the host (default: the machine's name) |
+| `serge-code --version` | | Version of the program |
+| `serge-code COMMAND --help` | | Help of a command |
+
+The environment variable `SERGE_CODE_HOME=FOLDER` keeps the configuration,
+the data and the service in that folder: this is how a second, separate
+instance runs on the same machine.
+
+## Console commands
+
+They are typed in place of a message. French and English names both work.
+
+### Sessions
+
+| Command | Argument | What it does |
+| --- | --- | --- |
+| `/new` | | The next request opens a new session |
+| `/sessions` | | Lists the sessions, numbered |
+| `/load N` | number from `/sessions`, or identifier | Opens that session in this screen and shows its history again |
+| `/remove` | | Deletes the current session |
+| `/projects` (`/projets`) | | Lists the Git repositories of the authorized folders, numbered |
+| `/cd PATH` or `/cd N` | a path, or a number from `/projects` | Changes the folder where the next session will work |
+
+### Work
+
+| Command | Argument | What it does |
+| --- | --- | --- |
+| `/go` | | Starts the work on the queued messages |
+| `/unqueue N` (`/retire N`) | number of the queued message | Removes that message from the queue |
+| `/stop` | | Interrupts the work in progress |
+| `/mode [plan\|auto]` | no argument: toggles | `plan`: the model reads and proposes, writes nothing and runs nothing. `auto`: it works freely in the authorized folders |
+| `/cost` (`/cout`) | | Cost of the session, in dollars and in tokens |
+
+### Git
+
+| Command | Argument | What it does |
+| --- | --- | --- |
+| `/diff` | | Shows the changes of the session's folder |
+| `/worktree` | | Moves the session into a worktree of its own, on its own branch |
+| `/commit [DETAIL]` | free text, optional | Has a commit prepared and made (it is a skill) |
+| `/mr [DETAIL]` | free text, optional | Has a merge request opened, GitHub or GitLab (it is a skill) |
+
+### Skills
+
+| Command | Argument | What it does |
+| --- | --- | --- |
+| `/skills` | | Lists the available skills |
+| `/SKILL-NAME [DETAIL]` | free text, optional | Starts that skill, for example `/review-diff` or `/write-tests the cart module` |
+
+### Models and providers
+
+| Command | Argument | What it does |
+| --- | --- | --- |
+| `/providers` (`/fournisseur`) | | Lists the providers |
+| `/providers remove NAME` | name of the provider | Removes a provider. Adding one is done with `serge-code provider add`, so that the key is typed hidden |
+| `/models NAME` (`/modeles NAME`) | name of the provider | Lists the models this provider offers, numbered, with price and context when they are known |
+| `/models NAME 1,3,5` or `/models NAME all` | numbers of the list | Chooses the models kept for this provider |
+| `/model` | | Shows the model and the effort of each role |
+| `/model ROLE provider/model [EFFORT]` | role: `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Changes the model of a role, and its effort when given |
+| `/model ROLE EFFORT` | for example `/model lead high` | Changes only the effort of a role |
+
+### Follow-up site
+
+| Command | Argument | What it does |
+| --- | --- | --- |
+| `/site` | | Gives the address of the follow-up site |
+| `/captures` | | Takes screenshots of the project's pages now, shown on the site |
+
+### Remote access
+
+| Command | Argument | What it does |
+| --- | --- | --- |
+| `/remote` | | State of remote access |
+| `/remote open` or `/remote close` | | Opens or closes the port |
+| `/remote pair [NAME]` | a name given to the device in advance, optional | Shows a pairing token |
+| `/remote revoke NAME` | name or fingerprint of the device | Forgets a device |
+| `/connect ADDRESS [TOKEN]` | address of the host; the token the first time | Attaches this screen to a remote Serge Code |
+
+### Other
+
+| Command | What it does |
+| --- | --- |
+| `/help` (`/aide`) | The list of commands |
+| `/quit` | Leaves the screen; the service keeps running |
+
+## In a message
+
+| Writing | Effect |
+| --- | --- |
+| `@path/to/file` | Attaches that file to the message: image, PDF, text or other. The file is read on the machine where you type |
+| `y` or `n`, alone on the line | Answers a request to authorize writing in a new folder |
+| an answer, or the number of a suggestion | Answers a question asked by the model |
+
+## Keys
+
+| Key | Effect |
+| --- | --- |
+| Enter | Sends the message. Depending on the `[console] send` setting, this starts the work (`direct`) or only queues the message (`queue`, then `/go`) |
+| Ctrl-C | Interrupts the work in progress |
+| Ctrl-D | Leaves the screen |
+
+## Settings
+
+Settings are in `~/.config/serge-code/config.toml`, and what a project
+declares in `.serge-code/project.toml` at its root. Both are described in the
+[README](../README.md#configuration).

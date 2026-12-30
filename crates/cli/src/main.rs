@@ -17,8 +17,8 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Start in plan mode: read and propose, write nothing
-    #[arg(long)]
+    /// Plan mode: read and propose, write nothing
+    #[arg(long, global = true)]
     plan: bool,
 }
 
@@ -33,9 +33,6 @@ enum Command {
         /// Folder to work in (default: the current folder)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Plan mode: read and propose, write nothing
-        #[arg(long)]
-        plan: bool,
         /// Print the events as JSON lines instead of text
         #[arg(long)]
         json: bool,
@@ -331,14 +328,14 @@ async fn main() -> Result<()> {
     match cli.command {
         None => console::run(paths, cli.plan).await,
         Some(Command::Daemon) => daemon(paths).await,
-        Some(Command::Run { prompt, cwd, plan, json }) => {
+        Some(Command::Run { prompt, cwd, json }) => {
             let prompt = prompt.join(" ");
             anyhow::ensure!(!prompt.trim().is_empty(), "the request is empty");
             let cwd = match cwd {
                 Some(cwd) => cwd,
                 None => std::env::current_dir()?,
             };
-            let code = console::run_once(paths, prompt, cwd, plan, json).await?;
+            let code = console::run_once(paths, prompt, cwd, cli.plan, json).await?;
             std::process::exit(code);
         }
         Some(Command::Sessions) => {

@@ -101,6 +101,10 @@ cd your/project
 ./target/release/serge-code run "explain what this project does"
 ```
 
+Every command, with what it takes, is listed in
+[docs/commands.md](docs/commands.md) (in French:
+[docs/commandes.md](docs/commandes.md)).
+
 Console commands: `/new`, `/sessions`, `/load N`, `/remove`, `/go`,
 `/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`, `/skills`, `/projects`,
 `/cd`, `/diff`, `/worktree`, `/commit`, `/mr`, `/providers`, `/models`,

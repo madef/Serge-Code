@@ -5,9 +5,24 @@ use serge_code_core::i18n::{dollars, number, t, Lang, Msg};
 use serge_code_core::protocol::{EndReason, EventKind, Mode, ServerMessage, Usage};
 use std::collections::VecDeque;
 
+/// How the quiet lines and the errors are marked.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Paint {
+    /// Nothing: text for a pipe or a file.
+    Plain,
+    /// Escape sequences, for a terminal written to line by line.
+    Ansi,
+    /// The marks of the full-screen console, which draws them itself.
+    Tags,
+}
+
 pub struct Renderer {
     lang: Lang,
-    color: bool,
+    paint: Paint,
+    /// The model of the turn under way or of the last one.
+    pub model: Option<String>,
+    /// What the model last answered, whole: for `/copy`.
+    pub last_answer: String,
     /// Text received but not yet ended by a line break.
     partial: String,
     streamed: bool,
@@ -35,9 +50,15 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(lang: Lang, color: bool) -> Self {
+        Self::painted(lang, if color { Paint::Ansi } else { Paint::Plain })
+    }
+
+    pub fn painted(lang: Lang, paint: Paint) -> Self {
         Self {
             lang,
-            color,
+            paint,
+            model: None,
+            last_answer: String::new(),
             partial: String::new(),
             streamed: false,
             own: VecDeque::new(),
@@ -68,19 +89,24 @@ impl Renderer {
     }
 
     fn dim(&self, text: &str) -> String {
-        if self.color {
-            format!("\x1b[2m{text}\x1b[0m")
-        } else {
-            text.to_string()
+        match self.paint {
+            Paint::Ansi => format!("\x1b[2m{text}\x1b[0m"),
+            Paint::Tags => format!("{}{text}", crate::tui::DIM),
+            Paint::Plain => text.to_string(),
         }
     }
 
     fn red(&self, text: &str) -> String {
-        if self.color {
-            format!("\x1b[31m{text}\x1b[0m")
-        } else {
-            text.to_string()
+        match self.paint {
+            Paint::Ansi => format!("\x1b[31m{text}\x1b[0m"),
+            Paint::Tags => format!("{}{text}", crate::tui::ERROR),
+            Paint::Plain => text.to_string(),
         }
+    }
+
+    /// The text being written by the model, not yet ended by a line break.
+    pub fn partial(&self) -> &str {
+        &self.partial
     }
 
     fn role(&self, role: &str) -> String {
@@ -202,7 +228,11 @@ impl Renderer {
                     self.own.pop_front();
                 } else {
                     for (index, line) in text.lines().enumerate() {
-                        out.push(self.dim(&format!("{} {line}", if index == 0 { "›" } else { " " })));
+                        // The full-screen console shows a message the same way whoever typed it.
+                        out.push(match self.paint {
+                            Paint::Tags => format!("{}{line}", crate::tui::USER),
+                            _ => self.dim(&format!("{} {line}", if index == 0 { "›" } else { " " })),
+                        });
                     }
                     if !replay {
                         out.push(self.dim(&format!("  ({})", t(self.lang, Msg::FromAnotherScreen))));
@@ -217,10 +247,13 @@ impl Renderer {
                 self.queued.retain(|q| !messages.contains(q));
                 self.working = true;
                 self.mode = *mode;
+                self.model = Some(model.clone());
+                self.last_answer.clear();
                 let plan = if *mode == Mode::Plan { " · plan" } else { "" };
                 out.push(self.dim(&format!("▶ {model}{plan}")));
             }
             EventKind::AssistantText { text } => {
+                self.last_answer = text.clone();
                 if self.streamed {
                     self.flush(&mut out);
                     self.streamed = false;

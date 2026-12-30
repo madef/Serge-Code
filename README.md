@@ -105,12 +105,15 @@ Every command, with what it takes, is listed in
 [docs/commands.md](docs/commands.md) (in French:
 [docs/commandes.md](docs/commandes.md)).
 
-Console commands: `/new`, `/sessions`, `/load N`, `/remove`, `/go`,
-`/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`, `/skills`, `/projects`,
-`/cd`, `/diff`, `/worktree`, `/commit`, `/mr`, `/providers`, `/models`,
-`/model`, `/site`, `/captures`, `/remote`, `/connect`, `/help`, `/quit`
-(French names work too: `/aide`, `/cout`, `/retire`, `/projets`,
-`/fournisseur`, `/modeles`).
+The console takes the whole terminal: the conversation above, the input line
+below, the state of the session under it. Typing `/` opens the list of
+commands with what each one does, a command followed by a space proposes what
+it takes, `@` proposes files to attach, and what cannot be undone asks for
+confirmation. Command names are in English: `/new`, `/sessions`, `/load N`,
+`/remove`, `/go`, `/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`,
+`/copy`, `/skills`, `/projects`, `/cd`, `/folders`, `/authorize`, `/diff`,
+`/worktree`, `/commit`, `/mr`, `/providers`, `/models`, `/model`, `/site`,
+`/captures`, `/remote`, `/connect`, `/help`, `/quit`.
 
 Other commands: `serge-code sessions`, `status`, `stop`, `folder add [PATH]`,
 `folder list`, `provider [add|list|remove]`, `remote [open|close|pair|revoke]`,
@@ -147,6 +150,7 @@ review_rounds = 3               # a default, not a cap
 
 [console]
 send = "queue"                  # "direct": Enter starts the work; "queue": /go does
+mouse = true                    # the wheel scrolls the conversation; false gives the mouse back to the terminal
 
 [remote]
 port = 4780

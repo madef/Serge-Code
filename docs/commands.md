@@ -42,8 +42,8 @@ instance runs on the same machine.
 
 ## Console commands
 
-They are typed in place of a message. French and English names both work.
-
+They are typed in place of a message. Their names are in English, the same
+everywhere; what the console answers follows the language of the machine.
 ### Sessions
 
 | Command | Argument | What it does |
@@ -51,21 +51,22 @@ They are typed in place of a message. French and English names both work.
 | `/new` | | The next request opens a new session |
 | `/sessions` | | Lists the sessions, numbered |
 | `/load N` | number from `/sessions`, or identifier | Opens that session in this screen and shows its history again |
-| `/remove` | | Deletes the current session |
-| `/projects` (`/projets`) | | Lists the Git repositories of the authorized folders, numbered |
+| `/remove` | | Deletes the current session, after confirmation |
+| `/projects` | | Lists the Git repositories of the authorized folders, numbered |
 | `/cd PATH` or `/cd N` | a path, or a number from `/projects` | Changes the folder where the next session will work |
-| `/folders` (`/dossiers`) | | Lists the authorized folders |
-| `/authorize [PATH]` (`/autoriser`) | a path; the current folder by default | Authorizes a folder and its sub-folders |
+| `/folders` | | Lists the authorized folders |
+| `/authorize [PATH]` | a path; the current folder by default | Authorizes a folder and its sub-folders |
 
 ### Work
 
 | Command | Argument | What it does |
 | --- | --- | --- |
 | `/go` | | Starts the work on the queued messages |
-| `/unqueue N` (`/retire N`) | number of the queued message | Removes that message from the queue |
+| `/unqueue N` | number of the queued message | Removes that message from the queue |
 | `/stop` | | Interrupts the work in progress |
 | `/mode [plan\|auto]` | no argument: toggles | `plan`: the model reads and proposes, writes nothing and runs nothing. `auto`: it works freely in the authorized folders. Choosing `plan` during the work stops the writes and the commands at once |
-| `/cost` (`/cout`) | | Cost of the session, in dollars and in tokens |
+| `/cost` | | Cost of the session, in dollars and in tokens |
+| `/copy` | | Copies the model's last answer to the clipboard of the terminal |
 
 ### Git
 
@@ -87,9 +88,9 @@ They are typed in place of a message. French and English names both work.
 
 | Command | Argument | What it does |
 | --- | --- | --- |
-| `/providers` (`/fournisseur`) | | Lists the providers |
+| `/providers` | | Lists the providers |
 | `/providers remove NAME` | name of the provider | Removes a provider. Adding one is done with `serge-code provider add`, so that the key is typed hidden |
-| `/models NAME` (`/modeles NAME`) | name of the provider | Lists the models this provider offers, numbered, with price and context when they are known |
+| `/models NAME` | name of the provider | Lists the models this provider offers, numbered, with price and context when they are known |
 | `/models NAME 1,3,5` or `/models NAME all` | numbers of the list | Chooses the models kept for this provider |
 | `/model` | | Shows the model and the effort of each role for the session, and says when a choice comes from the session or from the project |
 | `/model ROLE provider/model [EFFORT]` | role: `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Changes the model of a role **for this session**, and its effort when given. Before the first message, the choice holds for the session about to start |
@@ -122,7 +123,7 @@ then the project, then the general configuration.
 
 | Command | What it does |
 | --- | --- |
-| `/help` (`/aide`) | The list of commands |
+| `/help` | The list of commands |
 | `/quit` | Leaves the screen; the service keeps running |
 
 ## In a message
@@ -147,13 +148,38 @@ Settings are in `~/.config/serge-code/config.toml`, and what a project
 declares in `.serge-code/project.toml` at its root. Both are described in the
 [README](../README.md#configuration).
 
-## The Tab key
+## The screen of the console
 
-In the console, Tab completes a command (`/rem` then Tab proposes `/remove`
-and `/remote`), then what it takes: `/remote ` then Tab lists `open`,
-`close`, `pair`, `revoke`, `status`; `/remote open --` lists its options.
-Skills complete like commands. After `/remote` and `/site`, the screen
-recalls what can be typed next.
+Started in a terminal, the console takes the whole screen: the conversation
+above, the input line below, and under it the state of the session (mode,
+model, cost). On leaving, the terminal shows again what it showed before.
+
+| Gesture | Effect |
+| --- | --- |
+| `/` | opens the list of commands, filtered as you type; ↑↓ chooses, Tab completes, Enter confirms |
+| a command followed by a space | proposes what it takes (`/remote `: `pair`, `open`, `revoke`, `close`, `status`), with what each choice does |
+| `@` | proposes files and folders, folders first; Tab enters a folder |
+| Enter | sends; Alt+Enter breaks the line |
+| Esc | closes a menu, or interrupts the work in progress |
+| PgUp, PgDn, wheel | scroll the conversation |
+| ↑ ↓ | recall the messages already sent |
+| Ctrl-C | clears the line; on an empty line interrupts the work, then, twice in a row, leaves |
+
+Under the input line, a grey line says what the command being typed takes
+and what it does. Pasting several commands at once runs them one after the
+other.
+
+What cannot be undone asks for confirmation: `/remove`, `/remote close`,
+`/remote revoke`. `/remote pair` without a name asks for the name of the
+device.
+
+The console takes the mouse so that the wheel scrolls. To select text, hold
+Shift while dragging, as in any full-screen program; `/copy` copies the last
+answer. To give the mouse back to the terminal: `[console] mouse = false` in
+the configuration (PgUp and PgDn then scroll).
+
+Without a terminal (redirected input), the console reads one line per
+message and writes plain text: that is the mode for scripts.
 
 ## Opening remote access, step by step
 

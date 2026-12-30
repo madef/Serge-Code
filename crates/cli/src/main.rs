@@ -1,8 +1,9 @@
 //! serge-code: the terminal screen, the headless runner and the service.
 
-mod complete;
+mod commands;
 mod console;
 mod render;
+mod tui;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -421,8 +422,8 @@ async fn main() -> Result<()> {
                 }
                 Some(RemoteAction::Pair { name }) => {
                     let reply = client.request(RequestBody::RemotePair { name }).await?;
-                    for line in console::token_lines(lang, &reply) {
-                        println!("{line}");
+                    for line in console::token_lines(lang, &reply, "serge-code remote") {
+                        println!("{}", tui::plain(&line));
                     }
                     return Ok(());
                 }
@@ -433,7 +434,7 @@ async fn main() -> Result<()> {
                 Some(RemoteAction::Status) | None => {}
             }
             for line in console::remote_lines(lang, &client.request(RequestBody::RemoteStatus).await?, "serge-code remote") {
-                println!("{line}");
+                println!("{}", tui::plain(&line));
             }
             Ok(())
         }
@@ -442,7 +443,7 @@ async fn main() -> Result<()> {
             let lang = Lang::detect(client.request(RequestBody::Status).await?["language"].as_str());
             let site = client.request(RequestBody::SiteSet { bind, port, public_url }).await?;
             for line in console::site_lines(lang, &site, "serge-code site") {
-                println!("{line}");
+                println!("{}", tui::plain(&line));
             }
             Ok(())
         }

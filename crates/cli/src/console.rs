@@ -3,8 +3,9 @@
 use crate::render::Renderer;
 use crate::{session_line, sessions};
 use anyhow::Result;
-use rustyline::error::ReadlineError;
-use rustyline::ExternalPrinter;
+use crate::render::Paint;
+use crate::tui::{Answer, Dialog, FromUi, Status, ToUi, Tui, TITLE, USER};
+use tokio::sync::mpsc::UnboundedSender;
 use serge_code_core::client::{connect_or_start, Client, Events};
 use serge_code_core::config::Paths;
 use serge_code_core::i18n::{t, Lang, Msg};
@@ -15,50 +16,94 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 enum Input {
     Line(String),
+    /// The answer to a question of the console itself.
+    Answer(Answer),
     Interrupt,
+    /// The input is over (a pipe that ends): leave once the work is done.
     Eof,
+    /// The user leaves now.
+    Quit,
 }
 
-/// Where lines go: above the prompt in a terminal, plain output otherwise.
+/// Where lines go: the full-screen console in a terminal, plain output otherwise.
 enum Out {
-    Printer(Box<dyn ExternalPrinter + Send>),
+    Screen(UnboundedSender<ToUi>),
     Plain,
 }
 
 impl Out {
     fn line(&mut self, text: &str) {
         match self {
-            Out::Printer(printer) => {
-                let _ = printer.print(format!("{text}\n"));
+            // What the console says itself is plain text, not the Markdown of a model.
+            Out::Screen(screen) => {
+                let lines = text.split('\n').map(|line| if line.is_empty() || line.starts_with(crate::tui::TAG) { line.to_string() } else { format!("{}{line}", crate::tui::NOTE) }).collect();
+                let _ = screen.send(ToUi::Lines(lines));
+            }
+            // The marks of the screen mean nothing in a pipe.
+            Out::Plain => println!("{}", crate::tui::plain(text)),
+        }
+    }
+
+    /// A line of the session itself: what the model wrote, the detail of its work.
+    fn session(&mut self, text: &str) {
+        match self {
+            // A line may hold several: a mark at its start holds for each of them.
+            Out::Screen(screen) => {
+                let mark = if text.starts_with(crate::tui::TAG) { text.chars().take(2).collect::<String>() } else { String::new() };
+                let lines = text.split('\n').enumerate().map(|(index, line)| if index == 0 { line.to_string() } else { format!("{mark}{line}") }).collect();
+                let _ = screen.send(ToUi::Lines(lines));
             }
             Out::Plain => println!("{text}"),
         }
     }
+
+    fn screen(&self) -> Option<&UnboundedSender<ToUi>> {
+        match self {
+            Out::Screen(screen) => Some(screen),
+            Out::Plain => None,
+        }
+    }
 }
 
-fn start_input(lang: Lang, skills: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<(UnboundedReceiver<Input>, Out)> {
+/// What the console does once its own question is answered.
+enum Pending {
+    RemoveSession(String),
+    RemoteClose,
+    RemoteRevoke(String),
+    /// The name of the device a pairing token is for.
+    PairName,
+    /// The first line is "a new session"; the others are these.
+    PickSession(Vec<SessionInfo>),
+    PickProject(Vec<PathBuf>),
+    PickDevice(Vec<String>),
+    /// Authorize the folder, then send the message that was waiting.
+    AuthorizeAndSend(String),
+}
+
+/// Opens the input and the output of a screen: the full-screen console in
+/// a terminal, lines in and lines out otherwise. The task returned ends once
+/// the terminal has been given back.
+fn start_input(lang: Lang, mouse: bool) -> Result<(UnboundedReceiver<Input>, Out, Option<tokio::task::JoinHandle<()>>)> {
     let (tx, rx) = mpsc::unbounded_channel();
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        // Tab lists what can be typed: the commands, then what each one takes.
-        let config = rustyline::Config::builder().completion_type(rustyline::CompletionType::List).build();
-        let mut editor: rustyline::Editor<crate::complete::Complete, rustyline::history::DefaultHistory> = rustyline::Editor::with_config(config)?;
-        editor.set_helper(Some(crate::complete::Complete { lang, skills }));
-        let printer = editor.create_external_printer()?;
-        std::thread::spawn(move || loop {
-            let input = match editor.readline("› ") {
-                Ok(line) => {
-                    let _ = editor.add_history_entry(line.as_str());
-                    Input::Line(line)
+        let screen = Tui::start(lang, mouse)?;
+        let (to_screen, from_console) = mpsc::unbounded_channel();
+        let (to_console, mut from_screen) = mpsc::unbounded_channel();
+        let running = tokio::spawn(screen.run(from_console, to_console));
+        tokio::spawn(async move {
+            while let Some(typed) = from_screen.recv().await {
+                let input = match typed {
+                    FromUi::Line(line) => Input::Line(line),
+                    FromUi::Answer(answer) => Input::Answer(answer),
+                    FromUi::Interrupt => Input::Interrupt,
+                    FromUi::Quit => Input::Quit,
+                };
+                if tx.send(input).is_err() {
+                    break;
                 }
-                Err(ReadlineError::Interrupted) => Input::Interrupt,
-                Err(_) => Input::Eof,
-            };
-            let eof = matches!(input, Input::Eof);
-            if tx.send(input).is_err() || eof {
-                break;
             }
         });
-        Ok((rx, Out::Printer(Box::new(printer))))
+        Ok((rx, Out::Screen(to_screen), Some(running)))
     } else {
         // Piped input: one message per line, then wait for the work to end.
         std::thread::spawn(move || {
@@ -69,7 +114,7 @@ fn start_input(lang: Lang, skills: std::sync::Arc<std::sync::Mutex<Vec<String>>>
             }
             let _ = tx.send(Input::Eof);
         });
-        Ok((rx, Out::Plain))
+        Ok((rx, Out::Plain, None))
     }
 }
 
@@ -77,13 +122,18 @@ struct Console {
     client: Client,
     out: Out,
     lang: Lang,
-    color: bool,
+    paint: Paint,
     renderer: Renderer,
+    /// A question of the console itself, and what to do with its answer.
+    ask: Option<(Dialog, Pending)>,
+    /// What the status line last showed, and the text last shown as being written.
+    shown: (Status, String),
+    version: String,
+    /// The model the service uses when the session says nothing else.
+    model: String,
     cwd: PathBuf,
     mode: Mode,
     session: Option<String>,
-    /// A message kept while the user is asked to authorize the folder.
-    pending: Option<String>,
     listed: Vec<SessionInfo>,
     /// Work was asked for and its end has not been seen yet.
     expecting: bool,
@@ -116,9 +166,9 @@ fn host_name() -> String {
 /// The state of remote access, then what can be typed next: `command` is
 /// how it is typed here, `serge-code remote` in a shell or `/remote` in the console.
 pub fn remote_lines(lang: Lang, status: &serde_json::Value, command: &str) -> Vec<String> {
-    let mut lines = remote_state(lang, status);
+    let mut lines = remote_state(lang, status, command);
     let next = if status["open"].as_bool().unwrap_or(false) { Msg::RemoteNext } else { Msg::RemoteNextOpen };
-    lines.push(format!("{command} …  {}", t(lang, next)));
+    lines.push(format!("{}{command} …  {}", crate::tui::DIM, t(lang, next)));
     lines
 }
 
@@ -133,7 +183,7 @@ pub fn site_lines(lang: Lang, site: &serde_json::Value, command: &str) -> Vec<St
         lines.push(format!("  {} {public}", t(lang, Msg::SitePublic)));
     }
     lines.push(t(lang, if site["local_only"].as_bool().unwrap_or(true) { Msg::SiteLocalOnly } else { Msg::SiteOpenNetworks }).to_string());
-    lines.push(format!("{command} …  {}", t(lang, Msg::SiteUsage)));
+    lines.push(format!("{}{command} …  {}", crate::tui::DIM, t(lang, Msg::SiteUsage)));
     lines
 }
 
@@ -142,11 +192,11 @@ pub fn option_of(words: &[&str], name: &str) -> Option<String> {
     words.iter().position(|w| *w == name).and_then(|at| words.get(at + 1)).map(|v| v.to_string())
 }
 
-fn remote_state(lang: Lang, status: &serde_json::Value) -> Vec<String> {
+fn remote_state(lang: Lang, status: &serde_json::Value, command: &str) -> Vec<String> {
     let mut lines = Vec::new();
     if status["open"].as_bool().unwrap_or(false) {
         lines.push(format!("{} {}:{}", t(lang, Msg::RemoteOpen), status["bind"].as_str().unwrap_or(""), status["port"]));
-        lines.extend(address_lines(lang, status));
+        lines.extend(address_lines(lang, status, command));
     } else {
         lines.push(t(lang, Msg::RemoteClosed).to_string());
     }
@@ -211,21 +261,28 @@ pub fn model_line(lang: Lang, index: usize, model: &serde_json::Value, kept: &[&
     format!("{mark}{:>3}. {id}{price}{context}{images}", index + 1)
 }
 
-pub fn token_lines(lang: Lang, reply: &serde_json::Value) -> Vec<String> {
-    let mut lines = vec![format!("{} {}", t(lang, Msg::RemoteToken), reply["minutes"]), format!("  {}", reply["token"].as_str().unwrap_or(""))];
-    lines.extend(address_lines(lang, reply));
-    lines.push(format!("{} {}", t(lang, Msg::RemoteCompare), reply["fingerprint"].as_str().unwrap_or("")));
-    lines.push(t(lang, Msg::RemoteTokenHow).to_string());
+/// What a pairing gives, ready to read: the token, where to point the
+/// device, and the fingerprint to compare. `command` is how remote access is
+/// typed here. The lines carry the marks of the full-screen console; see
+/// [`crate::tui::plain`] for a terminal that prints them as they are.
+pub fn token_lines(lang: Lang, reply: &serde_json::Value, command: &str) -> Vec<String> {
+    use crate::tui::{DIM, KEY, TITLE};
+    let mut lines = vec![format!("{TITLE}{} {} min", t(lang, Msg::RemoteToken), reply["minutes"]), format!("{KEY}    {}", reply["token"].as_str().unwrap_or(""))];
+    lines.extend(address_lines(lang, reply, command));
+    lines.push(format!("{DIM}{}", t(lang, Msg::RemoteCompare)));
+    lines.push(format!("    {}", reply["fingerprint"].as_str().unwrap_or("")));
+    lines.push(format!("{DIM}{}", t(lang, Msg::RemoteTokenHow)));
     lines
 }
 
 /// Where a device must be pointed, or why no other machine can come yet.
-fn address_lines(lang: Lang, reply: &serde_json::Value) -> Vec<String> {
+fn address_lines(lang: Lang, reply: &serde_json::Value, command: &str) -> Vec<String> {
+    use crate::tui::{DIM, ERROR, KEY};
     if reply["local_only"].as_bool().unwrap_or(false) {
-        return vec![t(lang, Msg::RemoteLocalOnly).to_string(), format!("  {}", t(lang, Msg::RemoteLocalOnlyHow))];
+        return vec![format!("{ERROR}{}", t(lang, Msg::RemoteLocalOnly)), format!("{DIM}    {}", t(lang, Msg::RemoteLocalOnlyHow).replace("open --", &format!("{command} open --")))];
     }
-    let mut lines = vec![t(lang, Msg::RemoteAddresses).to_string()];
-    lines.extend(reply["addresses"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).map(|a| format!("  {a}")));
+    let mut lines = vec![format!("{DIM}{}", t(lang, Msg::RemoteAddresses))];
+    lines.extend(reply["addresses"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).map(|a| format!("{KEY}    {a}")));
     lines
 }
 
@@ -244,15 +301,16 @@ impl Console {
             (Some(_), Some(public)) => Some(public.trim_end_matches('/').to_string()),
             _ => status["site"]["local"].as_str().map(str::to_string),
         };
+        self.version = status["version"].as_str().unwrap_or("").to_string();
+        self.model = status["model"].as_str().unwrap_or("?").to_string();
         let send = if status["send"] == "queue" { Msg::SendQueue } else { Msg::SendDirect };
-        let line = format!(
-            "Serge Code {} · {} · {} · {}",
-            status["version"].as_str().unwrap_or("?"),
-            self.cwd.display(),
-            status["model"].as_str().unwrap_or("?"),
-            t(self.lang, send)
-        );
-        self.out.line(&line);
+        // The full-screen console shows all this around the conversation.
+        if self.out.screen().is_none() {
+            let line = format!("Serge Code {} · {} · {} · {}", self.version, self.cwd.display(), self.model, t(self.lang, send));
+            self.out.line(&line);
+        } else if status["send"] == "queue" {
+            self.say(send);
+        }
         if !status["model_ready"].as_bool().unwrap_or(false) {
             let line = format!("{} {}", t(self.lang, Msg::Error), t(self.lang, Msg::NoKey));
             self.out.line(&line);
@@ -274,12 +332,197 @@ impl Console {
         if self.listed.is_empty() {
             return;
         }
+        if self.out.screen().is_some() {
+            self.pick_session(self.listed.clone(), Msg::SessionsHere);
+            return;
+        }
         self.say(Msg::SessionsHere);
         for index in 0..self.listed.len().min(8) {
             let line = session_line(self.lang, index, &self.listed[index]);
             self.out.line(&line);
         }
         self.say(Msg::SessionsHereHint);
+    }
+
+    /// Offers sessions to resume, most recent first, after "a new session".
+    fn pick_session(&mut self, mut sessions: Vec<SessionInfo>, title: Msg) {
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.updated));
+        let mut items = vec![(t(self.lang, Msg::PickNew).to_string(), String::new())];
+        items.extend(sessions.iter().map(|s| {
+            let title = if s.title.is_empty() { s.id.clone() } else { s.title.clone() };
+            let state = t(self.lang, if s.working { Msg::StateWorking } else if s.asking { Msg::StateAsking } else if s.queued > 0 { Msg::StateQueued } else { Msg::StateIdle });
+            (title, format!("{state} · {}", s.cwd.display()))
+        }));
+        self.ask(Dialog::Pick { title: t(self.lang, title).trim_end_matches(':').trim().to_string(), items }, Pending::PickSession(sessions));
+    }
+
+    /// Opens a session on this screen and replays what it has lived.
+    async fn load(&mut self, info: SessionInfo) -> Result<()> {
+        self.leave_session().await;
+        self.clear();
+        self.renderer.replay_until = info.last_seq;
+        let title = if info.title.is_empty() { info.id.clone() } else { format!("{} · {}", info.id, info.title) };
+        self.out.line(&format!("{}{} {title}", if self.paint == Paint::Tags { crate::tui::DIM } else { "" }, t(self.lang, Msg::SessionOpened)));
+        self.client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
+        self.cwd = info.cwd.clone();
+        self.mode = info.mode;
+        self.session = Some(info.id);
+        Ok(())
+    }
+
+    async fn change_folder(&mut self, path: PathBuf) {
+        // A path is the host's: on a remote screen it cannot be checked here.
+        self.cwd = if self.remote.is_none() { path.canonicalize().unwrap_or(path) } else { path };
+        self.leave_session().await;
+        self.clear();
+        let line = format!("{} {}", t(self.lang, Msg::FolderIs), self.cwd.display());
+        self.out.line(&line);
+    }
+
+    /// Asks for a pairing token and shows it with what to type on the device.
+    async fn pair(&mut self, name: Option<String>) -> Result<()> {
+        let reply = self.client.request(RequestBody::RemotePair { name }).await?;
+        self.out.line("");
+        for line in token_lines(self.lang, &reply, "/remote") {
+            self.out.line(&line);
+        }
+        Ok(())
+    }
+
+    /// Says that something failed, as an error stands out on this screen.
+    fn failed(&mut self, error: &anyhow::Error) {
+        let mark = if self.paint == Paint::Tags { crate::tui::ERROR } else { "" };
+        let line = format!("{mark}{} {error:#}", t(self.lang, Msg::Error));
+        self.out.line(&line);
+    }
+
+    /// A title above something the console says.
+    fn title(&mut self, msg: Msg) {
+        let line = format!("{}{}", if self.paint == Paint::Tags { TITLE } else { "" }, t(self.lang, msg));
+        self.out.line(&line);
+    }
+
+    /// Empties the conversation shown: another session, or none, takes its place.
+    fn clear(&mut self) {
+        if let Some(screen) = self.out.screen() {
+            let _ = screen.send(ToUi::Clear);
+        }
+    }
+
+    /// Puts a question of the console to the user. In a terminal it opens
+    /// over the input line; in a pipe it is printed and the next line answers.
+    fn ask(&mut self, dialog: Dialog, pending: Pending) {
+        match self.out.screen() {
+            Some(screen) => {
+                let _ = screen.send(ToUi::Ask(Some(dialog.clone())));
+            }
+            None => match &dialog {
+                Dialog::Confirm { title, detail } => {
+                    println!("{title}");
+                    detail.iter().for_each(|line| println!("  {line}"));
+                    println!("{}", t(self.lang, Msg::AnswerYesNo));
+                }
+                Dialog::Text { title, detail } => {
+                    println!("{title}");
+                    detail.iter().for_each(|line| println!("  {line}"));
+                }
+                Dialog::Pick { title, items } => {
+                    println!("{title}");
+                    for (index, (label, about)) in items.iter().enumerate() {
+                        println!("{:>3}. {label}  {about}", index + 1);
+                    }
+                }
+            },
+        }
+        self.ask = Some((dialog, pending));
+    }
+
+    /// Does what was waiting for the answer to the console's own question.
+    async fn answered(&mut self, answer: Answer) -> Result<()> {
+        let Some((_, pending)) = self.ask.take() else {
+            return Ok(());
+        };
+        if let Some(screen) = self.out.screen() {
+            let _ = screen.send(ToUi::Ask(None));
+        }
+        match (pending, answer) {
+            (Pending::RemoveSession(session), Answer::Yes) => {
+                self.client.request(RequestBody::RemoveSession { session }).await?;
+                self.session = None;
+                self.renderer = Renderer::painted(self.lang, self.paint);
+                self.listed.clear();
+                self.clear();
+                self.say(Msg::SessionRemoved);
+            }
+            (Pending::RemoteClose, Answer::Yes) => {
+                self.client.request(RequestBody::RemoteClose).await?;
+                let status = self.client.request(RequestBody::RemoteStatus).await?;
+                for line in remote_lines(self.lang, &status, "/remote") {
+                    self.out.line(&line);
+                }
+            }
+            (Pending::RemoteRevoke(device), Answer::Yes) => {
+                self.client.request(RequestBody::RemoteRevoke { device }).await?;
+                self.say(Msg::RemoteRevoked);
+            }
+            (Pending::PairName, Answer::Text(name)) => self.pair(Some(name).filter(|n| !n.is_empty())).await?,
+            (Pending::PickSession(sessions), Answer::Picked(at)) => match at.checked_sub(1).and_then(|at| sessions.get(at)).cloned() {
+                Some(info) => self.load(info).await?,
+                None => self.say(Msg::NewSession),
+            },
+            (Pending::PickProject(projects), Answer::Picked(at)) => {
+                if let Some(path) = projects.get(at).cloned() {
+                    self.change_folder(path).await;
+                }
+            }
+            (Pending::PickDevice(names), Answer::Picked(at)) => {
+                if let Some(device) = names.get(at).cloned() {
+                    self.ask(Dialog::Confirm { title: format!("{} {device} ?", t(self.lang, Msg::RevokeAsk)), detail: vec![t(self.lang, Msg::RevokeDetail).to_string()] }, Pending::RemoteRevoke(device));
+                }
+            }
+            (Pending::AuthorizeAndSend(text), Answer::Yes) => {
+                let reply = self.client.request(RequestBody::AuthorizeFolder { path: self.cwd.clone() }).await?;
+                self.out.line(&format!("{} {}", t(self.lang, Msg::Authorized), reply["path"].as_str().unwrap_or("")));
+                self.message(text).await?;
+            }
+            (Pending::AuthorizeAndSend(_), _) => self.say(Msg::NotAuthorized),
+            // A choice of session left without choosing starts a new one, quietly.
+            (Pending::PickSession(_), _) => {}
+            // Anything else was refused or left: nothing is done, and it is said.
+            _ => self.say(Msg::NothingDone),
+        }
+        Ok(())
+    }
+
+    /// Tells the screen where the session stands, when that changed.
+    fn sync(&mut self, connected: bool) {
+        let Some(screen) = self.out.screen() else {
+            return;
+        };
+        let cost = if self.renderer.cost_unknown { t(self.lang, Msg::CostUnknown).to_string() } else { serge_code_core::i18n::dollars(self.lang, self.renderer.cost) };
+        let status = Status {
+            version: self.version.clone(),
+            folder: self.cwd.clone(),
+            // On a remote host the folder of the session is over there: files are read from here.
+            base: if self.remote.is_some() { std::env::current_dir().unwrap_or_default() } else { self.cwd.clone() },
+            session: self.session.clone(),
+            model: self.renderer.model.clone().unwrap_or_else(|| self.model.clone()),
+            plan: self.mode == Mode::Plan || (self.session.is_some() && self.renderer.mode == Mode::Plan),
+            working: self.renderer.working || self.expecting,
+            queued: self.renderer.queued.len(),
+            cost,
+            host: self.remote.clone(),
+            connected,
+            question: self.renderer.question.as_ref().map(|(_, options)| options.clone()),
+        };
+        if self.shown.0 != status {
+            let _ = screen.send(ToUi::Status(status.clone()));
+            self.shown.0 = status;
+        }
+        if self.shown.1 != self.renderer.partial() {
+            self.shown.1 = self.renderer.partial().to_string();
+            let _ = screen.send(ToUi::Partial(self.shown.1.clone()));
+        }
     }
 
     /// Opens a new connection to the same service and follows the current
@@ -299,7 +542,7 @@ impl Console {
             let attached = self.client.request(RequestBody::Attach { session, after_seq: self.renderer.last_seq }).await;
             if matches!(&attached, Err(error) if error.to_string().starts_with("unknown_session")) {
                 self.session = None;
-                self.renderer = Renderer::new(self.lang, self.color);
+                self.renderer = Renderer::painted(self.lang, self.paint);
                 self.say(Msg::SessionGone);
             } else {
                 attached?;
@@ -318,7 +561,7 @@ impl Console {
             let _ = self.client.request(RequestBody::Detach { session }).await;
         }
         let site = self.renderer.site.take();
-        self.renderer = Renderer::new(self.lang, self.color);
+        self.renderer = Renderer::painted(self.lang, self.paint);
         self.renderer.site = site;
         self.expecting = false;
     }
@@ -329,8 +572,8 @@ impl Console {
             let reply = match created {
                 Ok(reply) => reply,
                 Err(error) if error.to_string().starts_with("folder_not_authorized") => {
-                    self.out.line(&format!("{}\n  {}", t(self.lang, Msg::AskAuthorize), self.cwd.display()));
-                    self.pending = Some(text);
+                    let title = t(self.lang, Msg::AskAuthorize).to_string();
+                    self.ask(Dialog::Confirm { title, detail: vec![self.cwd.display().to_string()] }, Pending::AuthorizeAndSend(text));
                     return Ok(());
                 }
                 Err(error) => return Err(error),
@@ -352,6 +595,14 @@ impl Console {
         let session = self.session.clone().unwrap_or_default();
         let attachments = self.attachments(&text);
         self.renderer.sent(&text);
+        // The line editor of a plain terminal leaves what was typed on the
+        // screen; the full-screen console shows it in the conversation.
+        if self.out.screen().is_some() {
+            self.out.line("");
+            for line in text.lines() {
+                self.out.line(&format!("{USER}{line}"));
+            }
+        }
         let reply = self.client.request(RequestBody::Send { session, text, go: None, attachments }).await?;
         if reply["started"].as_bool().unwrap_or(false) {
             self.expecting = true;
@@ -378,52 +629,52 @@ impl Console {
         let name = parts.next().unwrap_or("");
         let argument = parts.next();
         match name {
-            "quit" | "exit" | "q" | "quitter" => return Ok(true),
-            "aide" | "help" | "?" => self.say(Msg::Help),
-            "new" | "nouveau" => {
+            "quit" | "exit" | "q" => return Ok(true),
+            "help" | "?" => {
+                self.title(Msg::HelpTitle);
+                for line in crate::commands::help(self.lang) {
+                    self.out.line(&line);
+                }
+            }
+            "new" => {
                 self.leave_session().await;
+                self.clear();
                 self.say(Msg::NewSession);
             }
             "sessions" => {
                 self.listed = sessions(&self.client).await?;
                 if self.listed.is_empty() {
                     self.say(Msg::NoSessions);
-                }
-                for index in 0..self.listed.len() {
-                    let line = session_line(self.lang, index, &self.listed[index]);
-                    self.out.line(&line);
+                } else if self.out.screen().is_some() {
+                    self.pick_session(self.listed.clone(), Msg::SessionsPick);
+                } else {
+                    for index in 0..self.listed.len() {
+                        let line = session_line(self.lang, index, &self.listed[index]);
+                        self.out.line(&line);
+                    }
                 }
             }
-            "load" | "charger" => {
+            "load" => {
                 if self.listed.is_empty() {
                     self.listed = sessions(&self.client).await?;
                 }
                 let chosen = argument
                     .and_then(|a| a.parse::<usize>().ok().and_then(|n| self.listed.get(n.wrapping_sub(1))).or_else(|| self.listed.iter().find(|s| s.id == a)))
                     .cloned();
-                let Some(info) = chosen else {
-                    self.say(Msg::LoadUsage);
-                    return Ok(false);
-                };
-                self.leave_session().await;
-                self.renderer.replay_until = info.last_seq;
-                self.out.line(&format!("— {} {} · {} —", t(self.lang, Msg::SessionOpened), info.id, info.title));
-                self.client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
-                self.cwd = info.cwd.clone();
-                self.mode = info.mode;
-                self.session = Some(info.id);
+                match chosen {
+                    Some(info) => self.load(info).await?,
+                    None => self.say(Msg::LoadUsage),
+                }
             }
-            "remove" | "supprimer" => match self.session.clone() {
+            "remove" => match self.session.clone() {
+                // Deleting cannot be undone, and the name is one letter away from /remote.
                 Some(session) => {
-                    self.client.request(RequestBody::RemoveSession { session }).await?;
-                    self.session = None;
-                    self.renderer = Renderer::new(self.lang, self.color);
-                    self.listed.clear();
-                    self.say(Msg::SessionRemoved);
+                    let detail = vec![format!("{session} · {}", self.cwd.display()), t(self.lang, Msg::RemoveDetail).to_string()];
+                    self.ask(Dialog::Confirm { title: t(self.lang, Msg::RemoveAsk).to_string(), detail }, Pending::RemoveSession(session));
                 }
                 None => self.say(Msg::NoSession),
             },
-            "go" | "send" | "work" => match self.session.clone() {
+            "go" => match self.session.clone() {
                 Some(session) => {
                     let reply = self.client.request(RequestBody::Go { session }).await?;
                     if reply["started"].as_bool().unwrap_or(false) {
@@ -436,7 +687,7 @@ impl Console {
                 }
                 None => self.say(Msg::NothingQueued),
             },
-            "retire" | "unqueue" => match (self.session.clone(), argument.and_then(|a| a.trim_start_matches('#').parse::<u64>().ok())) {
+            "unqueue" => match (self.session.clone(), argument.and_then(|a| a.trim_start_matches('#').parse::<u64>().ok())) {
                 (Some(session), Some(id)) => {
                     let reply = self.client.request(RequestBody::Unqueue { session, message: id }).await?;
                     if !reply["removed"].as_bool().unwrap_or(false) {
@@ -468,13 +719,20 @@ impl Console {
                 }
             }
             "stop" => self.stop().await?,
-            "cout" | "coût" | "cost" => {
+            "cost" => {
                 let line = self.renderer.cost_line();
                 self.out.line(&line);
             }
+            "copy" => match (self.out.screen(), self.renderer.last_answer.trim().is_empty()) {
+                (Some(screen), false) => {
+                    let _ = screen.send(ToUi::Copy(self.renderer.last_answer.clone()));
+                    self.say(Msg::Copied);
+                }
+                _ => self.say(Msg::NothingToCopy),
+            },
             "remote" => {
                 let reply = match (argument, parts.next()) {
-                    (None, _) | (Some("status" | "etat" | "état"), _) => None,
+                    (None, _) | (Some("status"), _) => None,
                     (Some("open"), first) => {
                         // /remote open [--bind IP] [--port N] [--address ADDRESS]
                         let words: Vec<&str> = first.into_iter().chain(parts.by_ref()).collect();
@@ -489,18 +747,41 @@ impl Console {
                         };
                         Some(self.client.request(RequestBody::RemoteOpen { bind: option("--bind"), port, address: option("--address") }).await?)
                     }
-                    (Some("close"), _) => Some(self.client.request(RequestBody::RemoteClose).await?),
-                    (Some("pair"), name) => {
-                        let reply = self.client.request(RequestBody::RemotePair { name: name.map(str::to_string) }).await?;
-                        for line in token_lines(self.lang, &reply) {
-                            self.out.line(&line);
-                        }
+                    (Some("close"), _) => {
+                        let status = self.client.request(RequestBody::RemoteStatus).await?;
+                        let connected: usize = status["devices"].as_array().into_iter().flatten().filter(|d| d["connections"].as_u64().unwrap_or(0) > 0).count();
+                        let detail = vec![format!("{} {connected}", t(self.lang, Msg::RemoteCloseDetail))];
+                        self.ask(Dialog::Confirm { title: t(self.lang, Msg::RemoteCloseAsk).to_string(), detail }, Pending::RemoteClose);
+                        return Ok(false);
+                    }
+                    (Some("pair"), Some(name)) => {
+                        self.pair(Some(name.to_string())).await?;
+                        return Ok(false);
+                    }
+                    // Without a name, the screen asks for one: it is what the list of devices will show.
+                    (Some("pair"), None) if self.out.screen().is_some() => {
+                        self.ask(Dialog::Text { title: t(self.lang, Msg::PairNameAsk).to_string(), detail: vec![t(self.lang, Msg::PairNameDetail).to_string()] }, Pending::PairName);
+                        return Ok(false);
+                    }
+                    (Some("pair"), None) => {
+                        self.pair(None).await?;
                         return Ok(false);
                     }
                     (Some("revoke"), Some(device)) => {
-                        self.client.request(RequestBody::RemoteRevoke { device: device.to_string() }).await?;
-                        self.say(Msg::RemoteRevoked);
-                        None
+                        self.ask(Dialog::Confirm { title: format!("{} {device} ?", t(self.lang, Msg::RevokeAsk)), detail: vec![t(self.lang, Msg::RevokeDetail).to_string()] }, Pending::RemoteRevoke(device.to_string()));
+                        return Ok(false);
+                    }
+                    // Without a name: the devices, to choose from.
+                    (Some("revoke"), None) => {
+                        let status = self.client.request(RequestBody::RemoteStatus).await?;
+                        let devices: Vec<(String, String)> = status["devices"].as_array().into_iter().flatten().map(|d| (d["name"].as_str().unwrap_or("").to_string(), d["fingerprint"].as_str().unwrap_or("").to_string())).collect();
+                        if devices.is_empty() {
+                            self.say(Msg::RemoteNoDevice);
+                        } else {
+                            let names = devices.iter().map(|(name, _)| name.clone()).collect();
+                            self.ask(Dialog::Pick { title: t(self.lang, Msg::RevokePick).to_string(), items: devices }, Pending::PickDevice(names));
+                        }
+                        return Ok(false);
                     }
                     _ => {
                         self.say(Msg::RemoteUsage);
@@ -530,28 +811,27 @@ impl Console {
                     Err(error) => return Err(error),
                 }
             }
-            "projets" | "projects" => {
+            "projects" => {
                 let reply = self.client.request(RequestBody::ListProjects).await?;
                 self.projects = reply["projects"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(PathBuf::from)).collect();
                 if self.projects.is_empty() {
                     self.say(Msg::NoProjects);
-                }
-                for index in 0..self.projects.len() {
-                    let line = format!("{:>3}. {}", index + 1, self.projects[index].display());
-                    self.out.line(&line);
+                } else if self.out.screen().is_some() {
+                    let items = self.projects.iter().map(|p| (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), p.display().to_string())).collect();
+                    self.ask(Dialog::Pick { title: t(self.lang, Msg::ProjectsPick).to_string(), items }, Pending::PickProject(self.projects.clone()));
+                } else {
+                    for index in 0..self.projects.len() {
+                        let line = format!("{:>3}. {}", index + 1, self.projects[index].display());
+                        self.out.line(&line);
+                    }
                 }
             }
-            "cd" | "dossier" => {
+            "cd" => {
                 let chosen = argument.and_then(|a| a.parse::<usize>().ok().and_then(|n| self.projects.get(n.wrapping_sub(1)).cloned()).or_else(|| Some(PathBuf::from(a))));
-                let Some(path) = chosen else {
-                    self.say(Msg::CdUsage);
-                    return Ok(false);
-                };
-                // A path is the host's: on a remote screen it cannot be checked here.
-                self.cwd = if self.remote.is_none() { path.canonicalize().unwrap_or(path) } else { path };
-                self.leave_session().await;
-                let line = format!("{} {}", t(self.lang, Msg::FolderIs), self.cwd.display());
-                self.out.line(&line);
+                match chosen {
+                    Some(path) => self.change_folder(path).await,
+                    None => self.say(Msg::CdUsage),
+                }
             }
             "diff" => match self.session.clone() {
                 Some(session) => {
@@ -561,10 +841,17 @@ impl Console {
                         self.say(Msg::NoDiff);
                     }
                     for line in status.lines().chain(diff.lines()) {
-                        let shown = match (self.color, line.as_bytes().first()) {
-                            (true, Some(b'+')) if !line.starts_with("+++") => format!("\x1b[32m{line}\x1b[0m"),
-                            (true, Some(b'-')) if !line.starts_with("---") => format!("\x1b[31m{line}\x1b[0m"),
-                            (true, Some(b'@')) => format!("\x1b[36m{line}\x1b[0m"),
+                        let kind = match line.as_bytes().first() {
+                            Some(b'+') if !line.starts_with("+++") => '+',
+                            Some(b'-') if !line.starts_with("---") => '-',
+                            Some(b'@') => '@',
+                            _ => 'c',
+                        };
+                        let shown = match (self.paint, kind) {
+                            (Paint::Tags, kind) => format!("{}{kind}{line}", crate::tui::TAG),
+                            (Paint::Ansi, '+') => format!("\x1b[32m{line}\x1b[0m"),
+                            (Paint::Ansi, '-') => format!("\x1b[31m{line}\x1b[0m"),
+                            (Paint::Ansi, '@') => format!("\x1b[36m{line}\x1b[0m"),
                             _ => line.to_string(),
                         };
                         self.out.line(&shown);
@@ -619,7 +906,7 @@ impl Console {
                     }
                 }
             }
-            "dossiers" | "folders" => {
+            "folders" => {
                 let status = self.client.request(RequestBody::Status).await?;
                 let folders: Vec<String> = status["folders"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect();
                 if folders.is_empty() {
@@ -631,7 +918,7 @@ impl Console {
                     }
                 }
             }
-            "autoriser" | "authorize" => {
+            "authorize" => {
                 // The folder is on the machine of the service: a path typed here names it there.
                 let path = match argument {
                     Some(path) => match path.strip_prefix("~/") {
@@ -644,12 +931,12 @@ impl Console {
                 let reply = self.client.request(RequestBody::AuthorizeFolder { path }).await?;
                 self.out.line(&format!("{} {}", t(self.lang, Msg::Authorized), reply["path"].as_str().unwrap_or("")));
             }
-            "fournisseur" | "fournisseurs" | "provider" | "providers" => match (argument, parts.next()) {
-                (Some("retirer" | "remove"), Some(name)) => {
+            "provider" | "providers" => match (argument, parts.next()) {
+                (Some("remove"), Some(name)) => {
                     self.client.request(RequestBody::ProviderRemove { name: name.to_string() }).await?;
                     self.say(Msg::ProviderRemoved);
                 }
-                (Some("ajouter" | "add"), _) => self.say(Msg::ProviderAddHow),
+                (Some("add"), _) => self.say(Msg::ProviderAddHow),
                 _ => {
                     let reply = self.client.request(RequestBody::ProviderList).await?;
                     for provider in reply["providers"].as_array().into_iter().flatten() {
@@ -662,7 +949,7 @@ impl Console {
                     self.say(Msg::ModelsHow);
                 }
             },
-            "modeles" | "modèles" | "models" => {
+            "models" => {
                 let Some(name) = argument else {
                     self.say(Msg::ModelsHow);
                     return Ok(false);
@@ -671,7 +958,7 @@ impl Console {
                 let models: Vec<serde_json::Value> = reply["models"].as_array().cloned().unwrap_or_default();
                 match parts.next() {
                     Some(choice) => {
-                        let wanted: Vec<String> = if matches!(choice, "tout" | "all") {
+                        let wanted: Vec<String> = if choice == "all" {
                             models.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
                         } else {
                             choice.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).filter_map(|n| models.get(n.wrapping_sub(1))).filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
@@ -690,12 +977,12 @@ impl Console {
                     }
                 }
             }
-            "model" | "modele" | "modèle" => {
-                // `--projet` records the choice for the project, `--global` for every session;
+            "model" => {
+                // `--project` records the choice for the project, `--global` for every session;
                 // without either, it holds for this session.
                 let words: Vec<&str> = argument.into_iter().chain(parts).collect();
                 let scope = words.iter().find_map(|w| match *w {
-                    "--projet" | "--project" => Some("project"),
+                    "--project" => Some("project"),
                     "--global" => Some("global"),
                     _ => None,
                 });
@@ -781,14 +1068,20 @@ impl Console {
         if text.is_empty() {
             return Ok(false);
         }
-        if let Some(pending) = self.pending.take() {
-            if matches!(text.to_lowercase().as_str(), "o" | "oui" | "y" | "yes") {
-                let reply = self.client.request(RequestBody::AuthorizeFolder { path: self.cwd.clone() }).await?;
-                self.out.line(&format!("{} {}", t(self.lang, Msg::Authorized), reply["path"].as_str().unwrap_or("")));
-                self.message(pending).await?;
-            } else {
-                self.say(Msg::NotAuthorized);
-            }
+        if let Some((dialog, _)) = &self.ask {
+            let yes = matches!(text.to_lowercase().as_str(), "o" | "oui" | "y" | "yes");
+            let answer = match dialog {
+                Dialog::Confirm { .. } => {
+                    if yes {
+                        Answer::Yes
+                    } else {
+                        Answer::No
+                    }
+                }
+                Dialog::Text { .. } => Answer::Text(text.to_string()),
+                Dialog::Pick { items, .. } => text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|at| *at < items.len()).map(Answer::Picked).unwrap_or(Answer::Cancelled),
+            };
+            self.answered(answer).await?;
             return Ok(false);
         }
         if let (Some((question, options)), Some(session)) = (self.renderer.question.clone(), self.session.clone()) {
@@ -824,6 +1117,11 @@ impl Console {
             }
         }
         if let Some(command) = text.strip_prefix('/') {
+            // What was typed stays above what it produced.
+            if self.out.screen().is_some() {
+                self.out.line("");
+                self.out.line(&format!("{}› {text}", crate::tui::DIM));
+            }
             return self.command(command).await;
         }
         self.message(text.to_string()).await?;
@@ -839,7 +1137,7 @@ impl Console {
             return;
         }
         for line in self.renderer.handle(message) {
-            self.out.line(&line);
+            self.out.session(&line);
         }
         if matches!(message, ServerMessage::Event { event, .. } if matches!(event.kind, EventKind::TurnEnded { .. })) {
             // A queued follow-up starts by itself after a finished turn.
@@ -877,25 +1175,23 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
     client.request(RequestBody::Hello { client: "console".into(), version: serge_code_core::VERSION.into() }).await?;
     let status = client.request(RequestBody::Status).await?;
     let lang = Lang::detect(status["language"].as_str());
-    let color = std::io::stdout().is_terminal();
-    // The skills of this folder complete with Tab like the commands.
-    let known: Vec<String> = client
-        .request(RequestBody::ListSkills { cwd: std::env::current_dir().unwrap_or_default() })
-        .await
-        .ok()
-        .and_then(|reply| reply["skills"].as_array().map(|list| list.iter().filter_map(|s| s["name"].as_str().map(str::to_string)).collect()))
-        .unwrap_or_default();
-    let (mut input, out) = start_input(lang, std::sync::Arc::new(std::sync::Mutex::new(known)))?;
+    // Whether the wheel scrolls is a choice of this machine, not of the service.
+    let mouse = serge_code_core::config::Config::load(&paths).map(|config| config.console.mouse).unwrap_or(true);
+    let (mut input, out, mut running) = start_input(lang, mouse)?;
+    let paint = if out.screen().is_some() { Paint::Tags } else { Paint::Plain };
     let mut console = Console {
         client,
         out,
         lang,
-        color,
-        renderer: Renderer::new(lang, color),
+        paint,
+        renderer: Renderer::painted(lang, paint),
+        ask: None,
+        shown: Default::default(),
+        version: String::new(),
+        model: String::new(),
         cwd: std::env::current_dir()?,
         mode: if plan { Mode::Plan } else { Mode::Auto },
         session: None,
-        pending: None,
         listed: Vec::new(),
         expecting: false,
         paths,
@@ -913,6 +1209,11 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
         if leaving && !console.renderer.working && !console.expecting {
             break;
         }
+        console.sync(true);
+        // The skills of the folder are proposed with the commands.
+        if let (Some(screen), Ok(skills)) = (console.out.screen(), console.skills().await) {
+            let _ = screen.send(ToUi::Skills(skills));
+        }
         if let Some((client, fresh, host, address)) = console.swap.take() {
             console.leave_session().await;
             console.client = client;
@@ -923,7 +1224,7 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
                     console.greet(&status, Some(host));
                     console.sessions_here().await;
                 }
-                Err(error) => console.out.line(&format!("{} {error:#}", t(lang, Msg::Error))),
+                Err(error) => console.failed(&error),
             }
         }
         tokio::select! {
@@ -931,12 +1232,18 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
                 Some(Input::Line(line)) => match console.line(line).await {
                     Ok(true) => break,
                     Ok(false) => {}
-                    Err(error) => console.out.line(&format!("{} {error:#}", t(lang, Msg::Error))),
+                    Err(error) => console.failed(&error),
                 },
+                Some(Input::Answer(answer)) => {
+                    if let Err(error) = console.answered(answer).await {
+                        console.failed(&error);
+                    }
+                }
+                Some(Input::Quit) => break,
                 Some(Input::Interrupt) => {
                     if console.renderer.working {
                         if let Err(error) = console.stop().await {
-                            console.out.line(&format!("{} {error:#}", t(lang, Msg::Error)));
+                            console.failed(&error);
                         }
                     } else {
                         console.say(Msg::InterruptHint);
@@ -953,6 +1260,7 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
                 // ourselves and pick the session up where the journal says.
                 None => {
                     console.say(Msg::Reconnecting);
+                    console.sync(false);
                     let mut wait = 1;
                     let mut quit = false;
                     events = loop {
@@ -962,7 +1270,8 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
                         tokio::select! {
                             _ = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {}
                             typed = input.recv(), if input_open => match typed {
-                                Some(Input::Line(line)) if !matches!(line.trim(), "/quit" | "/q" | "/exit" | "/quitter") => {}
+                                Some(Input::Line(line)) if !matches!(line.trim(), "/quit" | "/q" | "/exit") => {}
+                                Some(Input::Answer(_) | Input::Interrupt) => {}
                                 _ => {
                                     quit = true;
                                     let (_, closed) = tokio::sync::mpsc::unbounded_channel();
@@ -980,8 +1289,14 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
             },
         }
     }
+    // The terminal is given back before anything else is printed in it.
+    let lang = console.lang;
+    drop(console);
+    if let Some(running) = running.take() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), running).await;
+    }
     if std::io::stdin().is_terminal() {
-        console.say(Msg::Bye);
+        println!("{}", t(lang, Msg::Bye));
     }
     // The input thread may still be waiting for a key: leave without it.
     std::process::exit(0);

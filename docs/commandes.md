@@ -42,31 +42,32 @@ deuxième instance, séparée, sur la même machine.
 
 ## Commandes de la console
 
-Elles se tapent à la place d'un message. Les noms français et anglais
-marchent tous les deux.
+Elles se tapent à la place d'un message. Leurs noms sont en anglais, les
+mêmes partout ; ce que la console répond suit la langue de la machine.
 
 ### Sessions
 
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
 | `/new` | | La prochaine demande ouvre une nouvelle session |
-| `/sessions` | | Liste les sessions, numérotées |
+| `/sessions` | | Ouvre la liste des sessions : on en choisit une avec les flèches et Entrée |
 | `/load N` | numéro de `/sessions`, ou identifiant | Ouvre cette session dans cet écran et réaffiche son histoire |
-| `/remove` | | Supprime la session courante |
-| `/projets` (`/projects`) | | Liste les dépôts Git des dossiers autorisés, numérotés |
-| `/cd CHEMIN` ou `/cd N` | un chemin, ou un numéro de `/projets` | Change le dossier où la prochaine session travaillera |
-| `/dossiers` (`/folders`) | | Liste les dossiers autorisés |
-| `/autoriser [CHEMIN]` (`/authorize`) | un chemin ; par défaut le dossier courant | Autorise un dossier et ses sous-dossiers |
+| `/remove` | | Supprime la session courante, après confirmation |
+| `/projects` | | Ouvre la liste des dépôts Git des dossiers autorisés : on en choisit un |
+| `/cd CHEMIN` ou `/cd N` | un chemin, ou un numéro de `/projects` | Change le dossier où la prochaine session travaillera |
+| `/folders` | | Liste les dossiers autorisés |
+| `/authorize [CHEMIN]` | un chemin ; par défaut le dossier courant | Autorise un dossier et ses sous-dossiers |
 
 ### Travail
 
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
 | `/go` | | Lance le travail sur les messages en attente |
-| `/retire N` (`/unqueue N`) | numéro du message en attente | Retire ce message de la file |
+| `/unqueue N` | numéro du message en attente | Retire ce message de la file |
 | `/stop` | | Interrompt le travail en cours |
 | `/mode [plan\|auto]` | sans argument : bascule | `plan` : le modèle lit et propose, sans rien écrire ni lancer. `auto` : il travaille librement dans les dossiers autorisés. Choisir `plan` pendant un travail arrête tout de suite les écritures et les commandes |
-| `/cout` (`/cost`) | | Coût de la session, en dollars et en jetons |
+| `/cost` | | Coût de la session, en dollars et en jetons |
+| `/copy` | | Copie la dernière réponse du modèle dans le presse-papiers du terminal |
 
 ### Git
 
@@ -88,14 +89,14 @@ marchent tous les deux.
 
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
-| `/fournisseur` (`/providers`) | | Liste les fournisseurs |
-| `/fournisseur retirer NOM` | nom du fournisseur | Retire un fournisseur. L'ajout se fait par `serge-code provider add`, pour que la clé soit saisie masquée |
-| `/modeles NOM` (`/models NOM`) | nom du fournisseur | Liste les modèles que ce fournisseur propose, numérotés, avec prix et contexte quand ils sont connus |
-| `/modeles NOM 1,3,5` ou `/modeles NOM tout` | numéros de la liste | Choisit les modèles gardés pour ce fournisseur |
+| `/providers` | | Liste les fournisseurs |
+| `/providers retirer NOM` | nom du fournisseur | Retire un fournisseur. L'ajout se fait par `serge-code provider add`, pour que la clé soit saisie masquée |
+| `/models NOM` | nom du fournisseur | Liste les modèles que ce fournisseur propose, numérotés, avec prix et contexte quand ils sont connus |
+| `/models NOM 1,3,5` ou `/models NOM tout` | numéros de la liste | Choisit les modèles gardés pour ce fournisseur |
 | `/model` | | Montre le modèle et l'effort de chaque rôle pour la session, et dit quand un choix vient de la session ou du projet |
 | `/model RÔLE fournisseur/modèle [EFFORT]` | rôle : `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Change le modèle d'un rôle **pour cette session**, et son effort si on le donne. Avant le premier message, le choix vaut pour la session qui va commencer |
 | `/model RÔLE EFFORT` | par exemple `/model lead high` | Change seulement l'effort d'un rôle, pour cette session |
-| `/model … --projet` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix pour le projet, dans `.serge-code/project.toml` : il vaut pour toutes ses sessions |
+| `/model … --project` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix pour le projet, dans `.serge-code/project.toml` : il vaut pour toutes ses sessions |
 | `/model … --global` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix dans la configuration générale |
 
 Trois niveaux décident du modèle d'un rôle, le plus précis l'emporte : la
@@ -123,7 +124,7 @@ session, puis le projet, puis la configuration générale.
 
 | Commande | Ce qu'elle fait |
 | --- | --- |
-| `/aide` (`/help`) | Liste des commandes |
+| `/help` | Liste des commandes |
 | `/quit` | Quitte l'écran ; le service continue |
 
 ## Dans un message
@@ -148,13 +149,38 @@ Les réglages sont dans `~/.config/serge-code/config.toml`, et ce qu'un projet
 déclare dans `.serge-code/project.toml` à sa racine. Les deux sont décrits
 dans le [README](../README.md#configuration).
 
-## La touche Tab
+## L'écran de la console
 
-Dans la console, Tab complète une commande (`/rem` puis Tab propose `/remove`
-et `/remote`), puis ce qu'elle accepte : `/remote ` puis Tab liste `open`,
-`close`, `pair`, `revoke`, `status` ; `/remote open --` liste ses options.
-Les skills se complètent comme les commandes. Après `/remote` et `/site`,
-l'écran rappelle ce qu'on peut taper ensuite.
+Lancée dans un terminal, la console prend tout l'écran : la conversation en
+haut, la ligne de saisie en bas, et sous elle l'état de la session (mode,
+modèle, coût). En quittant, le terminal retrouve ce qu'il affichait avant.
+
+| Geste | Effet |
+| --- | --- |
+| `/` | ouvre la liste des commandes, filtrée à mesure qu'on tape ; ↑↓ choisit, Tab complète, Entrée valide |
+| une commande suivie d'un espace | propose ce qu'elle accepte (`/remote ` : `pair`, `open`, `revoke`, `close`, `status`), avec ce que fait chaque choix |
+| `@` | propose les fichiers et dossiers, dossiers d'abord ; Tab entre dans un dossier |
+| Entrée | envoie ; Alt+Entrée va à la ligne |
+| Échap | ferme un menu, ou interrompt le travail en cours |
+| PgPréc, PgSuiv, molette | font défiler la conversation |
+| ↑ ↓ | rappellent les messages déjà envoyés |
+| Ctrl-C | efface la ligne ; sur une ligne vide interrompt le travail, puis, deux fois de suite, quitte |
+
+Sous la ligne de saisie, une ligne grise dit ce que la commande en cours de
+frappe attend et ce qu'elle fait. Coller plusieurs commandes d'un coup les
+lance l'une après l'autre.
+
+Ce qui ne se défait pas demande confirmation : `/remove`, `/remote close`,
+`/remote revoke`. `/remote pair` sans nom demande le nom de l'appareil.
+
+La console prend la souris pour que la molette fasse défiler. Pour
+sélectionner du texte, maintenez Maj en glissant, comme dans tout programme
+plein écran ; `/copy` copie la dernière réponse. Pour rendre la souris au
+terminal : `[console] mouse = false` dans la configuration (PgPréc et PgSuiv
+font alors défiler).
+
+Sans terminal (entrée redirigée), la console lit une ligne par message et
+écrit du texte simple : c'est le mode des scripts.
 
 ## Ouvrir l'accès distant, pas à pas
 

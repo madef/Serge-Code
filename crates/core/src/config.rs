@@ -435,10 +435,20 @@ impl Default for Chain {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Console {
     pub send: SendMode,
+    /// Whether the console takes the mouse, so that the wheel scrolls the
+    /// conversation. Text is then selected with Shift held down, as in any
+    /// full-screen terminal program. Without it, PgUp and PgDn scroll.
+    pub mouse: bool,
+}
+
+impl Default for Console {
+    fn default() -> Self {
+        Self { send: SendMode::default(), mouse: true }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

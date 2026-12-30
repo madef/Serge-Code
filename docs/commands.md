@@ -69,7 +69,7 @@ They are typed in place of a message. French and English names both work.
 | Command | Argument | What it does |
 | --- | --- | --- |
 | `/diff` | | Shows the changes of the session's folder |
-| `/worktree` | | Moves the session into a worktree of its own, on its own branch |
+| `/worktree` | | Moves the session into a worktree of its own, on its own branch. Before the first message: the session that starts will work there from the beginning |
 | `/commit [DETAIL]` | free text, optional | Has a commit prepared and made (it is a skill) |
 | `/mr [DETAIL]` | free text, optional | Has a merge request opened, GitHub or GitLab (it is a skill) |
 

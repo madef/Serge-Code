@@ -90,6 +90,8 @@ struct Console {
     projects: Vec<PathBuf>,
     /// Models chosen with /model before the session exists: applied when it starts.
     pending_roles: Vec<(String, Option<String>, Option<String>)>,
+    /// `/worktree` typed before the first message: the session moves into its worktree as soon as it exists.
+    pending_worktree: bool,
     /// A new connection asked by /connect, taken by the main loop: the
     /// client, its events, the host's fingerprint and its address.
     swap: Option<(Client, Events, String, String)>,
@@ -299,7 +301,14 @@ impl Console {
             for (role, model, effort) in std::mem::take(&mut self.pending_roles) {
                 self.client.request(RequestBody::RoleSet { role, model, effort, session: Some(info.id.clone()), scope: None }).await?;
             }
-            self.session = Some(info.id);
+            self.session = Some(info.id.clone());
+            if std::mem::take(&mut self.pending_worktree) {
+                // Before the message leaves: a failure here must not start work in the main tree.
+                let reply = self.client.request(RequestBody::Worktree { session: info.id }).await?;
+                if let Some(cwd) = reply["cwd"].as_str() {
+                    self.cwd = PathBuf::from(cwd);
+                }
+            }
         }
         let session = self.session.clone().unwrap_or_default();
         let attachments = self.attachments(&text);
@@ -529,7 +538,11 @@ impl Console {
                         self.cwd = PathBuf::from(cwd);
                     }
                 }
-                None => self.say(Msg::NoSession),
+                // No session yet: it will start in its worktree.
+                None => {
+                    self.pending_worktree = true;
+                    self.say(Msg::WorktreeForNext);
+                }
             },
             "captures" | "capture" => match self.session.clone() {
                 Some(session) => {
@@ -783,6 +796,7 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
         remote: None,
         projects: Vec::new(),
         pending_roles: Vec::new(),
+        pending_worktree: false,
         swap: None,
         link,
     };

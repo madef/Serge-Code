@@ -70,7 +70,7 @@ marchent tous les deux.
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
 | `/diff` | | Affiche les changements du dossier de la session |
-| `/worktree` | | Passe la session dans un worktree à elle, sur sa propre branche |
+| `/worktree` | | Passe la session dans un worktree à elle, sur sa propre branche. Avant le premier message : la session qui commence y travaillera dès le départ |
 | `/commit [PRÉCISION]` | texte libre, facultatif | Fait préparer et faire un commit (c'est un skill) |
 | `/mr [PRÉCISION]` | texte libre, facultatif | Fait ouvrir une demande de fusion, GitHub ou GitLab (c'est un skill) |
 

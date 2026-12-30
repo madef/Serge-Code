@@ -48,6 +48,19 @@ pub enum RequestBody {
     SetMode { session: String, mode: Mode },
     RemoveSession { session: String },
     AuthorizeFolder { path: PathBuf },
+    /// The Git repositories found under the authorized folders.
+    ListProjects,
+    RemoteStatus,
+    /// Opens the remote port. Local screens only, like the three below.
+    RemoteOpen,
+    RemoteClose,
+    /// Issues a pairing token for one new device.
+    RemotePair {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Forgets a device, by name or fingerprint, and drops its connections.
+    RemoteRevoke { device: String },
     Shutdown,
 }
 

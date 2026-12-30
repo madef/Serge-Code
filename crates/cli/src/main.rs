@@ -46,11 +46,41 @@ enum Command {
     Status,
     /// Stop the service
     Stop,
+    /// Remote access to this machine: status, open, close, pair, revoke
+    Remote {
+        #[command(subcommand)]
+        action: Option<RemoteAction>,
+    },
+    /// Attach this screen to a Serge Code running on another machine
+    Connect {
+        /// host:port, or the ws://, wss:// or https:// address of the host
+        address: String,
+        /// Pairing token given by the host, the first time
+        #[arg(long)]
+        token: Option<String>,
+        /// Name this device shows on the host (default: this machine's name)
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Manage the authorized folders
     Folder {
         #[command(subcommand)]
         action: FolderAction,
     },
+}
+
+#[derive(Subcommand)]
+enum RemoteAction {
+    /// Show the port, this host's fingerprint and the paired devices
+    Status,
+    /// Open the remote port
+    Open,
+    /// Close the remote port and every remote connection
+    Close,
+    /// Issue a pairing token for one new device
+    Pair { name: Option<String> },
+    /// Forget a device, by name or fingerprint
+    Revoke { device: String },
 }
 
 #[derive(Subcommand)]
@@ -145,6 +175,35 @@ async fn main() -> Result<()> {
             let status = client.request(RequestBody::Status).await?;
             client.request(RequestBody::Shutdown).await?;
             println!("{}", t(Lang::detect(status["language"].as_str()), Msg::ServiceStopped));
+            Ok(())
+        }
+        Some(Command::Connect { address, token, name }) => console::run_remote(paths, address, token, name, cli.plan).await,
+        Some(Command::Remote { action }) => {
+            let (client, _events) = connect_or_start(&paths).await?;
+            let lang = Lang::detect(client.request(RequestBody::Status).await?["language"].as_str());
+            match action {
+                Some(RemoteAction::Open) => {
+                    client.request(RequestBody::RemoteOpen).await?;
+                }
+                Some(RemoteAction::Close) => {
+                    client.request(RequestBody::RemoteClose).await?;
+                }
+                Some(RemoteAction::Pair { name }) => {
+                    let reply = client.request(RequestBody::RemotePair { name }).await?;
+                    for line in console::token_lines(lang, &reply) {
+                        println!("{line}");
+                    }
+                    return Ok(());
+                }
+                Some(RemoteAction::Revoke { device }) => {
+                    client.request(RequestBody::RemoteRevoke { device }).await?;
+                    println!("{}", t(lang, Msg::RemoteRevoked));
+                }
+                Some(RemoteAction::Status) | None => {}
+            }
+            for line in console::remote_lines(lang, &client.request(RequestBody::RemoteStatus).await?) {
+                println!("{line}");
+            }
             Ok(())
         }
         Some(Command::Folder { action }) => {

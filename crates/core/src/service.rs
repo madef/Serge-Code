@@ -18,7 +18,16 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// Where a screen is connected from.
+#[derive(Debug, Clone)]
+pub enum Origin {
+    Local,
+    /// An associated device, named by the fingerprint of its key.
+    Remote { device: String },
+}
+
 pub struct Service {
+    pub(crate) remote: crate::remote::host::RemoteState,
     shared: Arc<Shared>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     pub shutdown: CancellationToken,
@@ -72,7 +81,7 @@ impl Service {
                 Err(error) => tracing::warn!("session {} left aside: {error:#}", entry.path().display()),
             }
         }
-        Ok(Arc::new(Self { shared, sessions: Mutex::new(sessions), shutdown: CancellationToken::new() }))
+        Ok(Arc::new(Self { remote: Default::default(), shared, sessions: Mutex::new(sessions), shutdown: CancellationToken::new() }))
     }
 
     /// Reads the configuration and the keys, then builds the service.
@@ -87,6 +96,11 @@ impl Service {
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
+        if self.shared.config.read().unwrap().remote.open {
+            if let Err(error) = crate::remote::host::open(&self, false) {
+                tracing::error!("remote access could not be opened: {error:#}");
+            }
+        }
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
@@ -98,9 +112,11 @@ impl Service {
                 _ = self.shutdown.cancelled() => break,
             }
         }
+        let _ = crate::remote::host::close_listener(&self);
         let _ = std::fs::remove_file(&self.shared.paths.socket);
     }
 
+    /// A screen connected to the local socket.
     async fn connection(self: Arc<Self>, stream: UnixStream) {
         let (read, mut write) = stream.into_split();
         let (out, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -112,14 +128,29 @@ impl Service {
                 }
             }
         });
+        let (incoming_tx, incoming) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if incoming_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        self.serve_peer(incoming, out, Origin::Local).await;
+        let _ = writer.await;
+    }
+
+    /// Answers one screen, whatever carries its messages: the local socket or
+    /// the encrypted remote channel. Each incoming string is one request.
+    pub(crate) async fn serve_peer(self: Arc<Self>, mut incoming: mpsc::UnboundedReceiver<String>, out: UnboundedSender<String>, origin: Origin) {
         let mut follows: HashMap<String, JoinHandle<()>> = HashMap::new();
-        let mut lines = BufReader::new(read).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Some(line) = incoming.recv().await {
             if line.trim().is_empty() {
                 continue;
             }
             let reply = match serde_json::from_str::<Request>(&line) {
-                Ok(request) => match self.handle(request.body, &out, &mut follows) {
+                Ok(request) => match self.handle(request.body, &out, &mut follows, &origin) {
                     Ok(data) => ServerMessage::Reply { id: request.id, ok: true, data, error: None },
                     Err(error) => ServerMessage::Reply { id: request.id, ok: false, data: Value::Null, error: Some(format!("{error:#}")) },
                 },
@@ -130,15 +161,26 @@ impl Service {
         for (_, follow) in follows {
             follow.abort();
         }
-        drop(out);
-        let _ = writer.await;
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
     fn session(&self, id: &str) -> Result<Arc<Session>> {
         self.sessions.lock().unwrap().get(id).cloned().with_context(|| format!("unknown_session: {id}"))
     }
 
-    fn handle(&self, body: RequestBody, out: &UnboundedSender<String>, follows: &mut HashMap<String, JoinHandle<()>>) -> Result<Value> {
+    fn handle(self: &Arc<Self>, body: RequestBody, out: &UnboundedSender<String>, follows: &mut HashMap<String, JoinHandle<()>>, origin: &Origin) -> Result<Value> {
+        // A remote screen does everything a local one does, except stopping
+        // the service and managing remote access itself.
+        let local_only = matches!(
+            body,
+            RequestBody::Shutdown | RequestBody::RemoteOpen | RequestBody::RemoteClose | RequestBody::RemotePair { .. } | RequestBody::RemoteRevoke { .. }
+        );
+        if local_only && matches!(origin, Origin::Remote { .. }) {
+            bail!("not_allowed_remotely");
+        }
         match body {
             RequestBody::Hello { .. } => Ok(json!({"version": crate::VERSION})),
             RequestBody::Status => {
@@ -261,6 +303,15 @@ impl Service {
                 }
                 Ok(json!({"added": added, "path": path}))
             }
+            RequestBody::ListProjects => {
+                let roots = self.shared.config.read().unwrap().allowed_roots();
+                Ok(json!({"projects": crate::remote::projects(&roots)}))
+            }
+            RequestBody::RemoteStatus => crate::remote::host::status(self),
+            RequestBody::RemoteOpen => crate::remote::host::open(self, true),
+            RequestBody::RemoteClose => crate::remote::host::close(self),
+            RequestBody::RemotePair { name } => crate::remote::host::pair(self, name),
+            RequestBody::RemoteRevoke { device } => crate::remote::host::revoke(self, &device),
             RequestBody::Shutdown => {
                 self.shutdown.cancel();
                 Ok(Value::Null)

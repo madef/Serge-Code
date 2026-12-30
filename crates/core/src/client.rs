@@ -39,12 +39,26 @@ impl Client {
                 }
             }
         });
+        let (incoming_tx, incoming) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if incoming_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self::over(out, incoming))
+    }
+
+    /// A client over any transport that carries one JSON message per string:
+    /// the local socket, or the encrypted remote channel.
+    pub fn over(out: UnboundedSender<String>, mut incoming: UnboundedReceiver<String>) -> (Self, Events) {
         let pending: Pending = Arc::default();
         let (events_tx, events) = mpsc::unbounded_channel();
         let waiting = pending.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(read).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            while let Some(line) = incoming.recv().await {
                 match serde_json::from_str::<ServerMessage>(&line) {
                     Ok(ServerMessage::Reply { id, ok, data, error }) => {
                         if let Some(reply) = waiting.lock().unwrap().remove(&id) {
@@ -62,7 +76,7 @@ impl Client {
             // The service is gone: nobody will answer what is still waiting.
             waiting.lock().unwrap().clear();
         });
-        Ok((Self { out, pending, next: AtomicU64::new(1) }, events))
+        (Self { out, pending, next: AtomicU64::new(1) }, events)
     }
 
     pub async fn request(&self, body: RequestBody) -> Result<Value> {

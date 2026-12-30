@@ -52,6 +52,12 @@ impl Paths {
         self.data_dir.join("sessions")
     }
 
+    /// Keys of remote access: this installation's identity, the devices it
+    /// accepts, the hosts it knows.
+    pub fn remote_dir(&self) -> PathBuf {
+        self.config_dir.join("remote")
+    }
+
     pub fn log_file(&self) -> PathBuf {
         self.data_dir.join("service.log")
     }
@@ -69,6 +75,29 @@ pub struct Config {
     pub roles: Roles,
     pub chain: Chain,
     pub console: Console,
+    pub remote: Remote,
+}
+
+/// Remote access: other machines reach this service through an encrypted channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Remote {
+    pub port: u16,
+    /// Address the port listens on. The default suits a tunnel or a proxy
+    /// running on the same machine; "0.0.0.0" opens it to the network.
+    pub bind: String,
+    /// Devices that may be connected at the same time.
+    pub max_devices: usize,
+    /// Minutes a pairing token stays valid.
+    pub token_minutes: u64,
+    /// Whether the port is open; set by `remote open` and `remote close`.
+    pub open: bool,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self { port: 4780, bind: "127.0.0.1".into(), max_devices: 3, token_minutes: 10, open: false }
+    }
 }
 
 impl Default for Config {
@@ -90,6 +119,7 @@ impl Default for Config {
             roles: Roles::default(),
             chain: Chain::default(),
             console: Console::default(),
+            remote: Remote::default(),
         }
     }
 }

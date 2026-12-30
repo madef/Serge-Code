@@ -10,8 +10,8 @@ travailler une équipe de modèles payés au jeton. L'interface est en français
 et en anglais.*
 
 **Status: early.** The service, the sessions, the tools, the team of models,
-skills and the browser work with Mistral. Encrypted remote access, the
-follow-up site and other providers are being built.
+skills, the browser and encrypted remote access work, with Mistral as the
+first provider. The follow-up site and other providers are being built.
 
 ## What works
 
@@ -37,6 +37,15 @@ follow-up site and other providers are being built.
   that overlap, content wider than the window and cut text. It needs
   `npm install -g @playwright/cli@latest` and a browser
   (`playwright-cli install-browser chromium --with-deps`).
+- **Remote access, encrypted from end to end.** `serge-code remote pair`
+  opens a port and shows a token; on another machine,
+  `serge-code connect HOST:PORT --token TOKEN` pairs that device once, and
+  later connections need no token. The channel is encrypted by Serge Code
+  itself (Noise): a tunnel or a proxy in between carries ciphertext only.
+  Devices are listed and revoked with `serge-code remote`. The protocol is
+  documented for other clients in
+  [docs/remote-protocol.md](docs/remote-protocol.md), with a small independent
+  client in Python as an example ([docs/examples/client.py](docs/examples/client.py)).
 - One **service** owns every session; a terminal is only a view. Work goes on
   when the terminal is closed, and several terminals on one session show the
   same thing, because each replays the session's numbered journal.
@@ -61,11 +70,12 @@ cd your/project
 ```
 
 Console commands: `/new`, `/sessions`, `/load N`, `/remove`, `/go`,
-`/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`, `/skills`, `/help`,
-`/quit` (French names work too: `/aide`, `/cout`, `/retire`).
+`/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`, `/skills`, `/projects`,
+`/cd`, `/remote`, `/connect`, `/help`, `/quit` (French names work too:
+`/aide`, `/cout`, `/retire`, `/projets`).
 
 Other commands: `serge-code sessions`, `status`, `stop`, `folder add [PATH]`,
-`folder list`, `daemon`.
+`folder list`, `remote [open|close|pair|revoke]`, `connect ADDRESS`, `daemon`.
 
 ## Configuration
 
@@ -98,6 +108,11 @@ review_rounds = 3               # a default, not a cap
 
 [console]
 send = "queue"                  # "direct": Enter starts the work; "queue": /go does
+
+[remote]
+port = 4780
+bind = "127.0.0.1"              # for a tunnel on the same machine; "0.0.0.0" opens it to the network
+max_devices = 3                 # different devices connected at the same time
 ```
 
 Data lives in `~/.local/share/serge-code/`. `SERGE_CODE_HOME=/some/dir` moves

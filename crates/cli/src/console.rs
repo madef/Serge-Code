@@ -84,9 +84,72 @@ struct Console {
     listed: Vec<SessionInfo>,
     /// Work was asked for and its end has not been seen yet.
     expecting: bool,
+    paths: Paths,
+    /// Set when the screen is attached to a remote host: its fingerprint.
+    remote: Option<String>,
+    projects: Vec<PathBuf>,
+    /// A new connection asked by /connect, taken by the main loop.
+    swap: Option<(Client, Events, String)>,
+}
+
+fn host_name() -> String {
+    std::fs::read_to_string("/etc/hostname").map(|n| n.trim().to_string()).ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "serge-code".into())
+}
+
+/// The lines that describe remote access on a host, for `/remote` and `serge-code remote`.
+pub fn remote_lines(lang: Lang, status: &serde_json::Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if status["open"].as_bool().unwrap_or(false) {
+        lines.push(format!("{} {}:{}", t(lang, Msg::RemoteOpen), status["bind"].as_str().unwrap_or(""), status["port"]));
+    } else {
+        lines.push(t(lang, Msg::RemoteClosed).to_string());
+    }
+    lines.push(format!("{} {}", t(lang, Msg::RemoteThisHost), status["fingerprint"].as_str().unwrap_or("")));
+    let devices = status["devices"].as_array().cloned().unwrap_or_default();
+    if devices.is_empty() {
+        lines.push(t(lang, Msg::RemoteNoDevice).to_string());
+    }
+    for device in devices {
+        let live = device["connections"].as_u64().unwrap_or(0);
+        let state = if live > 0 { format!("  [{} : {live}]", t(lang, Msg::RemoteConnected)) } else { String::new() };
+        lines.push(format!("  {}  {}{state}", device["name"].as_str().unwrap_or(""), device["fingerprint"].as_str().unwrap_or("")));
+    }
+    lines
+}
+
+pub fn token_lines(lang: Lang, reply: &serde_json::Value) -> Vec<String> {
+    vec![
+        format!("{} {}", t(lang, Msg::RemoteToken), reply["minutes"]),
+        format!("  {}", reply["token"].as_str().unwrap_or("")),
+        t(lang, Msg::RemoteTokenHow).to_string(),
+    ]
 }
 
 impl Console {
+    /// The first lines of a screen: where it is attached and how it sends.
+    fn greet(&mut self, status: &serde_json::Value, remote: Option<String>) {
+        self.remote = remote;
+        if let Some(host) = &self.remote {
+            // On a remote host the local folder means nothing: start in its first authorized folder.
+            self.cwd = status["folders"][0].as_str().map(PathBuf::from).unwrap_or_default();
+            let line = format!("{} {host}", t(self.lang, Msg::ConnectedTo));
+            self.out.line(&line);
+        }
+        let send = if status["send"] == "queue" { Msg::SendQueue } else { Msg::SendDirect };
+        let line = format!(
+            "Serge Code {} · {} · {} · {}",
+            status["version"].as_str().unwrap_or("?"),
+            self.cwd.display(),
+            status["model"].as_str().unwrap_or("?"),
+            t(self.lang, send)
+        );
+        self.out.line(&line);
+        if !status["model_ready"].as_bool().unwrap_or(false) {
+            let line = format!("{} {}", t(self.lang, Msg::Error), t(self.lang, Msg::NoKey));
+            self.out.line(&line);
+        }
+    }
+
     fn say(&mut self, msg: Msg) {
         let text = t(self.lang, msg);
         self.out.line(text);
@@ -227,6 +290,74 @@ impl Console {
                 let line = self.renderer.cost_line();
                 self.out.line(&line);
             }
+            "remote" => {
+                let reply = match (argument, parts.next()) {
+                    (None, _) | (Some("status"), _) => None,
+                    (Some("open"), _) => Some(self.client.request(RequestBody::RemoteOpen).await?),
+                    (Some("close"), _) => Some(self.client.request(RequestBody::RemoteClose).await?),
+                    (Some("pair"), name) => {
+                        let reply = self.client.request(RequestBody::RemotePair { name: name.map(str::to_string) }).await?;
+                        for line in token_lines(self.lang, &reply) {
+                            self.out.line(&line);
+                        }
+                        return Ok(false);
+                    }
+                    (Some("revoke"), Some(device)) => {
+                        self.client.request(RequestBody::RemoteRevoke { device: device.to_string() }).await?;
+                        self.say(Msg::RemoteRevoked);
+                        None
+                    }
+                    _ => {
+                        self.say(Msg::RemoteUsage);
+                        return Ok(false);
+                    }
+                };
+                let _ = reply;
+                let status = self.client.request(RequestBody::RemoteStatus).await?;
+                for line in remote_lines(self.lang, &status) {
+                    self.out.line(&line);
+                }
+            }
+            "connect" => {
+                let Some(address) = argument else {
+                    self.say(Msg::ConnectUsage);
+                    return Ok(false);
+                };
+                let token = parts.next();
+                match serge_code_core::remote::client::connect(&self.paths, address, token, &host_name()).await {
+                    Ok(connected) => {
+                        if connected.paired {
+                            self.say(Msg::Paired);
+                        }
+                        self.swap = Some((connected.client, connected.events, connected.host));
+                    }
+                    Err(error) if error.to_string().starts_with("pairing_needed") => self.say(Msg::PairingNeeded),
+                    Err(error) => return Err(error),
+                }
+            }
+            "projets" | "projects" => {
+                let reply = self.client.request(RequestBody::ListProjects).await?;
+                self.projects = reply["projects"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(PathBuf::from)).collect();
+                if self.projects.is_empty() {
+                    self.say(Msg::NoProjects);
+                }
+                for index in 0..self.projects.len() {
+                    let line = format!("{:>3}. {}", index + 1, self.projects[index].display());
+                    self.out.line(&line);
+                }
+            }
+            "cd" | "dossier" => {
+                let chosen = argument.and_then(|a| a.parse::<usize>().ok().and_then(|n| self.projects.get(n.wrapping_sub(1)).cloned()).or_else(|| Some(PathBuf::from(a))));
+                let Some(path) = chosen else {
+                    self.say(Msg::CdUsage);
+                    return Ok(false);
+                };
+                // A path is the host's: on a remote screen it cannot be checked here.
+                self.cwd = if self.remote.is_none() { path.canonicalize().unwrap_or(path) } else { path };
+                self.leave_session().await;
+                let line = format!("{} {}", t(self.lang, Msg::FolderIs), self.cwd.display());
+                self.out.line(&line);
+            }
             "skills" => {
                 let skills = self.skills().await?;
                 if skills.is_empty() {
@@ -310,7 +441,31 @@ impl Console {
 }
 
 pub async fn run(paths: Paths, plan: bool) -> Result<()> {
-    let (client, mut events) = connect_or_start(&paths).await?;
+    let (client, events) = connect_or_start(&paths).await?;
+    screen(paths, client, events, None, plan).await
+}
+
+/// The console attached to a remote host: pairs first when a token is given
+/// or asked for.
+pub async fn run_remote(paths: Paths, address: String, token: Option<String>, name: Option<String>, plan: bool) -> Result<()> {
+    let name = name.unwrap_or_else(host_name);
+    let lang = Lang::detect(None);
+    let connected = match serge_code_core::remote::client::connect(&paths, &address, token.as_deref(), &name).await {
+        Err(error) if error.to_string().starts_with("pairing_needed") => {
+            eprint!("{}", t(lang, Msg::AskToken));
+            let mut typed = String::new();
+            std::io::stdin().read_line(&mut typed)?;
+            serge_code_core::remote::client::connect(&paths, &address, Some(typed.trim()), &name).await?
+        }
+        other => other?,
+    };
+    if connected.paired {
+        println!("{}", t(lang, Msg::Paired));
+    }
+    screen(paths, connected.client, connected.events, Some(connected.host), plan).await
+}
+
+async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option<String>, plan: bool) -> Result<()> {
     client.request(RequestBody::Hello { client: "console".into(), version: serge_code_core::VERSION.into() }).await?;
     let status = client.request(RequestBody::Status).await?;
     let lang = Lang::detect(status["language"].as_str());
@@ -328,22 +483,25 @@ pub async fn run(paths: Paths, plan: bool) -> Result<()> {
         pending: None,
         listed: Vec::new(),
         expecting: false,
+        paths,
+        remote: None,
+        projects: Vec::new(),
+        swap: None,
     };
-    let send = if status["send"] == "queue" { Msg::SendQueue } else { Msg::SendDirect };
-    console.out.line(&format!(
-        "Serge Code {} · {} · {} · {}",
-        serge_code_core::VERSION,
-        console.cwd.display(),
-        status["model"].as_str().unwrap_or("?"),
-        t(lang, send)
-    ));
-    if !status["model_ready"].as_bool().unwrap_or(false) {
-        console.out.line(&format!("{} {}", t(lang, Msg::Error), t(lang, Msg::NoKey)));
-    }
+    console.greet(&status, remote);
     let (mut input_open, mut leaving) = (true, false);
     loop {
         if leaving && !console.renderer.working && !console.expecting {
             break;
+        }
+        if let Some((client, fresh, host)) = console.swap.take() {
+            console.leave_session().await;
+            console.client = client;
+            events = fresh;
+            match console.client.request(RequestBody::Status).await {
+                Ok(status) => console.greet(&status, Some(host)),
+                Err(error) => console.out.line(&format!("{} {error:#}", t(lang, Msg::Error))),
+            }
         }
         tokio::select! {
             typed = input.recv(), if input_open => match typed {
@@ -369,7 +527,7 @@ pub async fn run(paths: Paths, plan: bool) -> Result<()> {
             message = events.recv() => match message {
                 Some(message) => console.render(&message),
                 None => {
-                    console.say(Msg::ServiceGone);
+                    console.say(if console.remote.is_some() { Msg::Disconnected } else { Msg::ServiceGone });
                     break;
                 }
             },

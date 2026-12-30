@@ -62,6 +62,9 @@ impl Ledger {
 
 #[derive(Debug, Deserialize)]
 struct Plan {
+    /// Leads sometimes name the whole work instead of each task: accepted.
+    #[serde(default)]
+    title: Option<String>,
     tasks: Vec<Task>,
     #[serde(default)]
     checks: Vec<String>,
@@ -71,6 +74,7 @@ struct Plan {
 
 #[derive(Debug, Deserialize)]
 struct Task {
+    #[serde(default)]
     title: String,
     brief: String,
     #[serde(default)]
@@ -179,8 +183,15 @@ async fn baseline(cwd: &Path) -> Option<Baseline> {
     Some(Baseline { commit, untracked })
 }
 
+/// Folders and files that tools leave behind and that are nobody's work: a
+/// reviewer shown them wastes its time on them, or refuses good work for them.
+fn is_artefact(path: &str) -> bool {
+    const FOLDERS: &[&str] = &["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".playwright-cli", ".serge-code"];
+    path.split('/').any(|part| FOLDERS.contains(&part)) || path.ends_with(".pyc") || path.ends_with(".pyo") || path.ends_with(".DS_Store")
+}
+
 async fn untracked(cwd: &Path) -> Vec<String> {
-    git(cwd, &["ls-files", "--others", "--exclude-standard"]).await.map(|out| out.lines().map(str::to_string).collect()).unwrap_or_default()
+    git(cwd, &["ls-files", "--others", "--exclude-standard"]).await.map(|out| out.lines().filter(|path| !is_artefact(path)).map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// What changed since the baseline: a short summary and the full diff.
@@ -418,12 +429,22 @@ impl Delegation<'_> {
     }
 
     async fn run(&mut self, arguments: &str) -> String {
-        let plan: Plan = match serde_json::from_str(arguments) {
+        let mut plan: Plan = match serde_json::from_str(arguments) {
             Ok(plan) => plan,
-            Err(error) => return format!("Error: the arguments of delegate are not valid ({error}). Send tasks as a list of objects with a title and a brief."),
+            Err(error) => return format!("Error: the arguments of delegate are not valid ({error}). Expected: {{\"tasks\": [{{\"title\": \"...\", \"brief\": \"...\"}}], \"checks\": [\"...\"], \"criteria\": [\"...\"]}}; every task is an object with its own brief."),
         };
         if plan.tasks.is_empty() {
             return "Error: give at least one task.".into();
+        }
+        if plan.tasks.iter().any(|task| task.brief.trim().is_empty()) {
+            return "Error: every task needs a brief.".into();
+        }
+        // A task without a title takes the title of the whole work, or the start of its brief.
+        let whole = plan.title.clone().filter(|t| !t.trim().is_empty());
+        for task in &mut plan.tasks {
+            if task.title.trim().is_empty() {
+                task.title = whole.clone().unwrap_or_else(|| task.brief.split_whitespace().take(8).collect::<Vec<_>>().join(" "));
+            }
         }
         let config = &self.chain.config;
         let (models, efforts) = config.roles.developer_choices();
@@ -703,7 +724,7 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         handoff_tools: if plan_only { Vec::new() } else { vec![delegate_spec(config, &skill_names)] },
     };
     let summarizer = lead.compaction.as_ref().map(|c| c.reference.clone());
-    let mut delegations = 0;
+    let (mut delegations, mut refused) = (0, 0);
     loop {
         let outcome = run_turn(&lead, history, sink).await;
         ledger.add("lead", &lead_model, &outcome.usage);
@@ -713,12 +734,23 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         let Some((calls, index)) = outcome.handoff else {
             return ChainOutcome { reason: outcome.reason, roles: ledger.finish(), context_tokens: outcome.context_tokens };
         };
-        delegations += 1;
-        if delegations > config.chain.max_delegations {
+        if delegations >= config.chain.max_delegations {
             answer_handoff(history, &calls, index, "Not run: the limit of delegations for one turn is reached.".into());
             return ChainOutcome { reason: EndReason::StepLimit, roles: ledger.finish(), context_tokens: outcome.context_tokens };
         }
         let report = Delegation { chain, sink, ledger: &mut ledger, request: &request }.run(&calls[index].arguments).await;
+        if report.starts_with("Error:") {
+            // Refused before any work: shown, sent back to the lead, and not
+            // counted. A lead that cannot get it right is stopped all the same.
+            sink.event(EventKind::ToolResult { call_id: calls[index].id.clone(), ok: false, summary: tools::first_line(&report, 160) });
+            refused += 1;
+            if refused > 6 {
+                answer_handoff(history, &calls, index, report);
+                return ChainOutcome { reason: EndReason::StepLimit, roles: ledger.finish(), context_tokens: outcome.context_tokens };
+            }
+        } else {
+            delegations += 1;
+        }
         answer_handoff(history, &calls, index, report);
         if chain.cancel.is_cancelled() {
             return ChainOutcome { reason: EndReason::Stopped, roles: ledger.finish(), context_tokens: outcome.context_tokens };
@@ -909,6 +941,50 @@ mod tests {
         let requests = provider.requests.lock().unwrap();
         assert!(!requests[0].tools.iter().any(|t| t.name == "delegate"));
         assert!(matches!(&requests[0].messages[0], Message::System { content } if content.contains("plan mode")));
+    }
+
+    #[test]
+    fn what_tools_leave_behind_is_not_shown_to_the_reviewer() {
+        for path in ["tests/__pycache__/test_x.cpython-313.pyc", "node_modules/a/index.js", ".playwright-cli/page.yml", "x.pyc", ".serge-code/memory.md"] {
+            assert!(is_artefact(path), "{path}");
+        }
+        for path in ["src/cache.py", "tests/test_engine.py", "docs/pycache.md"] {
+            assert!(!is_artefact(path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_without_a_title_is_still_done() {
+        let dir = repo();
+        let plan = r#"{"title":"Create the file","tasks":[{"brief":"Write out.txt."}]}"#;
+        let provider = Arc::new(Scripted::new(vec![
+            call("l1", "delegate", plan),
+            call("d1", "write_file", r#"{"path":"out.txt","content":"x\n"}"#),
+            say("Wrote it."),
+            call("r1", "submit_review", r#"{"approved":true,"remarks":[]}"#),
+            say("Done."),
+        ]));
+        let chain = chain(dir.path(), provider, Access::Full);
+        let mut history = vec![Message::user("Create out.txt")];
+        let sink = Recorder::default();
+        let outcome = run_chain(&chain, &mut history, &sink).await;
+        assert_eq!(outcome.reason, EndReason::Done);
+        assert!(dir.path().join("out.txt").exists());
+        assert!(sink.events.lock().unwrap().iter().any(|e| matches!(e, EventKind::Stage { title, .. } if title == "Create the file")));
+    }
+
+    #[tokio::test]
+    async fn refused_calls_do_not_use_up_the_delegations() {
+        let dir = repo();
+        let bad = r#"{"tasks":"do it"}"#;
+        let good = r#"{"tasks":[{"title":"T","brief":"Write out.txt."}]}"#;
+        let mut answers: Vec<_> = (0..5).map(|i| call(&format!("b{i}"), "delegate", bad)).collect();
+        answers.extend([call("l1", "delegate", good), say("Nothing to do."), say("Done.")]);
+        let provider = Arc::new(Scripted::new(answers));
+        let chain = chain(dir.path(), provider, Access::Full);
+        let mut history = vec![Message::user("Do it")];
+        let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
+        assert_eq!(outcome.reason, EndReason::Done, "five refused calls, then one that works");
     }
 
     #[tokio::test]

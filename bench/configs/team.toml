@@ -12,4 +12,4 @@ efforts = ["low", "high", "max"]
 
 [roles.reviewer]
 model = "mistral/mistral-large-4"
-effort = "high"
+effort = "medium"

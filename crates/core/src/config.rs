@@ -279,9 +279,11 @@ impl Roles {
         self.solo.clone().unwrap_or_else(|| self.lead.clone())
     }
 
-    /// The reviewer; by default the lead's model, which is not the developers'.
+    /// The reviewer; by default the lead's model, which is not the
+    /// developers', at a middle effort: a review reads a diff, it does not
+    /// need the effort of planning the work.
     pub fn reviewer_role(&self) -> Role {
-        self.reviewer.clone().unwrap_or_else(|| self.lead.clone())
+        self.reviewer.clone().unwrap_or_else(|| Role { effort: Some("medium".into()), ..self.lead.clone() })
     }
 
     /// The developer models, and the efforts the lead may ask of them.

@@ -134,7 +134,8 @@ You did not write this code. Compare the whole diff with the request and the lea
 Look for: a part of the request that is not done; bugs and unhandled edge cases; callers or tests broken by the change; \
 tests the plan asked for that are missing or that do not test anything; leftover debug code; changes nobody asked for. \
 The diff you are given is complete. Read surrounding code with read_file, glob and grep only when the diff alone does not tell; \
-do not explore the repository, and never read .git or build output. \
+do not explore the repository, and never read .git or build output. Be quick: a review is one pass over the diff. \
+Files that tools generate (caches, compiled files) are not part of the work and are not a reason to refuse it. \
 Do not ask for style changes the project does not require, and do not ask for more than the request.
 
 Finish by calling submit_review. approved is true only if you would hand this to the user as it is. \

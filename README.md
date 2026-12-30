@@ -180,7 +180,14 @@ mockups = "maquettes"           # folder of mock-ups (default: maquettes/ or moc
 [[site.links]]
 title = "Guide"
 url = "https://example.org/guide"
+
+[roles.lead]                    # this project's own models, over the general ones
+model = "mistral/mistral-large-4"
 ```
+
+The model of a role is decided at three levels, the most precise wins: the
+session (`/model ROLE provider/model`), then the project (`--project`, the
+`[roles]` above), then the general configuration (`--global`).
 
 Data lives in `~/.local/share/serge-code/`. `SERGE_CODE_HOME=/some/dir` moves
 configuration, data and socket under one directory, which is how a second,

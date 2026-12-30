@@ -4,7 +4,7 @@
 use crate::agent::{run_turn, Compaction, Sink, Turn};
 use crate::chain::{run_chain, Chain};
 use crate::catalog;
-use crate::config::{Config, Paths};
+use crate::config::{Config, Paths, RoleOverrides, Roles};
 use crate::journal::{now_ms, Journal};
 use crate::prompt::system_prompt;
 use crate::protocol::{EndReason, Event, EventKind, Joined, Mode, RoleUsage, ServerMessage, SessionInfo, Upload, Usage};
@@ -58,6 +58,8 @@ struct Inner {
     next_question: u64,
     /// Size of the conversation at the end of the last turn, as the provider counted it.
     context_tokens: u64,
+    /// The models chosen for this session, over those of its project and the general ones.
+    roles: RoleOverrides,
 }
 
 /// What a screen answered to a question.
@@ -103,7 +105,7 @@ impl Session {
         if mode != Mode::Auto {
             journal.append(EventKind::ModeChanged { mode })?;
         }
-        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, questions: HashMap::new(), next_question: 1, context_tokens: 0 };
+        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, questions: HashMap::new(), next_question: 1, context_tokens: 0, roles: RoleOverrides::default() };
         Ok(Self::build(shared, id, dir, inner))
     }
 
@@ -148,7 +150,8 @@ impl Session {
             journal.append(EventKind::TurnEnded { reason: EndReason::Error, usage: Usage::default(), cost_usd: None, by_role: Vec::new() })?;
         }
         let history = std::fs::read_to_string(dir.join("history.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0 };
+        let roles = std::fs::read_to_string(dir.join("roles.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0, roles };
         Ok(Self::build(shared, id, dir.to_path_buf(), inner))
     }
 
@@ -326,6 +329,39 @@ impl Session {
         Ok(cwd)
     }
 
+    /// Changes the model or the effort of a role for this session only.
+    pub fn set_role(&self, role: &str, model: Option<String>, effort: Option<String>) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let slot = inner.roles.slot(role).with_context(|| format!("unknown_role: {role}"))?;
+        crate::config::set_role(slot.get_or_insert_with(Default::default), role, model, effort);
+        std::fs::write(self.dir.join("roles.json"), serde_json::to_string(&inner.roles)?)?;
+        Ok(())
+    }
+
+    /// The roles this session works with, and for each the level that
+    /// decides it: "session", "project" or "global".
+    pub fn roles(&self, general: &Roles) -> (Roles, Value) {
+        let inner = self.inner.lock().unwrap();
+        let project = crate::project::Project::load(&inner.cwd).roles;
+        let mut roles = general.clone();
+        project.apply(&mut roles);
+        inner.roles.apply(&mut roles);
+        let origin: serde_json::Map<String, Value> = ["solo", "lead", "developer", "reviewer", "integrator", "summary"]
+            .iter()
+            .map(|role| {
+                let level = if inner.roles.has(role) {
+                    "session"
+                } else if project.has(role) {
+                    "project"
+                } else {
+                    "global"
+                };
+                (role.to_string(), json!(level))
+            })
+            .collect();
+        (roles, Value::Object(origin))
+    }
+
     /// Takes screenshots of the project's pages now, as a new set on the follow-up site.
     pub async fn capture(&self) -> Result<Value> {
         let cwd = self.cwd();
@@ -361,7 +397,10 @@ impl Session {
                 inner.go_again = true;
                 return false;
             }
-            let config = self.shared.config.read().unwrap().clone();
+            let mut config = self.shared.config.read().unwrap().clone();
+            // The models of the project, then those of the session, over the general ones.
+            crate::project::Project::load(&inner.cwd).roles.apply(&mut config.roles);
+            inner.roles.apply(&mut config.roles);
             let providers = self.shared.providers.read().unwrap().clone();
             let team = config.chain.team;
             let role = if team { config.roles.lead.clone() } else { config.roles.solo_role() };

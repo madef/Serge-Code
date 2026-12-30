@@ -222,7 +222,7 @@ pub struct ProviderConfig {
     pub models: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Role {
     /// "provider/model".
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -269,6 +269,116 @@ impl Default for Roles {
             reviewer: None,
             integrator: None,
             summary: None,
+        }
+    }
+}
+
+/// Roles set for one project or one session: only what is given replaces
+/// the level above. A session wins over its project, which wins over the
+/// general configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RoleOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solo: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub developer: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrator: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Role>,
+}
+
+/// The name of a role as written in the configuration, from what a user types.
+pub fn role_name(typed: &str) -> Option<&'static str> {
+    Some(match typed {
+        "lead" | "chef" => "lead",
+        "developer" | "developpeur" | "développeur" => "developer",
+        "reviewer" | "relecteur" => "reviewer",
+        "integrator" | "integrateur" | "intégrateur" => "integrator",
+        "summary" | "resume" | "résumé" => "summary",
+        "solo" => "solo",
+        _ => return None,
+    })
+}
+
+/// Puts a model or an effort into a role. Developers are a list the lead
+/// picks from: the model given leads it.
+pub fn set_role(target: &mut Role, role: &str, model: Option<String>, effort: Option<String>) {
+    if let Some(model) = model {
+        if role == "developer" {
+            target.models.retain(|m| m != &model);
+            target.models.insert(0, model);
+        } else {
+            target.model = model;
+        }
+    }
+    if effort.is_some() {
+        target.effort = effort;
+    }
+}
+
+fn merge(base: &mut Role, over: &Role) {
+    if !over.model.is_empty() {
+        base.model = over.model.clone();
+    }
+    if !over.models.is_empty() {
+        base.models = over.models.clone();
+    }
+    if !over.efforts.is_empty() {
+        base.efforts = over.efforts.clone();
+    }
+    if over.effort.is_some() {
+        base.effort = over.effort.clone();
+    }
+}
+
+impl RoleOverrides {
+    pub fn slot(&mut self, role: &str) -> Option<&mut Option<Role>> {
+        Some(match role {
+            "solo" => &mut self.solo,
+            "lead" => &mut self.lead,
+            "developer" => &mut self.developer,
+            "reviewer" => &mut self.reviewer,
+            "integrator" => &mut self.integrator,
+            "summary" => &mut self.summary,
+            _ => return None,
+        })
+    }
+
+    pub fn has(&self, role: &str) -> bool {
+        self.clone().slot(role).map(|slot| slot.is_some()).unwrap_or(false)
+    }
+
+    /// Lays these overrides over the roles of the level above.
+    pub fn apply(&self, roles: &mut Roles) {
+        if let Some(over) = &self.lead {
+            merge(&mut roles.lead, over);
+        }
+        if let Some(over) = &self.developer {
+            merge(&mut roles.developer, over);
+        }
+        // A role the level above leaves unset starts from what it falls back to.
+        if let Some(over) = &self.solo {
+            let mut role = roles.solo_role();
+            merge(&mut role, over);
+            roles.solo = Some(role);
+        }
+        if let Some(over) = &self.reviewer {
+            let mut role = roles.reviewer_role();
+            merge(&mut role, over);
+            roles.reviewer = Some(role);
+        }
+        for (slot, over) in [(&mut roles.integrator, &self.integrator), (&mut roles.summary, &self.summary)] {
+            if let Some(over) = over {
+                let mut role = slot.clone().unwrap_or_default();
+                merge(&mut role, over);
+                *slot = Some(role);
+            }
         }
     }
 }
@@ -452,6 +562,26 @@ mod tests {
         assert!(!config.authorize(Path::new("/work/project")));
         assert!(config.authorize(Path::new("/other")));
         assert_eq!(config.folders.len(), 2);
+    }
+
+    #[test]
+    fn a_session_wins_over_its_project_which_wins_over_the_general_roles() {
+        let mut roles = Roles::default();
+        let mut project = RoleOverrides::default();
+        set_role(project.slot("lead").unwrap().get_or_insert_with(Role::default), "lead", Some("anthropic/claude-opus-5-5".into()), None);
+        set_role(project.slot("developer").unwrap().get_or_insert_with(Role::default), "developer", Some("mistral/mistral-5-nano".into()), None);
+        let mut session = RoleOverrides::default();
+        set_role(session.slot("lead").unwrap().get_or_insert_with(Role::default), "lead", None, Some("low".into()));
+        set_role(session.slot("reviewer").unwrap().get_or_insert_with(Role::default), "reviewer", Some("mistral/zai-glm-5-4".into()), None);
+        project.apply(&mut roles);
+        session.apply(&mut roles);
+        // The project chose the model, the session only the effort.
+        assert_eq!((roles.lead.model.as_str(), roles.lead.effort.as_deref()), ("anthropic/claude-opus-5-5", Some("low")));
+        assert_eq!(roles.developer.models, ["mistral/mistral-5-nano"]);
+        assert_eq!(roles.reviewer.as_ref().unwrap().model, "mistral/zai-glm-5-4");
+        assert!(session.has("reviewer") && !session.has("developer"));
+        assert_eq!(role_name("chef"), Some("lead"));
+        assert_eq!(role_name("boss"), None);
     }
 
     #[test]

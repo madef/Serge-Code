@@ -248,8 +248,8 @@ An error is a short code, sometimes followed by `: detail`.
 | `provider_list` | | `providers` (`name`, `kind`, `base_url`, `has_key`, `models`), `kinds` |
 | `provider_models` | `name` | `models` offered by the provider, `kept` |
 | `models_set` | `provider`, `models` | |
-| `role_list` | | `roles`, `team` |
-| `role_set` | `role`, `model`?, `effort`? | `roles` |
+| `role_list` | `session`? | `roles`, `team`; with a session, the roles that session uses and `origin`: for each role, `session`, `project` or `global` |
+| `role_set` | `role`, `model`?, `effort`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without) |
 | `provider_add`, `provider_remove` | | local clients only: they handle API keys |
 | `remote_status` | | `open`, `port`, `bind`, `max_devices`, `fingerprint`, `pairing`, `devices` |
 | `remote_open`, `remote_close` | | local clients only |
@@ -318,6 +318,17 @@ change takes effect at the next turn and is recorded as a `mode_changed` event.
 | `plan` | Read and propose a plan; nothing is written, nothing is run |
 
 `new_session` takes an optional `mode`; without it the session starts in `auto`.
+
+### Models, at three levels
+
+Each role of the team (`lead`, `developer`, `reviewer`, `integrator`,
+`summary`, `solo`) has a model and an effort. Three levels decide them, the
+most precise wins: the session, then its project (the `[roles]` of
+`.serge-code/project.toml`), then the host's general configuration.
+`role_set` with a `session` changes that session only; `scope: "project"`
+records the choice for the project, `scope: "global"` for the host. A model is
+written `provider/model`; `provider_list` and `provider_models` tell which
+ones exist.
 
 ### Events
 

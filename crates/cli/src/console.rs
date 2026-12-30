@@ -88,6 +88,8 @@ struct Console {
     /// Set when the screen is attached to a remote host: its fingerprint.
     remote: Option<String>,
     projects: Vec<PathBuf>,
+    /// Models chosen with /model before the session exists: applied when it starts.
+    pending_roles: Vec<(String, Option<String>, Option<String>)>,
     /// A new connection asked by /connect, taken by the main loop: the
     /// client, its events, the host's fingerprint and its address.
     swap: Option<(Client, Events, String, String)>,
@@ -283,6 +285,9 @@ impl Console {
             };
             let info: SessionInfo = serde_json::from_value(reply["session"].clone())?;
             self.client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
+            for (role, model, effort) in std::mem::take(&mut self.pending_roles) {
+                self.client.request(RequestBody::RoleSet { role, model, effort, session: Some(info.id.clone()), scope: None }).await?;
+            }
             self.session = Some(info.id);
         }
         let session = self.session.clone().unwrap_or_default();
@@ -559,13 +564,30 @@ impl Console {
                 }
             }
             "model" | "modele" | "modèle" => {
-                let reply = match (argument, parts.next()) {
-                    (Some(role), Some(model)) => {
+                // `--projet` records the choice for the project, `--global` for every session;
+                // without either, it holds for this session.
+                let words: Vec<&str> = argument.into_iter().chain(parts).collect();
+                let scope = words.iter().find_map(|w| match *w {
+                    "--projet" | "--project" => Some("project"),
+                    "--global" => Some("global"),
+                    _ => None,
+                });
+                let words: Vec<&str> = words.into_iter().filter(|w| !w.starts_with("--")).collect();
+                let reply = match (words.first(), words.get(1)) {
+                    (Some(role), Some(second)) => {
                         // `/model lead high` changes the effort alone.
-                        let (model, effort) = if model.contains('/') { (Some(model.to_string()), parts.next().map(str::to_string)) } else { (None, Some(model.to_string())) };
-                        self.client.request(RequestBody::RoleSet { role: role.to_string(), model, effort }).await?
+                        let (model, effort) = if second.contains('/') { (Some(second.to_string()), words.get(2).map(|e| e.to_string())) } else { (None, Some(second.to_string())) };
+                        match (&self.session, scope) {
+                            // No session yet: the choice waits for it, unless it is a general one.
+                            (None, None) => {
+                                self.pending_roles.push((role.to_string(), model, effort));
+                                self.say(Msg::ModelForNext);
+                                return Ok(false);
+                            }
+                            _ => self.client.request(RequestBody::RoleSet { role: role.to_string(), model, effort, session: self.session.clone(), scope: scope.map(str::to_string) }).await?,
+                        }
                     }
-                    _ => self.client.request(RequestBody::RoleList).await?,
+                    _ => self.client.request(RequestBody::RoleList { session: self.session.clone() }).await?,
                 };
                 for (role, value) in reply["roles"].as_object().into_iter().flatten() {
                     let model = match value["model"].as_str().filter(|m| !m.is_empty()) {
@@ -576,7 +598,12 @@ impl Console {
                         continue;
                     }
                     let effort = value["effort"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
-                    self.out.line(&format!("  {role:<11} {model}{effort}"));
+                    let origin = match reply["origin"][role].as_str() {
+                        Some("session") => format!("  ← {}", t(self.lang, Msg::LevelSession)),
+                        Some("project") => format!("  ← {}", t(self.lang, Msg::LevelProject)),
+                        _ => String::new(),
+                    };
+                    self.out.line(&format!("  {role:<11} {model}{effort}{origin}"));
                 }
                 self.say(Msg::ModelUsage);
             }
@@ -731,6 +758,7 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
         paths,
         remote: None,
         projects: Vec::new(),
+        pending_roles: Vec::new(),
         swap: None,
         link,
     };

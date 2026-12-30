@@ -75,14 +75,25 @@ pub enum RequestBody {
     ProviderModels { name: String },
     /// The models of a provider kept for the roles.
     ModelsSet { provider: String, models: Vec<String> },
-    RoleList,
-    /// Changes the model or the effort of a role, for every session.
+    /// The model and effort of each role. With a session: what that session
+    /// uses, and for each role the level that decides: session, project or general.
+    RoleList {
+        #[serde(default)]
+        session: Option<String>,
+    },
+    /// Changes the model or the effort of a role. `scope`: "session" (the
+    /// default when a session is given), "project" (recorded in the
+    /// project's file) or "global" (the default without a session).
     RoleSet {
         role: String,
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        #[serde(default)]
+        session: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
     },
     /// Starts the work on the queued messages.
     Go { session: String },

@@ -89,9 +89,14 @@ marchent tous les deux.
 | `/fournisseur retirer NOM` | nom du fournisseur | Retire un fournisseur. L'ajout se fait par `serge-code provider add`, pour que la clé soit saisie masquée |
 | `/modeles NOM` (`/models NOM`) | nom du fournisseur | Liste les modèles que ce fournisseur propose, numérotés, avec prix et contexte quand ils sont connus |
 | `/modeles NOM 1,3,5` ou `/modeles NOM tout` | numéros de la liste | Choisit les modèles gardés pour ce fournisseur |
-| `/model` | | Montre le modèle et l'effort de chaque rôle |
-| `/model RÔLE fournisseur/modèle [EFFORT]` | rôle : `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Change le modèle d'un rôle, et son effort si on le donne |
-| `/model RÔLE EFFORT` | par exemple `/model lead high` | Change seulement l'effort d'un rôle |
+| `/model` | | Montre le modèle et l'effort de chaque rôle pour la session, et dit quand un choix vient de la session ou du projet |
+| `/model RÔLE fournisseur/modèle [EFFORT]` | rôle : `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Change le modèle d'un rôle **pour cette session**, et son effort si on le donne. Avant le premier message, le choix vaut pour la session qui va commencer |
+| `/model RÔLE EFFORT` | par exemple `/model lead high` | Change seulement l'effort d'un rôle, pour cette session |
+| `/model … --projet` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix pour le projet, dans `.serge-code/project.toml` : il vaut pour toutes ses sessions |
+| `/model … --global` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix dans la configuration générale |
+
+Trois niveaux décident du modèle d'un rôle, le plus précis l'emporte : la
+session, puis le projet, puis la configuration générale.
 
 ### Site de suivi
 

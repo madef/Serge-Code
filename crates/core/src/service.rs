@@ -365,41 +365,52 @@ impl Service {
                 config.save(&self.shared.paths)?;
                 Ok(Value::Null)
             }
-            RequestBody::RoleList => {
-                let config = self.shared.config.read().unwrap();
-                Ok(json!({"roles": config.roles, "team": config.chain.team}))
+            RequestBody::RoleList { session } => {
+                let config = self.shared.config.read().unwrap().clone();
+                match session {
+                    Some(session) => {
+                        let (roles, origin) = self.session(&session)?.roles(&config.roles);
+                        Ok(json!({"roles": roles, "origin": origin, "team": config.chain.team}))
+                    }
+                    None => Ok(json!({"roles": config.roles, "team": config.chain.team})),
+                }
             }
-            RequestBody::RoleSet { role, model, effort } => {
-                let mut config = self.shared.config.write().unwrap();
+            RequestBody::RoleSet { role, model, effort, session, scope } => {
+                let role = crate::config::role_name(&role).with_context(|| format!("unknown_role: {role}"))?;
                 if let Some(model) = &model {
                     crate::config::split_model(model)?;
                     self.shared.providers.read().unwrap().resolve(model)?;
                 }
-                let empty = crate::config::Role::default;
-                let roles = &mut config.roles;
-                let target = match role.as_str() {
-                    "lead" | "chef" => &mut roles.lead,
-                    "developer" | "developpeur" => &mut roles.developer,
-                    "reviewer" | "relecteur" => roles.reviewer.get_or_insert_with(empty),
-                    "integrator" | "integrateur" => roles.integrator.get_or_insert_with(empty),
-                    "summary" | "resume" => roles.summary.get_or_insert_with(empty),
-                    "solo" => roles.solo.get_or_insert_with(empty),
-                    other => bail!("unknown_role: {other}"),
-                };
-                if let Some(model) = model {
-                    // Developers are a list the lead picks from: the model given leads it.
-                    if matches!(role.as_str(), "developer" | "developpeur") {
-                        target.models.retain(|m| m != &model);
-                        target.models.insert(0, model);
-                    } else {
-                        target.model = model;
+                let scope = scope.unwrap_or_else(|| if session.is_some() { "session".into() } else { "global".into() });
+                match (scope.as_str(), &session) {
+                    ("session", Some(session)) => self.session(session)?.set_role(role, model, effort)?,
+                    ("project", Some(session)) => crate::project::save_role(&self.session(session)?.cwd(), role, model, effort)?,
+                    ("global", _) => {
+                        let mut config = self.shared.config.write().unwrap();
+                        let roles = &mut config.roles;
+                        let empty = crate::config::Role::default;
+                        let target = match role {
+                            "lead" => &mut roles.lead,
+                            "developer" => &mut roles.developer,
+                            "reviewer" => roles.reviewer.get_or_insert_with(empty),
+                            "integrator" => roles.integrator.get_or_insert_with(empty),
+                            "summary" => roles.summary.get_or_insert_with(empty),
+                            _ => roles.solo.get_or_insert_with(empty),
+                        };
+                        crate::config::set_role(target, role, model, effort);
+                        config.save(&self.shared.paths)?;
                     }
+                    ("session" | "project", None) => bail!("no_session: this scope needs a session"),
+                    (other, _) => bail!("unknown_scope: {other}"),
                 }
-                if let Some(effort) = effort {
-                    target.effort = Some(effort);
+                let config = self.shared.config.read().unwrap().clone();
+                match session {
+                    Some(session) => {
+                        let (roles, origin) = self.session(&session)?.roles(&config.roles);
+                        Ok(json!({"roles": roles, "origin": origin, "scope": scope}))
+                    }
+                    None => Ok(json!({"roles": config.roles, "scope": scope})),
                 }
-                config.save(&self.shared.paths)?;
-                Ok(json!({"roles": config.roles}))
             }
             RequestBody::Go { session } => Ok(json!({"started": self.session(&session)?.go()})),
             RequestBody::Unqueue { session, message } => Ok(json!({"removed": self.session(&session)?.unqueue(message)})),

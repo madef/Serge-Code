@@ -302,3 +302,39 @@ async fn the_mode_of_a_session_changes_between_plan_and_automatic() {
     assert!(matches!(&requests[0].messages[0], Message::System { content } if content.contains("plan mode")));
     assert!(matches!(&requests[1].messages[0], Message::System { content } if !content.contains("plan mode")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_chosen_for_a_session_holds_for_that_session_only() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![say("One."), say("Two."), say("Three.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let mut ask = async |session: &str, text: &str| {
+        client.request(RequestBody::Attach { session: session.to_string(), after_seq: 0 }).await.unwrap();
+        client.request(RequestBody::Send { session: session.to_string(), text: text.into(), go: None, attachments: vec![] }).await.unwrap();
+        until_turn_end(&mut events).await;
+        client.request(RequestBody::Detach { session: session.to_string() }).await.unwrap();
+    };
+    let new = || client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None });
+    let (first, second) = (session_id(&new().await.unwrap()), session_id(&new().await.unwrap()));
+
+    // The first session takes another model; the second keeps the general one.
+    let set = client.request(RequestBody::RoleSet { role: "solo".into(), model: Some("test/special".into()), effort: Some("low".into()), session: Some(first.clone()), scope: None }).await.unwrap();
+    assert_eq!((set["scope"].as_str(), set["origin"]["solo"].as_str()), (Some("session"), Some("session")));
+    ask(&first, "one").await;
+    ask(&second, "two").await;
+    // A choice for the project reaches the second session, and not the first, which has its own.
+    client.request(RequestBody::RoleSet { role: "solo".into(), model: Some("test/for-project".into()), effort: None, session: Some(second.clone()), scope: Some("project".into()) }).await.unwrap();
+    ask(&second, "three").await;
+    let listed = client.request(RequestBody::RoleList { session: Some(second.clone()) }).await.unwrap();
+    assert_eq!((listed["roles"]["solo"]["model"].as_str(), listed["origin"]["solo"].as_str()), (Some("for-project").map(|_| "test/for-project"), Some("project")));
+    assert_eq!(client.request(RequestBody::RoleList { session: Some(first) }).await.unwrap()["roles"]["solo"]["model"], "test/special");
+    // The general configuration did not move.
+    assert_eq!(client.request(RequestBody::RoleList { session: None }).await.unwrap()["roles"]["lead"]["model"], "test/model");
+    let requests = provider.requests.lock().unwrap();
+    let models: Vec<&str> = requests.iter().map(|r| r.model.as_str()).collect();
+    assert_eq!(models, ["special", "model", "for-project"]);
+    assert_eq!(requests[0].effort.as_deref(), Some("low"));
+}

@@ -23,3 +23,31 @@ What it says:
   chose the shorter cut, as a lone model and as a lead writing the brief, and
   the reviewer, the same model, approved it. The request has been made
   explicit since; a reviewer from another family is the configuration to try.
+
+## 2026-12-30, the two harder tasks
+
+`py-template` (a template engine to complete) and `node-cache` (an
+asynchronous cache with several rules at once), one run each.
+
+| Configuration | Passed | Cost | Time |
+| --- | --- | --- | --- |
+| `solo-flash` | 2/2 | $0.059 | 514 s |
+| `solo-large` | 2/2 | $0.178 | 814 s |
+| `team` | 2/2 | $0.255 | 791 s |
+
+What it says:
+
+- Even these tasks do not tell the configurations apart: the cheapest model
+  alone passes both. The team costs four times more than Flash alone and
+  takes half as long again.
+- The first run of the team failed `node-cache` and ran out of time on
+  `py-template`, for reasons that were faults of the chain, not of the
+  models, and that are fixed since: a delegation refused because the lead
+  had named the whole work instead of each task; a reviewer shown the
+  compiled files tools leave behind, who refused good work for them; a
+  reviewer working at a high effort for four minutes. The figures above are
+  the run after those fixes.
+- `solo-large` passed `py-template` but its turn ended on a timeout of the
+  stream while the model was still thinking; the limit has been raised since.
+- What is still missing to judge the team: tasks where a single cheap model
+  fails. They will have to come from real repositories.

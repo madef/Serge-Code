@@ -88,8 +88,17 @@ struct Console {
     /// Set when the screen is attached to a remote host: its fingerprint.
     remote: Option<String>,
     projects: Vec<PathBuf>,
-    /// A new connection asked by /connect, taken by the main loop.
-    swap: Option<(Client, Events, String)>,
+    /// A new connection asked by /connect, taken by the main loop: the
+    /// client, its events, the host's fingerprint and its address.
+    swap: Option<(Client, Events, String, String)>,
+    /// How to reach the service again when the connection drops.
+    link: Link,
+}
+
+#[derive(Clone)]
+enum Link {
+    Local,
+    Remote { address: String },
 }
 
 fn host_name() -> String {
@@ -148,6 +157,55 @@ impl Console {
             let line = format!("{} {}", t(self.lang, Msg::Error), t(self.lang, Msg::NoKey));
             self.out.line(&line);
         }
+        let theirs = status["version"].as_str().unwrap_or("");
+        if self.remote.is_none() && theirs != serge_code_core::VERSION {
+            let line = format!("{} {theirs} / {}", t(self.lang, Msg::VersionDiffers), serge_code_core::VERSION);
+            self.out.line(&line);
+        }
+    }
+
+    /// The sessions that already exist for the folder the screen was started
+    /// in: one of them can be resumed, or a new one started.
+    async fn sessions_here(&mut self) {
+        let Ok(all) = sessions(&self.client).await else {
+            return;
+        };
+        self.listed = all.into_iter().filter(|s| s.cwd == self.cwd).collect();
+        if self.listed.is_empty() {
+            return;
+        }
+        self.say(Msg::SessionsHere);
+        for index in 0..self.listed.len().min(8) {
+            let line = session_line(self.lang, index, &self.listed[index]);
+            self.out.line(&line);
+        }
+        self.say(Msg::SessionsHereHint);
+    }
+
+    /// Opens a new connection to the same service and follows the current
+    /// session again from the last event this screen saw.
+    async fn reconnect(&mut self) -> Result<Events> {
+        let (client, events) = match self.link.clone() {
+            Link::Local => connect_or_start(&self.paths).await?,
+            Link::Remote { address } => {
+                let connected = serge_code_core::remote::client::connect(&self.paths, &address, None, &host_name()).await?;
+                (connected.client, connected.events)
+            }
+        };
+        self.client = client;
+        self.renderer.resync();
+        self.expecting = false;
+        if let Some(session) = self.session.clone() {
+            let attached = self.client.request(RequestBody::Attach { session, after_seq: self.renderer.last_seq }).await;
+            if matches!(&attached, Err(error) if error.to_string().starts_with("unknown_session")) {
+                self.session = None;
+                self.renderer = Renderer::new(self.lang, self.color);
+                self.say(Msg::SessionGone);
+            } else {
+                attached?;
+            }
+        }
+        Ok(events)
     }
 
     fn say(&mut self, msg: Msg) {
@@ -329,7 +387,7 @@ impl Console {
                         if connected.paired {
                             self.say(Msg::Paired);
                         }
-                        self.swap = Some((connected.client, connected.events, connected.host));
+                        self.swap = Some((connected.client, connected.events, connected.host, address.to_string()));
                     }
                     Err(error) if error.to_string().starts_with("pairing_needed") => self.say(Msg::PairingNeeded),
                     Err(error) => return Err(error),
@@ -442,7 +500,7 @@ impl Console {
 
 pub async fn run(paths: Paths, plan: bool) -> Result<()> {
     let (client, events) = connect_or_start(&paths).await?;
-    screen(paths, client, events, None, plan).await
+    screen(paths, client, events, None, Link::Local, plan).await
 }
 
 /// The console attached to a remote host: pairs first when a token is given
@@ -462,10 +520,10 @@ pub async fn run_remote(paths: Paths, address: String, token: Option<String>, na
     if connected.paired {
         println!("{}", t(lang, Msg::Paired));
     }
-    screen(paths, connected.client, connected.events, Some(connected.host), plan).await
+    screen(paths, connected.client, connected.events, Some(connected.host), Link::Remote { address }, plan).await
 }
 
-async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option<String>, plan: bool) -> Result<()> {
+async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option<String>, link: Link, plan: bool) -> Result<()> {
     client.request(RequestBody::Hello { client: "console".into(), version: serge_code_core::VERSION.into() }).await?;
     let status = client.request(RequestBody::Status).await?;
     let lang = Lang::detect(status["language"].as_str());
@@ -487,19 +545,25 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
         remote: None,
         projects: Vec::new(),
         swap: None,
+        link,
     };
     console.greet(&status, remote);
+    console.sessions_here().await;
     let (mut input_open, mut leaving) = (true, false);
     loop {
         if leaving && !console.renderer.working && !console.expecting {
             break;
         }
-        if let Some((client, fresh, host)) = console.swap.take() {
+        if let Some((client, fresh, host, address)) = console.swap.take() {
             console.leave_session().await;
             console.client = client;
+            console.link = Link::Remote { address };
             events = fresh;
             match console.client.request(RequestBody::Status).await {
-                Ok(status) => console.greet(&status, Some(host)),
+                Ok(status) => {
+                    console.greet(&status, Some(host));
+                    console.sessions_here().await;
+                }
                 Err(error) => console.out.line(&format!("{} {error:#}", t(lang, Msg::Error))),
             }
         }
@@ -526,9 +590,33 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
             },
             message = events.recv() => match message {
                 Some(message) => console.render(&message),
+                // The service restarted, or the network dropped: come back by
+                // ourselves and pick the session up where the journal says.
                 None => {
-                    console.say(if console.remote.is_some() { Msg::Disconnected } else { Msg::ServiceGone });
-                    break;
+                    console.say(Msg::Reconnecting);
+                    let mut wait = 1;
+                    let mut quit = false;
+                    events = loop {
+                        if let Ok(fresh) = console.reconnect().await {
+                            break fresh;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {}
+                            typed = input.recv(), if input_open => match typed {
+                                Some(Input::Line(line)) if !matches!(line.trim(), "/quit" | "/q" | "/exit" | "/quitter") => {}
+                                _ => {
+                                    quit = true;
+                                    let (_, closed) = tokio::sync::mpsc::unbounded_channel();
+                                    break closed;
+                                }
+                            },
+                        }
+                        wait = (wait * 2).min(15);
+                    };
+                    if quit {
+                        break;
+                    }
+                    console.say(Msg::Reconnected);
                 }
             },
         }

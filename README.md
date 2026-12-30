@@ -46,6 +46,12 @@ first provider. The follow-up site and other providers are being built.
   documented for other clients in
   [docs/remote-protocol.md](docs/remote-protocol.md), with a small independent
   client in Python as an example ([docs/examples/client.py](docs/examples/client.py)).
+- **Always there.** `serge-code service install` makes the service a systemd
+  user unit: it starts with the machine and restarts if it stops. A screen
+  whose connection drops, local or remote, reconnects by itself and picks its
+  session up from the last event it saw. Started in a folder, the console
+  lists the sessions that already exist for that folder: resume one, or just
+  write to start a new one.
 - One **service** owns every session; a terminal is only a view. Work goes on
   when the terminal is closed, and several terminals on one session show the
   same thing, because each replays the session's numbered journal.
@@ -75,7 +81,8 @@ Console commands: `/new`, `/sessions`, `/load N`, `/remove`, `/go`,
 `/aide`, `/cout`, `/retire`, `/projets`).
 
 Other commands: `serge-code sessions`, `status`, `stop`, `folder add [PATH]`,
-`folder list`, `remote [open|close|pair|revoke]`, `connect ADDRESS`, `daemon`.
+`folder list`, `remote [open|close|pair|revoke]`, `connect ADDRESS`,
+`service [install|uninstall|restart]`, `daemon`.
 
 ## Configuration
 

@@ -174,7 +174,11 @@ requests and the host sends replies and events, as described in part 2.
 - A paired device stays paired until the host's user revokes it. Revoking
   closes its connections at once and makes its key useless.
 - When a connection drops, reconnect and `attach` again with the last `seq`
-  you saw: the host sends only what you missed.
+  you saw: the host sends only what you missed. A client should do this by
+  itself, retrying with growing pauses: the host may be restarting, and its
+  sessions, its port and its list of devices come back as they were.
+- Nothing received for 75 seconds, not even a ping or a pong, means the other
+  end is gone: close and reconnect.
 - A remote client can do everything a local one can, except `shutdown` and the
   `remote_*` requests that change remote access: those answer
   `not_allowed_remotely`.

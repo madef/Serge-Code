@@ -93,6 +93,13 @@ impl Client {
     }
 }
 
+/// Name of the systemd user unit of the permanent service.
+pub const UNIT: &str = "serge-code.service";
+
+pub fn unit_file() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("systemd/user").join(UNIT))
+}
+
 /// Connects to the service, starting it first when it is not running. The
 /// service keeps running after this program exits.
 pub async fn connect_or_start(paths: &Paths) -> Result<(Client, Events)> {
@@ -100,6 +107,18 @@ pub async fn connect_or_start(paths: &Paths) -> Result<(Client, Events)> {
         return Ok(connected);
     }
     std::fs::create_dir_all(&paths.data_dir)?;
+    // Installed as a permanent service: it is systemd that starts it, so
+    // that it is also systemd that restarts it.
+    if std::env::var_os("SERGE_CODE_HOME").is_none() && unit_file().map(|f| f.exists()).unwrap_or(false) {
+        let _ = std::process::Command::new("systemctl").args(["--user", "start", UNIT]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Ok(connected) = Client::connect(&paths.socket).await {
+                return Ok(connected);
+            }
+        }
+        bail!("the service did not start; see: journalctl --user -u {UNIT}");
+    }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(paths.log_file())?;
     let exe = std::env::current_exe().context("cannot find the serge-code program")?;
     std::os::unix::process::CommandExt::process_group(

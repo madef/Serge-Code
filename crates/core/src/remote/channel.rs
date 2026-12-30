@@ -18,6 +18,9 @@ pub const CHUNK: usize = 60_000;
 pub const HANDSHAKE: Duration = Duration::from_secs(20);
 /// A tunnel closes a silent connection; a ping keeps it open.
 const PING: Duration = Duration::from_secs(30);
+/// Both ends ping: nothing received for this long means the other end is
+/// gone, even if the network never said so.
+const SILENCE: Duration = Duration::from_secs(75);
 
 pub async fn send_frame<S>(ws: &mut WebSocketStream<S>, kind: u8, body: &[u8]) -> Result<()>
 where
@@ -133,7 +136,10 @@ where
         let mut pending = Vec::new();
         loop {
             let message = tokio::select! {
-                message = stream.next() => message,
+                message = tokio::time::timeout(SILENCE, stream.next()) => match message {
+                    Ok(message) => message,
+                    Err(_) => break,
+                },
                 _ = cancel.cancelled() => break,
             };
             let data = match message {

@@ -228,3 +228,52 @@ async fn an_impostor_host_is_detected_by_its_key() {
     let refused = connect(&device, &format!("127.0.0.1:{}", fake.port), None, "laptop").await.err().unwrap();
     assert!(refused.to_string().contains("bad_handshake") || refused.to_string().contains("key does not match"), "{refused}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_finds_its_session_again_after_the_host_restarts() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let mut config = Config::default();
+    config.roles.lead.model = "test/model".into();
+    config.chain.team = false;
+    config.remote.port = free_port();
+    config.authorize(&project.path().canonicalize().unwrap());
+    config.save(&paths).unwrap();
+    let address = format!("127.0.0.1:{}", config.remote.port);
+    let say = |text: &str| ChatResponse { content: text.into(), usage: Usage { input_tokens: 1, cached_tokens: 0, output_tokens: 1, requests: 1 }, ..ChatResponse::default() };
+
+    let first = Service::new(paths.clone(), Config::load(&paths).unwrap(), Providers::single("test", Arc::new(Scripted::new(vec![say("Before.")])))).unwrap();
+    tokio::spawn(first.clone().serve(bind(&paths).unwrap()));
+    let (local, _events) = Client::connect(&paths.socket).await.unwrap();
+    let shown = local.request(RequestBody::RemotePair { name: None }).await.unwrap()["token"].as_str().unwrap().to_string();
+
+    let device_home = tempfile::tempdir().unwrap();
+    let device = Paths::under(device_home.path());
+    let mut connected = connect(&device, &address, Some(&shown), "laptop").await.unwrap();
+    let reply = connected.client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap();
+    let session = reply["session"]["id"].as_str().unwrap().to_string();
+    connected.client.request(RequestBody::Attach { session: session.clone(), after_seq: 0 }).await.unwrap();
+    connected.client.request(RequestBody::Send { session: session.clone(), text: "one".into(), go: Some(true) }).await.unwrap();
+    let seen = until_turn_end(&mut connected.events).await;
+    let last_seq = seen.len() as u64;
+
+    // The host stops: the device's connection closes.
+    first.shutdown.cancel();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async { while connected.events.recv().await.is_some() {} }).await;
+    assert!(closed.is_ok(), "the device should see the connection close");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // It starts again from what is on disk: the port reopens by itself, the
+    // device is still known, the session is still there.
+    let second = Service::new(paths.clone(), Config::load(&paths).unwrap(), Providers::single("test", Arc::new(Scripted::new(vec![say("After.")])))).unwrap();
+    tokio::spawn(second.serve(bind(&paths).unwrap()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut back = connect(&device, &address, None, "laptop").await.unwrap();
+    assert!(!back.paired);
+    back.client.request(RequestBody::Attach { session: session.clone(), after_seq: last_seq }).await.unwrap();
+    back.client.request(RequestBody::Send { session, text: "two".into(), go: Some(true) }).await.unwrap();
+    let more = until_turn_end(&mut back.events).await;
+    assert!(more.iter().any(|k| matches!(k, EventKind::AssistantText { text } if text == "After.")));
+    assert!(!more.iter().any(|k| matches!(k, EventKind::AssistantText { text } if text == "Before.")), "nothing already seen is sent again");
+}

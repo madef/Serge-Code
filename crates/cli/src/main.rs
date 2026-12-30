@@ -46,6 +46,11 @@ enum Command {
     Status,
     /// Stop the service
     Stop,
+    /// Keep the service running: start it with the machine, restart it if it stops
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     /// Remote access to this machine: status, open, close, pair, revoke
     Remote {
         #[command(subcommand)]
@@ -67,6 +72,65 @@ enum Command {
         #[command(subcommand)]
         action: FolderAction,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install and start the service as a systemd user unit
+    Install,
+    /// Stop the permanent service and remove the unit
+    Uninstall,
+    /// Restart the service, for example after an update of the program
+    Restart,
+}
+
+fn systemctl(args: &[&str]) -> Result<bool> {
+    Ok(std::process::Command::new("systemctl").arg("--user").args(args).status().context("systemctl is not available")?.success())
+}
+
+async fn service(action: ServiceAction, paths: &Paths) -> Result<()> {
+    use serge_code_core::client::{unit_file, UNIT};
+    let lang = Lang::detect(None);
+    let unit = unit_file().context("no configuration directory")?;
+    match action {
+        ServiceAction::Install => {
+            let exe = std::env::current_exe()?;
+            let path = std::env::var("PATH").unwrap_or_default();
+            // The tools models run (git, node, test runners) are found through
+            // PATH, which systemd does not take from the shell: it is written down.
+            let text = format!(
+                "[Unit]\nDescription=Serge Code service\nAfter=network-online.target\n\n[Service]\nExecStart={} daemon\nRestart=always\nRestartSec=2\nEnvironment=PATH={path}\n\n[Install]\nWantedBy=default.target\n",
+                exe.display()
+            );
+            std::fs::create_dir_all(unit.parent().context("no unit directory")?)?;
+            // A service started by hand holds the socket: stop it first.
+            if let Ok((client, _events)) = Client::connect(&paths.socket).await {
+                let _ = client.request(RequestBody::Shutdown).await;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            }
+            std::fs::write(&unit, text)?;
+            systemctl(&["daemon-reload"])?;
+            anyhow::ensure!(systemctl(&["enable", "--now", UNIT])?, "systemd could not start the service");
+            println!("{}", t(lang, Msg::ServiceInstalled));
+        }
+        ServiceAction::Uninstall => {
+            let _ = systemctl(&["disable", "--now", UNIT]);
+            let _ = std::fs::remove_file(&unit);
+            let _ = systemctl(&["daemon-reload"]);
+            println!("{}", t(lang, Msg::ServiceRemoved));
+        }
+        ServiceAction::Restart => {
+            if unit.exists() {
+                anyhow::ensure!(systemctl(&["restart", UNIT])?, "systemd could not restart the service");
+            } else if let Ok((client, _events)) = Client::connect(&paths.socket).await {
+                let _ = client.request(RequestBody::Shutdown).await;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            }
+            let (client, _events) = connect_or_start(paths).await?;
+            println!("serge-code {}", client.request(RequestBody::Status).await?["version"].as_str().unwrap_or("?"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -177,6 +241,7 @@ async fn main() -> Result<()> {
             println!("{}", t(Lang::detect(status["language"].as_str()), Msg::ServiceStopped));
             Ok(())
         }
+        Some(Command::Service { action }) => service(action, &paths).await,
         Some(Command::Connect { address, token, name }) => console::run_remote(paths, address, token, name, cli.plan).await,
         Some(Command::Remote { action }) => {
             let (client, _events) = connect_or_start(&paths).await?;

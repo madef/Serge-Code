@@ -43,6 +43,14 @@ impl Renderer {
         }
     }
 
+    /// After a reconnection: text that was being streamed will come back
+    /// whole in the journal, so the half-written line is dropped.
+    pub fn resync(&mut self) {
+        self.partial.clear();
+        self.streamed = false;
+        self.own.clear();
+    }
+
     pub fn sent(&mut self, text: &str) {
         self.own.push_back(text.to_string());
     }

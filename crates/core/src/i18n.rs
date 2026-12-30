@@ -83,6 +83,14 @@ pub enum Msg {
     FolderIs,
     CdUsage,
     Disconnected,
+    Reconnecting,
+    Reconnected,
+    SessionsHere,
+    SessionsHereHint,
+    VersionDiffers,
+    ServiceInstalled,
+    ServiceRemoved,
+    SessionGone,
 }
 
 pub fn t(lang: Lang, msg: Msg) -> &'static str {
@@ -152,6 +160,14 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::FolderIs => ("dossier :", "folder:"),
         Msg::CdUsage => ("/cd CHEMIN, ou /cd N après /projets", "/cd PATH, or /cd N after /projets"),
         Msg::Disconnected => ("La connexion à l'hôte est fermée.", "The connection to the host is closed."),
+        Msg::Reconnecting => ("Connexion perdue. Reconnexion en cours…", "Connection lost. Reconnecting…"),
+        Msg::Reconnected => ("Reconnecté.", "Reconnected."),
+        Msg::SessionsHere => ("Sessions de ce dossier :", "Sessions of this folder:"),
+        Msg::SessionsHereHint => ("/load N pour en reprendre une, ou écris ton message pour en commencer une nouvelle.", "/load N to resume one, or write your message to start a new one."),
+        Msg::VersionDiffers => ("Le service tourne dans une autre version que ce programme :", "The service runs another version than this program:"),
+        Msg::ServiceInstalled => ("Service installé : il démarre avec la machine et redémarre seul.", "Service installed: it starts with the machine and restarts by itself."),
+        Msg::ServiceRemoved => ("Service permanent retiré.", "Permanent service removed."),
+        Msg::SessionGone => ("La session n'existe plus sur le service.", "The session no longer exists on the service."),
         Msg::LoadUsage => ("Donne le numéro d'une session de /sessions.", "Give the number of a session from /sessions."),
     };
     match lang {

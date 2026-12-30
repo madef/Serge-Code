@@ -5,7 +5,7 @@ use super::{fingerprint, load_hosts, parse_token, save_hosts, token_psk, Identit
 use super::{CONNECT_PATTERN, FRAME_CONNECT, FRAME_DATA, FRAME_PAIR, PAIR_PATTERN, PROLOGUE};
 use crate::client::{Client, Events};
 use crate::config::Paths;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -37,17 +37,30 @@ pub fn normalize(address: &str) -> String {
     }
 }
 
+/// This device has never been paired with the host at that address. A type of
+/// its own: what to do next must never be decided from a text the network sent.
+#[derive(Debug)]
+pub struct PairingNeeded;
+
+impl std::fmt::Display for PairingNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pairing_needed: this host is not known yet; ask it for a pairing token")
+    }
+}
+
+impl std::error::Error for PairingNeeded {}
+
 /// Connects to a host. With a token, pairs first: the host's key is learned
 /// and kept. Without one, the host must already be known.
 pub async fn connect(paths: &Paths, address: &str, token: Option<&str>, name: &str) -> Result<Connected> {
     let url = normalize(address);
     let identity = Identity::load_or_create(paths)?;
-    let mut hosts = load_hosts(paths);
+    let mut hosts = load_hosts(paths)?;
     let known = hosts.iter().find(|h| h.url == url).cloned();
     if token.is_none() && known.is_none() {
-        bail!("pairing_needed: this host is not known yet; ask it for a pairing token");
+        return Err(PairingNeeded.into());
     }
-    let (mut ws, _) = tokio::time::timeout(HANDSHAKE, tokio_tungstenite::connect_async(url.as_str()))
+    let (mut ws, _) = tokio::time::timeout(HANDSHAKE, tokio_tungstenite::connect_async_with_config(url.as_str(), Some(super::channel::limits()), false))
         .await
         .map_err(|_| anyhow!("{url} does not answer"))?
         .with_context(|| format!("cannot reach {url}"))?;
@@ -102,7 +115,7 @@ pub async fn connect(paths: &Paths, address: &str, token: Option<&str>, name: &s
         save_hosts(paths, &hosts)?;
     }
     let closed = CancellationToken::new();
-    let (out, incoming) = pump(ws, transport, closed.clone());
+    let (out, incoming) = pump(ws, transport, closed.clone(), None);
     let (client, events) = Client::over(out, incoming);
     Ok(Connected { client, events, host: fingerprint(&host_key), closed, paired })
 }

@@ -159,6 +159,13 @@ async fn the_number_of_connected_devices_is_limited_not_the_tabs_of_one_device()
     let shown = token(&host).await;
     let refused = connect(&b, &address, Some(&shown), "b").await.err().unwrap();
     assert_eq!(refused.to_string(), "too_many_devices");
+    // The refusal recorded nothing and spent nothing: once there is room, the same token serves.
+    assert_eq!(host.local.request(RequestBody::RemoteStatus).await.unwrap()["devices"].as_array().unwrap().len(), 1);
+    drop(_one);
+    drop(two);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let late = connect(&b, &address, Some(&shown), "b").await.unwrap();
+    late.client.request(RequestBody::Status).await.unwrap();
 }
 
 /// Forwards one TCP connection and keeps a copy of every byte, as a tunnel
@@ -222,7 +229,7 @@ async fn an_impostor_host_is_detected_by_its_key() {
     let shown = token(&real).await;
     connect(&device, &format!("127.0.0.1:{}", real.port), Some(&shown), "laptop").await.unwrap();
     // Someone answers at the same address with another key: the device stops.
-    let mut hosts = serge_code_core::remote::load_hosts(&device);
+    let mut hosts = serge_code_core::remote::load_hosts(&device).unwrap();
     hosts[0].url = format!("ws://127.0.0.1:{}", fake.port);
     serge_code_core::remote::save_hosts(&device, &hosts).unwrap();
     let refused = connect(&device, &format!("127.0.0.1:{}", fake.port), None, "laptop").await.err().unwrap();
@@ -360,4 +367,206 @@ async fn the_port_moves_without_dropping_anyone_and_comes_back_when_it_cannot() 
     // An empty address forgets the public one.
     let reply = host.local.request(RequestBody::RemoteOpen { bind: None, port: None, address: Some(String::new()) }).await.unwrap();
     assert_eq!(reply["local_only"], true);
+}
+
+// What follows plays the part of someone who is not a well-behaved device.
+
+type Raw = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn raw(port: u16) -> Raw {
+    tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")).await.unwrap().0
+}
+
+async fn raw_send(ws: &mut Raw, kind: u8, body: &[u8]) {
+    use futures_util::SinkExt;
+    let mut frame = vec![kind];
+    frame.extend_from_slice(body);
+    ws.send(tokio_tungstenite::tungstenite::Message::Binary(frame.into())).await.unwrap();
+}
+
+/// The next binary frame, or None once the host has closed.
+async fn raw_next(ws: &mut Raw, within: Duration) -> Option<Vec<u8>> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let end = tokio::time::Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(end, ws.next()).await.expect("the host should answer or close") {
+            Some(Ok(Message::Binary(data))) => return Some(data.to_vec()),
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+            Some(Ok(_)) => continue,
+        }
+    }
+}
+
+fn pairing(token: &str) -> snow::HandshakeState {
+    use serge_code_core::remote::{parse_token, token_psk, PAIR_PATTERN, PROLOGUE};
+    let builder = snow::Builder::new(PAIR_PATTERN.parse().unwrap());
+    let keys = builder.generate_keypair().unwrap();
+    let psk = token_psk(&parse_token(token).unwrap());
+    snow::Builder::new(PAIR_PATTERN.parse().unwrap()).local_private_key(&keys.private).unwrap().psk(3, &psk).unwrap().prologue(PROLOGUE).unwrap().build_initiator().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handshake_kept_waiting_cannot_use_a_token_that_has_served() {
+    let host = host(vec![], 3).await;
+    let shown = token(&host).await;
+    let mut buffer = vec![0u8; 65_535];
+
+    // Someone starts a pairing and stops half-way: the first message needs no token.
+    let mut parked = raw(host.port).await;
+    let mut noise = pairing(&shown);
+    let length = noise.write_message(&[], &mut buffer).unwrap();
+    raw_send(&mut parked, 0x01, &buffer[..length]).await;
+    let second = raw_next(&mut parked, Duration::from_secs(5)).await.expect("message 2");
+    assert_eq!(second[0], 0x01);
+    let mut ignored = vec![0u8; 65_535];
+    noise.read_message(&second[1..], &mut ignored).unwrap();
+
+    // The device the token was meant for pairs.
+    let home = tempfile::tempdir().unwrap();
+    let rightful = connect(&Paths::under(home.path()), &format!("127.0.0.1:{}", host.port), Some(&shown), "phone").await.unwrap();
+    rightful.client.request(RequestBody::Status).await.unwrap();
+
+    // The parked handshake now finishes with the very same token: too late.
+    let length = noise.write_message(br#"{"name":"late"}"#, &mut buffer).unwrap();
+    raw_send(&mut parked, 0x01, &buffer[..length]).await;
+    let answer = raw_next(&mut parked, Duration::from_secs(5)).await.expect("a refusal");
+    assert_eq!(answer[0], 0x7f);
+    assert_eq!(&answer[1..], b"pairing_refused");
+    let devices = host.local.request(RequestBody::RemoteStatus).await.unwrap()["devices"].as_array().unwrap().len();
+    assert_eq!(devices, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_remote_access_ends_the_handshakes_under_way() {
+    let host = host(vec![], 3).await;
+    let shown = token(&host).await;
+    let mut buffer = vec![0u8; 65_535];
+    let mut parked = raw(host.port).await;
+    let mut noise = pairing(&shown);
+    let length = noise.write_message(&[], &mut buffer).unwrap();
+    raw_send(&mut parked, 0x01, &buffer[..length]).await;
+    raw_next(&mut parked, Duration::from_secs(5)).await.expect("message 2");
+
+    host.local.request(RequestBody::RemoteClose).await.unwrap();
+    assert!(raw_next(&mut parked, Duration::from_secs(5)).await.is_none(), "the parked connection should be closed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_holds_the_port_without_a_key() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let host = host(vec![], 3).await;
+    host.local.request(RequestBody::RemoteOpen { bind: None, port: None, address: None }).await.unwrap();
+
+    // A web page is told no before anything else.
+    let mut browser = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await.unwrap();
+    let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://example.org\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", host.port);
+    browser.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = vec![0u8; 64];
+    let read = browser.read(&mut answer).await.unwrap();
+    assert!(String::from_utf8_lossy(&answer[..read]).starts_with("HTTP/1.1 403"), "{}", String::from_utf8_lossy(&answer[..read]));
+
+    // A message larger than any frame of the protocol closes the connection.
+    let mut greedy = raw(host.port).await;
+    let _ = greedy.send(Message::Binary(vec![0x01; 300_000].into())).await;
+    assert!(raw_next(&mut greedy, Duration::from_secs(5)).await.is_none());
+
+    // Pings do not buy time: the handshake has one limit for all of it.
+    let mut idle = raw(host.port).await;
+    let started = tokio::time::Instant::now();
+    let closed = loop {
+        if idle.send(Message::Ping(Vec::new().into())).await.is_err() {
+            break true;
+        }
+        match tokio::time::timeout(Duration::from_secs(2), futures_util::StreamExt::next(&mut idle)).await {
+            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => break true,
+            _ => {}
+        }
+        if started.elapsed() > Duration::from_secs(40) {
+            break false;
+        }
+    };
+    assert!(closed, "a connection that only pings should be closed");
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_first_message_proves_nothing() {
+    let host = host(vec![], 3).await;
+    let home = tempfile::tempdir().unwrap();
+    let device = Paths::under(home.path());
+    let shown = token(&host).await;
+    drop(connect(&device, &format!("127.0.0.1:{}", host.port), Some(&shown), "phone").await.unwrap());
+
+    // What someone in between could have recorded: the first message of a
+    // reconnection, which the device's key wrote. They can send it again, not continue.
+    let identity = serge_code_core::remote::Identity::load_or_create(&device).unwrap();
+    let host_key = {
+        use base64::Engine;
+        let hosts = serge_code_core::remote::load_hosts(&device).unwrap();
+        base64::engine::general_purpose::STANDARD.decode(&hosts[0].public_key).unwrap()
+    };
+    let mut noise = snow::Builder::new(serge_code_core::remote::CONNECT_PATTERN.parse().unwrap())
+        .local_private_key(&identity.private).unwrap().remote_public_key(&host_key).unwrap().prologue(serge_code_core::remote::PROLOGUE).unwrap().build_initiator().unwrap();
+    let mut buffer = vec![0u8; 65_535];
+    let length = noise.write_message(&[], &mut buffer).unwrap();
+    let recorded = buffer[..length].to_vec();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = host.local.request(RequestBody::RemoteStatus).await.unwrap()["devices"][0]["last_seen"].as_u64().unwrap();
+
+    let mut replay = raw(host.port).await;
+    raw_send(&mut replay, 0x02, &recorded).await;
+    assert_eq!(raw_next(&mut replay, Duration::from_secs(5)).await.expect("message 2")[0], 0x02);
+    // It gets a welcome it cannot read, says nothing that decrypts, and is closed.
+    let started = tokio::time::Instant::now();
+    while raw_next(&mut replay, Duration::from_secs(30)).await.is_some() {}
+    assert!(started.elapsed() < Duration::from_secs(28));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = host.local.request(RequestBody::RemoteStatus).await.unwrap();
+    // The replay did not count as a visit, and holds no place.
+    assert_eq!(status["devices"][0]["last_seen"].as_u64().unwrap(), before);
+    assert_eq!(status["devices"][0]["connections"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_are_the_hosts_to_give_and_never_shared() {
+    let host = host(vec![], 3).await;
+    let address = format!("127.0.0.1:{}", host.port);
+    let (home_a, home_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // The name given on the host wins over the one the device asks for.
+    let shown = host.local.request(RequestBody::RemotePair { name: Some("phone".into()) }).await.unwrap()["token"].as_str().unwrap().to_string();
+    let _a = connect(&Paths::under(home_a.path()), &address, Some(&shown), "whatever").await.unwrap();
+    // A second device asking for a name already borne gets one of its own.
+    let shown = token(&host).await;
+    let _b = connect(&Paths::under(home_b.path()), &address, Some(&shown), "phone").await.unwrap();
+    let status = host.local.request(RequestBody::RemoteStatus).await.unwrap();
+    let names: Vec<&str> = status["devices"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["phone", "phone-2"]);
+    // Revoking one by name leaves the other.
+    host.local.request(RequestBody::RemoteRevoke { device: "phone".into() }).await.unwrap();
+    let status = host.local.request(RequestBody::RemoteStatus).await.unwrap();
+    assert_eq!(status["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(status["devices"][0]["name"], "phone-2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_devices_that_cannot_be_read_is_never_replaced_by_an_empty_one() {
+    let host = host(vec![], 3).await;
+    let home = tempfile::tempdir().unwrap();
+    let device = Paths::under(home.path());
+    let shown = token(&host).await;
+    drop(connect(&device, &format!("127.0.0.1:{}", host.port), Some(&shown), "phone").await.unwrap());
+    let file = host._home.path().join("config/remote/devices.toml");
+    let good = std::fs::read_to_string(&file).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::write(&file, "devices = [[[ not toml").unwrap();
+    // Pairing another device must fail rather than write a list of one.
+    let other = tempfile::tempdir().unwrap();
+    let shown = token(&host).await;
+    assert!(connect(&Paths::under(other.path()), &format!("127.0.0.1:{}", host.port), Some(&shown), "tablet").await.is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "devices = [[[ not toml");
+    std::fs::write(&file, good).unwrap();
+    connect(&device, &format!("127.0.0.1:{}", host.port), None, "phone").await.unwrap().client.request(RequestBody::Status).await.unwrap();
 }

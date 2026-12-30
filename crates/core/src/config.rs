@@ -463,10 +463,8 @@ impl Config {
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        std::fs::create_dir_all(&paths.config_dir)?;
-        let text = toml::to_string_pretty(self)?;
-        std::fs::write(paths.config_file(), text)?;
-        Ok(())
+        // For its owner only: a provider may carry its key in this file.
+        write_whole(&paths.config_file(), toml::to_string_pretty(self)?.as_bytes(), true)
     }
 
     /// Adds a folder unless a listed folder already contains it. Returns true when added.
@@ -505,19 +503,41 @@ struct KeysFile {
     keys: BTreeMap<String, String>,
 }
 
+/// Writes a file whole: the new content is written beside it, flushed to the
+/// disk, then put in its place, so that a crash or a full disk leaves either
+/// the former file or the new one, never half of one. `private` creates it
+/// readable by its owner only, from its first byte.
+pub fn write_whole(path: &Path, content: &[u8], private: bool) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path.parent().context("a file needs a folder")?;
+    std::fs::create_dir_all(parent)?;
+    let name = path.file_name().context("a file needs a name")?.to_string_lossy();
+    let turn = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let beside = parent.join(format!(".{name}.{}.{turn}.tmp", std::process::id()));
+    let written = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(if private { 0o600 } else { 0o644 }).open(&beside)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        std::fs::rename(&beside, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written.with_context(|| format!("cannot write {}", path.display()))
+}
+
 /// Writes the API key of a provider in the keys file, readable by its owner only.
 pub fn store_key(paths: &Paths, name: &str, key: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let file = paths.keys_file();
     let mut stored: toml::Table = std::fs::read_to_string(&file).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
     let keys = stored.entry("keys").or_insert_with(|| toml::Value::Table(toml::Table::new()));
     if let Some(keys) = keys.as_table_mut() {
         keys.insert(name.to_string(), toml::Value::String(key.to_string()));
     }
-    std::fs::create_dir_all(&paths.config_dir)?;
-    std::fs::write(&file, toml::to_string(&stored)?)?;
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    write_whole(&file, toml::to_string(&stored)?.as_bytes(), true)
 }
 
 /// Finds the API key of a provider: `env:NAME`, a literal, or the keys file.

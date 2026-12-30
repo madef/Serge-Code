@@ -44,14 +44,25 @@ fn unb64(text: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(text.trim()).context("invalid key")
 }
 
+/// The files of remote access hold keys: their folder is closed to others,
+/// and each is created private and replaced whole.
 fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).with_context(|| format!("cannot close {} to other users", parent.display()))?;
     }
-    std::fs::write(path, text)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    crate::config::write_whole(path, text.as_bytes(), true)
+}
+
+/// A stored list: no file means an empty list, but a file that cannot be
+/// read or understood is an error, never an empty list that would then be
+/// written over the real one.
+fn read_list<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).with_context(|| format!("{} cannot be understood", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
 }
 
 /// The long-term key pair of this installation, used on both sides: as a
@@ -71,9 +82,15 @@ struct IdentityFile {
 impl Identity {
     pub fn load_or_create(paths: &Paths) -> Result<Self> {
         let file = paths.remote_dir().join("identity.toml");
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            let stored: IdentityFile = toml::from_str(&text).context("unreadable identity file")?;
-            return Ok(Self { private: unb64(&stored.private_key)?, public: unb64(&stored.public_key)? });
+        match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                let stored: IdentityFile = toml::from_str(&text).context("unreadable identity file")?;
+                return Ok(Self { private: unb64(&stored.private_key)?, public: unb64(&stored.public_key)? });
+            }
+            // Only a missing file means a new installation: any other failure
+            // must not replace the key every paired device relies on.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("cannot read {}", file.display())),
         }
         let pair = snow::Builder::new(CONNECT_PATTERN.parse()?).generate_keypair()?;
         let stored = IdentityFile { private_key: b64(&pair.private), public_key: b64(&pair.public) };
@@ -167,8 +184,8 @@ struct DevicesFile {
     devices: Vec<Device>,
 }
 
-pub fn load_devices(paths: &Paths) -> Vec<Device> {
-    std::fs::read_to_string(paths.remote_dir().join("devices.toml")).ok().and_then(|text| toml::from_str::<DevicesFile>(&text).ok()).map(|file| file.devices).unwrap_or_default()
+pub fn load_devices(paths: &Paths) -> Result<Vec<Device>> {
+    Ok(read_list::<DevicesFile>(&paths.remote_dir().join("devices.toml"))?.devices)
 }
 
 pub fn save_devices(paths: &Paths, devices: &[Device]) -> Result<()> {
@@ -188,8 +205,8 @@ struct HostsFile {
     hosts: Vec<KnownHost>,
 }
 
-pub fn load_hosts(paths: &Paths) -> Vec<KnownHost> {
-    std::fs::read_to_string(paths.remote_dir().join("hosts.toml")).ok().and_then(|text| toml::from_str::<HostsFile>(&text).ok()).map(|file| file.hosts).unwrap_or_default()
+pub fn load_hosts(paths: &Paths) -> Result<Vec<KnownHost>> {
+    Ok(read_list::<HostsFile>(&paths.remote_dir().join("hosts.toml"))?.hosts)
 }
 
 pub fn save_hosts(paths: &Paths, hosts: &[KnownHost]) -> Result<()> {

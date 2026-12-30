@@ -21,6 +21,36 @@ const PING: Duration = Duration::from_secs(30);
 /// Both ends ping: nothing received for this long means the other end is
 /// gone, even if the network never said so.
 const SILENCE: Duration = Duration::from_secs(75);
+/// Time a device that reconnects has to send one message that decrypts: its
+/// first handshake message alone could be a copy replayed by someone else.
+const PROOF: Duration = Duration::from_secs(20);
+/// Largest WebSocket message accepted. Every frame of the protocol is far
+/// below: nobody gets to make the other end hold more than this per frame.
+pub const FRAME_LIMIT: usize = 128 * 1024;
+/// Largest message, once its frames are put together.
+pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+pub fn limits() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(FRAME_LIMIT)).max_frame_size(Some(FRAME_LIMIT))
+}
+
+/// The other end refused, and said why in an error frame. The reason
+/// travelled in clear text: it is shown, never acted upon.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A reason as it may be shown or logged: short, on one line, plain characters.
+fn reason(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ' | ':' | '.')).take(80).collect()
+}
 
 pub async fn send_frame<S>(ws: &mut WebSocketStream<S>, kind: u8, body: &[u8]) -> Result<()>
 where
@@ -46,7 +76,7 @@ where
             Some(Err(error)) => bail!("connection error: {error}"),
             Some(Ok(Message::Binary(data))) if !data.is_empty() => {
                 if data[0] == FRAME_ERROR {
-                    bail!("{}", String::from_utf8_lossy(&data[1..]));
+                    return Err(Refused(reason(&data[1..])).into());
                 }
                 return Ok((data[0], data[1..].to_vec()));
             }
@@ -86,14 +116,24 @@ pub fn open(transport: &mut snow::TransportState, body: &[u8], pending: &mut Vec
     if length == 0 {
         bail!("empty frame");
     }
+    if pending.len() + length > MAX_MESSAGE {
+        bail!("message too large");
+    }
     pending.extend_from_slice(&plain[1..length]);
     Ok((plain[0] == 1).then(|| std::mem::take(pending)))
 }
 
 /// Runs the channel once the handshake is done: strings go in, strings come
 /// out, each one a JSON message of the protocol. Cancelling `cancel` closes
-/// the connection; the connection closing cancels it.
-pub fn pump<S>(ws: WebSocketStream<S>, transport: snow::TransportState, cancel: CancellationToken) -> (UnboundedSender<String>, UnboundedReceiver<String>)
+/// the connection; the connection closing cancels it. With `proof`, the
+/// other end must send a message that decrypts within a short time, or the
+/// connection is closed; `proof` is told when it has.
+pub fn pump<S>(
+    ws: WebSocketStream<S>,
+    transport: snow::TransportState,
+    cancel: CancellationToken,
+    proof: Option<tokio::sync::oneshot::Sender<()>>,
+) -> (UnboundedSender<String>, UnboundedReceiver<String>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -112,16 +152,23 @@ where
                     let Some(message) = message else { break };
                     let frames = sealer.lock().unwrap().seal_frames(message.as_bytes());
                     let Ok(frames) = frames else { break };
+                    // An end that stops reading must not keep the connection, nor a queue that grows for ever.
                     let mut failed = false;
                     for frame in frames {
-                        failed |= sink.send(Message::Binary(frame.into())).await.is_err();
+                        failed = tokio::select! {
+                            sent = tokio::time::timeout(SILENCE, sink.send(Message::Binary(frame.into()))) => !matches!(sent, Ok(Ok(()))),
+                            _ = stop.cancelled() => true,
+                        };
+                        if failed {
+                            break;
+                        }
                     }
                     if failed {
                         break;
                     }
                 }
                 _ = ping.tick() => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    if !matches!(tokio::time::timeout(PING, sink.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -134,9 +181,13 @@ where
 
     tokio::spawn(async move {
         let mut pending = Vec::new();
+        let mut proof = proof;
+        // A fixed moment, not a pause between messages: pings must not push it back.
+        let prove_by = tokio::time::Instant::now() + PROOF;
         loop {
+            let limit = if proof.is_some() { prove_by } else { tokio::time::Instant::now() + SILENCE };
             let message = tokio::select! {
-                message = tokio::time::timeout(SILENCE, stream.next()) => match message {
+                message = tokio::time::timeout_at(limit, stream.next()) => match message {
                     Ok(message) => message,
                     Err(_) => break,
                 },
@@ -151,6 +202,11 @@ where
                 break;
             }
             let opened = open(&mut transport.lock().unwrap(), &data[1..], &mut pending);
+            if opened.is_ok() {
+                if let Some(proved) = proof.take() {
+                    let _ = proved.send(());
+                }
+            }
             match opened {
                 Ok(Some(message)) => match String::from_utf8(message) {
                     Ok(text) => {

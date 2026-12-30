@@ -138,6 +138,9 @@ def talk(ws, args, state):
     print(f"connected to host {welcome['host']} as device {welcome['device']} ({welcome['name']})")
 
     next_id = 0
+    # Events may arrive before the reply to the request that caused them:
+    # they are kept, in order, for the loop that reads them afterwards.
+    early = []
 
     def request(op, **fields):
         nonlocal next_id
@@ -149,6 +152,10 @@ def talk(ws, args, state):
                 if not message["ok"]:
                     raise SystemExit(f"{op}: {message['error']}")
                 return message.get("data")
+            early.append(message)
+
+    def next_message():
+        return early.pop(0) if early else channel.recv()
 
     status = request("status")
     print(f"service {status['version']}, model {status['model']}, folders {status['folders']}")
@@ -165,7 +172,7 @@ def talk(ws, args, state):
     request("send", session=session, text=args.question, go=True, attachments=attachments)
     streamed = False
     while True:
-        message = channel.recv()
+        message = next_message()
         if message["type"] == "delta":
             streamed = True
             print(message["text"], end="", flush=True)

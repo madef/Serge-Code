@@ -1,6 +1,6 @@
 //! The host side: the port, pairing, the list of accepted devices.
 
-use super::channel::{pump, recv_frame, seal, send_frame, HANDSHAKE};
+use super::channel::{limits, pump, recv_frame, seal, send_frame, HANDSHAKE};
 use super::{fingerprint, format_token, load_devices, new_token, save_devices, token_psk, Device, Identity};
 use super::{CONNECT_PATTERN, FRAME_CONNECT, FRAME_ERROR, FRAME_PAIR, PAIR_PATTERN, PROLOGUE};
 use crate::journal::now_ms;
@@ -15,14 +15,21 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
-/// Wrong tries after which a pairing token is thrown away.
-const MAX_FAILURES: u32 = 5;
+/// Connections that may be in their handshake at the same time. Beyond, new
+/// ones are closed at once: nobody without a key gets to hold more than this.
+const HANDSHAKES: usize = 32;
 
-#[derive(Default)]
 pub struct RemoteState {
     inner: Mutex<Inner>,
     /// One change of the listening address at a time.
     moving: tokio::sync::Mutex<()>,
+    handshakes: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for RemoteState {
+    fn default() -> Self {
+        Self { inner: Mutex::default(), moving: tokio::sync::Mutex::default(), handshakes: Arc::new(tokio::sync::Semaphore::new(HANDSHAKES)) }
+    }
 }
 
 /// What `remote open` may change before opening.
@@ -44,6 +51,9 @@ struct Listener {
 struct Inner {
     /// Set while the port is open.
     listener: Option<Listener>,
+    /// Set while remote access is open, and kept when the port moves.
+    /// Cancelling it ends the handshakes in progress.
+    access: Option<CancellationToken>,
     /// The one pairing token waiting for its device.
     pending: Option<Pending>,
     /// Connections of each connected device, by fingerprint.
@@ -54,15 +64,15 @@ struct Pending {
     psk: [u8; 32],
     expires: Instant,
     name: Option<String>,
-    failures: u32,
 }
 
 pub fn status(service: &Arc<Service>) -> Result<Value> {
     let shared = service.shared();
     let config = shared.config.read().unwrap().remote.clone();
     let identity = Identity::load_or_create(&shared.paths)?;
+    // The list is read and changed under this lock only.
     let inner = service.remote.inner.lock().unwrap();
-    let devices: Vec<Value> = load_devices(&shared.paths)
+    let devices: Vec<Value> = load_devices(&shared.paths)?
         .iter()
         .map(|device| {
             let print = device.fingerprint();
@@ -146,20 +156,25 @@ fn listen_on(service: &Arc<Service>, remote: &crate::config::Remote) -> Result<L
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let stop = CancellationToken::new();
     let stopped = stop.clone();
+    let access = service.remote.inner.lock().unwrap().access.get_or_insert_with(CancellationToken::new).clone();
     let service = service.clone();
     let task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    if let Ok((stream, peer)) = accepted {
-                        let service = service.clone();
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        // No room for one more handshake: the connection is dropped here.
+                        let Ok(room) = service.remote.handshakes.clone().try_acquire_owned() else { continue };
+                        let (service, access) = (service.clone(), access.clone());
                         tokio::spawn(async move {
-                            if let Err(error) = accept(service, stream).await {
+                            if let Err(error) = accept(service, stream, access, room).await {
                                 tracing::info!("remote connection from {peer} refused: {error:#}");
                             }
                         });
                     }
-                }
+                    // Out of file descriptors, most likely: wait instead of spinning.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                },
                 _ = stopped.cancelled() => break,
             }
         }
@@ -225,6 +240,9 @@ pub fn close_listener(service: &Arc<Service>) -> Result<()> {
     if let Some(listener) = inner.listener.take() {
         listener.stop.cancel();
     }
+    if let Some(access) = inner.access.take() {
+        access.cancel();
+    }
     inner.pending = None;
     for (_, connections) in inner.connected.drain() {
         for connection in connections {
@@ -257,30 +275,33 @@ pub async fn pair(service: &Arc<Service>, name: Option<String>) -> Result<Value>
         psk: token_psk(&token),
         expires: Instant::now() + Duration::from_secs(config.token_minutes * 60),
         name,
-        failures: 0,
     });
     Ok(json!({"token": format_token(&token), "minutes": config.token_minutes, "port": config.port, "fingerprint": fingerprint(&identity.public),
               "addresses": addresses(&config), "local_only": local_only(&config)}))
 }
 
-/// Forgets a device and closes its connections. It would have to be paired again.
+/// Forgets a device and closes its connections. It would have to be paired
+/// again. A fingerprint names one device; a name is tried only when no
+/// fingerprint matches.
 pub fn revoke(service: &Arc<Service>, wanted: &str) -> Result<Value> {
     let shared = service.shared();
-    let mut devices = load_devices(&shared.paths);
-    let before = devices.len();
+    // One lock from the read to the cut: a device that connects at the same
+    // moment either came first and is cut here, or comes after and is unknown.
+    let mut inner = service.remote.inner.lock().unwrap();
+    let mut devices = load_devices(&shared.paths)?;
+    let by_print = devices.iter().any(|device| device.fingerprint() == wanted);
     let mut gone = Vec::new();
     devices.retain(|device| {
-        let hit = device.name == wanted || device.fingerprint() == wanted;
+        let hit = if by_print { device.fingerprint() == wanted } else { device.name == wanted };
         if hit {
             gone.push(device.fingerprint());
         }
         !hit
     });
-    if devices.len() == before {
+    if gone.is_empty() {
         bail!("unknown_device: {wanted}");
     }
     save_devices(&shared.paths, &devices)?;
-    let mut inner = service.remote.inner.lock().unwrap();
     for print in &gone {
         for connection in inner.connected.remove(print).unwrap_or_default() {
             connection.cancel();
@@ -299,116 +320,232 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// One incoming connection: handshake, then the usual protocol, encrypted.
-async fn accept(service: Arc<Service>, stream: TcpStream) -> Result<()> {
+/// A device that went through its handshake and was let in.
+struct Admitted {
+    ws: WebSocketStream<TcpStream>,
+    transport: snow::TransportState,
+    print: String,
+    name: String,
+    cancel: CancellationToken,
+    /// Set when the device still has to prove it is not a replay: its key is
+    /// recorded as seen only then.
+    unproven: bool,
+}
+
+/// Why a device is not let in, as told to it.
+type Refusal = &'static str;
+
+/// Lets a connection in, under the lock that also guards the list of devices:
+/// remote access must still be open and the host must have room.
+fn admit(inner: &mut Inner, max: usize, print: &str, cancel: &CancellationToken) -> Result<(), Refusal> {
+    if inner.access.is_none() {
+        return Err("closed");
+    }
+    if !inner.connected.contains_key(print) && inner.connected.len() >= max {
+        return Err("too_many_devices");
+    }
+    inner.connected.entry(print.to_string()).or_default().push(cancel.clone());
+    Ok(())
+}
+
+/// A name nobody else bears on this host: `phone`, then `phone-2`…
+fn unique_name(devices: &[Device], wanted: &str, key: &str) -> String {
+    let taken = |name: &str| devices.iter().any(|d| d.public_key != key && d.name == name);
+    if !taken(wanted) {
+        return wanted.to_string();
+    }
+    (2..).map(|n| format!("{wanted}-{n}")).find(|name| !taken(name)).unwrap_or_else(|| wanted.to_string())
+}
+
+/// The WebSocket handshake. A browser always says which page it comes from:
+/// refusing that header keeps web pages away from the port.
+async fn websocket(stream: TcpStream) -> Result<WebSocketStream<TcpStream>> {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http::StatusCode;
+    let no_browser = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+        if request.headers().contains_key("origin") {
+            let mut refusal = ErrorResponse::new(Some("not for browsers".to_string()));
+            *refusal.status_mut() = StatusCode::FORBIDDEN;
+            return Err(refusal);
+        }
+        Ok(response)
+    };
+    Ok(tokio_tungstenite::accept_hdr_async_with_config(stream, no_browser, Some(limits())).await?)
+}
+
+/// Everything that happens before a device is known: nothing here may wait
+/// on the other end longer than the caller allows.
+async fn handshake(service: &Arc<Service>, stream: TcpStream) -> Result<Admitted> {
     let paths = service.shared().paths.clone();
-    let mut ws = tokio::time::timeout(HANDSHAKE, tokio_tungstenite::accept_async(stream)).await.map_err(|_| anyhow!("no WebSocket handshake"))??;
+    let max = service.shared().config.read().unwrap().remote.max_devices;
+    let mut ws = websocket(stream).await?;
     let identity = Identity::load_or_create(&paths)?;
     let (kind, first) = recv_frame(&mut ws).await?;
     let mut buffer = vec![0u8; 65_535];
+    let cancel = CancellationToken::new();
 
-    let (transport, print, name) = match kind {
+    match kind {
         FRAME_PAIR => {
             let waiting = {
                 let mut inner = service.remote.inner.lock().unwrap();
                 if inner.pending.as_ref().map(|p| p.expires <= Instant::now()).unwrap_or(false) {
                     inner.pending = None;
                 }
-                inner.pending.as_ref().map(|p| (p.psk, p.name.clone()))
+                inner.pending.as_ref().map(|p| p.psk)
             };
-            let Some((psk, hint)) = waiting else {
+            let Some(psk) = waiting else {
                 return Err(refuse(&mut ws, "no_pairing_in_progress").await);
             };
-            let mut handshake = snow::Builder::new(PAIR_PATTERN.parse()?).local_private_key(&identity.private)?.psk(3, &psk)?.prologue(PROLOGUE)?.build_responder()?;
+            let mut noise = snow::Builder::new(PAIR_PATTERN.parse()?).local_private_key(&identity.private)?.psk(3, &psk)?.prologue(PROLOGUE)?.build_responder()?;
             let exchange = async {
-                handshake.read_message(&first, &mut buffer)?;
-                let length = handshake.write_message(&[], &mut buffer)?;
+                noise.read_message(&first, &mut buffer)?;
+                let length = noise.write_message(&[], &mut buffer)?;
                 send_frame(&mut ws, FRAME_PAIR, &buffer[..length]).await?;
                 let (kind, third) = recv_frame(&mut ws).await?;
                 anyhow::ensure!(kind == FRAME_PAIR, "unexpected frame");
                 // Only a device that holds the token can produce this message.
-                let length = handshake.read_message(&third, &mut buffer)?;
+                let length = noise.read_message(&third, &mut buffer)?;
                 Ok::<Vec<u8>, anyhow::Error>(buffer[..length].to_vec())
             }
             .await;
-            let payload = match exchange {
-                Ok(payload) => payload,
-                Err(_) => {
-                    {
-                        let mut inner = service.remote.inner.lock().unwrap();
-                        if let Some(pending) = inner.pending.as_mut() {
-                            pending.failures += 1;
-                            if pending.failures >= MAX_FAILURES {
-                                inner.pending = None;
-                            }
-                        }
-                    }
-                    return Err(refuse(&mut ws, "pairing_refused").await);
-                }
+            let Ok(payload) = exchange else {
+                return Err(refuse(&mut ws, "pairing_refused").await);
             };
-            let key = handshake.get_remote_static().context("no device key")?.to_vec();
-            // The token has served: it cannot pair a second device.
-            service.remote.inner.lock().unwrap().pending = None;
+            let key = noise.get_remote_static().context("no device key")?.to_vec();
             let print = fingerprint(&key);
             let asked: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
-            let name: String = asked["name"].as_str().map(str::to_string).or(hint).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("device-{}", &print[..4]));
-            let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
-            let mut devices = load_devices(&paths);
-            devices.retain(|d| d.fingerprint() != print);
-            devices.push(Device { name: name.clone(), public_key: b64(&key), paired_at: now_ms(), last_seen: now_ms() });
-            save_devices(&paths, &devices)?;
-            (handshake.into_transport_mode()?, print, name)
+            // The token is checked again now, and spent in the same breath: it
+            // may have served another device, expired or been replaced while
+            // this handshake was under way.
+            let admitted = {
+                let mut inner = service.remote.inner.lock().unwrap();
+                let still_good = inner.pending.as_ref().map(|p| p.psk == psk && p.expires > Instant::now()).unwrap_or(false);
+                if !still_good {
+                    Err("pairing_refused")
+                } else {
+                    // A full host refuses before the token is spent: it can serve once there is room.
+                    admit(&mut inner, max, &print, &cancel).and_then(|()| {
+                        let hint = inner.pending.take().and_then(|p| p.name);
+                        let recorded = (|| -> Result<String> {
+                            let mut devices = load_devices(&paths)?;
+                            // The name given on the host wins over the one the device asks for.
+                            let name = hint.or_else(|| asked["name"].as_str().map(str::to_string)).unwrap_or_default();
+                            let name: String = name.chars().filter(|c| !c.is_control()).take(40).collect();
+                            let name = if name.trim().is_empty() { format!("device-{}", &print[..4]) } else { name.trim().to_string() };
+                            let name = unique_name(&devices, &name, &b64(&key));
+                            devices.retain(|d| d.public_key != b64(&key));
+                            devices.push(Device { name: name.clone(), public_key: b64(&key), paired_at: now_ms(), last_seen: now_ms() });
+                            save_devices(&paths, &devices)?;
+                            Ok(name)
+                        })();
+                        recorded.map_err(|error| {
+                            tracing::error!("a paired device could not be recorded: {error:#}");
+                            forget(&mut inner, &print, &cancel);
+                            "host_error"
+                        })
+                    })
+                }
+            };
+            match admitted {
+                Ok(name) => Ok(Admitted { ws, transport: noise.into_transport_mode()?, print, name, cancel, unproven: false }),
+                Err(reason) => Err(refuse(&mut ws, reason).await),
+            }
         }
         FRAME_CONNECT => {
-            let mut handshake = snow::Builder::new(CONNECT_PATTERN.parse()?).local_private_key(&identity.private)?.prologue(PROLOGUE)?.build_responder()?;
-            if handshake.read_message(&first, &mut buffer).is_err() {
+            let mut noise = snow::Builder::new(CONNECT_PATTERN.parse()?).local_private_key(&identity.private)?.prologue(PROLOGUE)?.build_responder()?;
+            if noise.read_message(&first, &mut buffer).is_err() {
                 return Err(refuse(&mut ws, "bad_handshake").await);
             }
-            let key = handshake.get_remote_static().context("no device key")?.to_vec();
+            let key = noise.get_remote_static().context("no device key")?.to_vec();
             let print = fingerprint(&key);
-            let mut devices = load_devices(&paths);
-            let Some(device) = devices.iter_mut().find(|d| d.fingerprint() == print) else {
-                return Err(refuse(&mut ws, "unknown_device").await);
+            // Known by its whole key, and let in under the same lock as a
+            // revocation: one of the two comes first, never in between.
+            let admitted = {
+                let mut inner = service.remote.inner.lock().unwrap();
+                match load_devices(&paths) {
+                    Err(error) => {
+                        tracing::error!("the list of devices cannot be read: {error:#}");
+                        Err("host_error")
+                    }
+                    Ok(devices) => match devices.iter().find(|d| d.public_key == b64(&key)) {
+                        None => Err("unknown_device"),
+                        Some(device) => admit(&mut inner, max, &print, &cancel).map(|()| device.name.clone()),
+                    },
+                }
             };
-            device.last_seen = now_ms();
-            let name = device.name.clone();
-            save_devices(&paths, &devices)?;
-            let length = handshake.write_message(&[], &mut buffer)?;
-            send_frame(&mut ws, FRAME_CONNECT, &buffer[..length]).await?;
-            (handshake.into_transport_mode()?, print, name)
+            let name = match admitted {
+                Ok(name) => name,
+                Err(reason) => return Err(refuse(&mut ws, reason).await),
+            };
+            let length = noise.write_message(&[], &mut buffer)?;
+            if let Err(error) = send_frame(&mut ws, FRAME_CONNECT, &buffer[..length]).await {
+                forget(&mut service.remote.inner.lock().unwrap(), &print, &cancel);
+                return Err(error);
+            }
+            Ok(Admitted { ws, transport: noise.into_transport_mode()?, print, name, cancel, unproven: true })
         }
-        _ => return Err(refuse(&mut ws, "bad_frame").await),
-    };
+        _ => Err(refuse(&mut ws, "bad_frame").await),
+    }
+}
 
-    let cancel = CancellationToken::new();
-    let full = {
-        let max = service.shared().config.read().unwrap().remote.max_devices;
-        let mut inner = service.remote.inner.lock().unwrap();
-        let full = !inner.connected.contains_key(&print) && inner.connected.len() >= max;
-        if !full {
-            inner.connected.entry(print.clone()).or_default().push(cancel.clone());
-        }
-        full
-    };
-    if full {
-        return Err(refuse(&mut ws, "too_many_devices").await);
-    }
-    // The first encrypted message tells the device it is in, and who it is here.
-    let mut transport = transport;
-    let welcome = json!({"type": "welcome", "version": crate::VERSION, "device": print, "name": name, "host": fingerprint(&identity.public)});
-    for frame in seal(&mut transport, welcome.to_string().as_bytes())? {
-        use futures_util::SinkExt;
-        ws.send(tokio_tungstenite::tungstenite::Message::Binary(frame.into())).await?;
-    }
-    let (out, incoming) = pump(ws, transport, cancel.clone());
-    service.clone().serve_peer(incoming, out, Origin::Remote { device: print.clone() }).await;
+/// Takes a connection out of the list of the connected ones.
+fn forget(inner: &mut Inner, print: &str, cancel: &CancellationToken) {
     cancel.cancel();
-    let mut inner = service.remote.inner.lock().unwrap();
-    if let Some(connections) = inner.connected.get_mut(&print) {
+    if let Some(connections) = inner.connected.get_mut(print) {
         connections.retain(|c| !c.is_cancelled());
         if connections.is_empty() {
-            inner.connected.remove(&print);
+            inner.connected.remove(print);
         }
     }
-    Ok(())
+}
+
+/// One incoming connection: handshake, then the usual protocol, encrypted.
+async fn accept(service: Arc<Service>, stream: TcpStream, access: CancellationToken, room: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
+    // One limit for the whole handshake, whatever the other end sends to
+    // gain time; closing remote access ends it too.
+    let admitted = tokio::select! {
+        done = tokio::time::timeout(HANDSHAKE, handshake(&service, stream)) => done.map_err(|_| anyhow!("no handshake in time"))?,
+        _ = access.cancelled() => bail!("remote access was closed"),
+    };
+    drop(room);
+    let Admitted { mut ws, mut transport, print, name, cancel, unproven } = admitted?;
+    let served = async {
+        // The first encrypted message tells the device it is in, and who it is here.
+        let identity = Identity::load_or_create(&service.shared().paths)?;
+        let welcome = json!({"type": "welcome", "version": crate::VERSION, "device": print, "name": name, "host": fingerprint(&identity.public)});
+        for frame in seal(&mut transport, welcome.to_string().as_bytes())? {
+            use futures_util::SinkExt;
+            tokio::time::timeout(HANDSHAKE, ws.send(tokio_tungstenite::tungstenite::Message::Binary(frame.into()))).await.map_err(|_| anyhow!("the device stopped reading"))??;
+        }
+        let proof = unproven.then(|| {
+            let (proved, on_proof) = tokio::sync::oneshot::channel();
+            let (service, print) = (service.clone(), print.clone());
+            tokio::spawn(async move {
+                if on_proof.await.is_ok() {
+                    seen(&service, &print);
+                }
+            });
+            proved
+        });
+        let (out, incoming) = pump(ws, transport, cancel.clone(), proof);
+        service.clone().serve_peer(incoming, out, Origin::Remote { device: print.clone() }, cancel.clone()).await;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    forget(&mut service.remote.inner.lock().unwrap(), &print, &cancel);
+    served
+}
+
+/// Records that a device was really there: it sent a message only the holder
+/// of its key could have written.
+fn seen(service: &Arc<Service>, print: &str) {
+    let paths = service.shared().paths.clone();
+    let _inner = service.remote.inner.lock().unwrap();
+    let Ok(mut devices) = load_devices(&paths) else { return };
+    if let Some(device) = devices.iter_mut().find(|d| d.fingerprint() == print) {
+        device.last_seen = now_ms();
+        if let Err(error) = save_devices(&paths, &devices) {
+            tracing::warn!("the last visit of a device could not be recorded: {error:#}");
+        }
+    }
 }

@@ -139,15 +139,25 @@ impl Service {
                 }
             }
         });
-        self.serve_peer(incoming, out, Origin::Local).await;
+        self.serve_peer(incoming, out, Origin::Local, CancellationToken::new()).await;
         let _ = writer.await;
     }
 
     /// Answers one screen, whatever carries its messages: the local socket or
     /// the encrypted remote channel. Each incoming string is one request.
-    pub(crate) async fn serve_peer(self: Arc<Self>, mut incoming: mpsc::UnboundedReceiver<String>, out: UnboundedSender<String>, origin: Origin) {
+    /// `gone` is cancelled when the screen is no longer welcome (a revoked
+    /// device, remote access closed): what it had queued is then dropped.
+    pub(crate) async fn serve_peer(self: Arc<Self>, mut incoming: mpsc::UnboundedReceiver<String>, out: UnboundedSender<String>, origin: Origin, gone: CancellationToken) {
         let mut follows: HashMap<String, JoinHandle<()>> = HashMap::new();
-        while let Some(line) = incoming.recv().await {
+        loop {
+            let line = tokio::select! {
+                biased;
+                _ = gone.cancelled() => break,
+                line = incoming.recv() => match line {
+                    Some(line) => line,
+                    None => break,
+                },
+            };
             if line.trim().is_empty() {
                 continue;
             }

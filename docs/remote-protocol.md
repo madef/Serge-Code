@@ -92,6 +92,11 @@ WebSocket message whose first byte is the frame type:
 Both ends send a WebSocket ping every 30 seconds so that tunnels keep the
 connection open. Text messages are ignored.
 
+The host refuses a WebSocket request that carries an `Origin` header (HTTP
+403): browsers always send one, and a web page must not be able to reach the
+port. A client that is not a browser sends none. A WebSocket message larger
+than 128 KiB closes the connection: every frame of the protocol is far below.
+
 ### Pairing (first contact)
 
 ```
@@ -126,6 +131,11 @@ device                                              host
   the device must stop and tell its user, never fall back to pairing by itself.
 - The host learns the device's key from message 1 and looks it up. An unknown
   or revoked key gets the error `unknown_device`.
+- **Send a first request within 20 seconds of the welcome** (`status` is
+  enough). Message 1 alone could be a copy that someone recorded and sent
+  again: until the device has sent one message that decrypts, the host treats
+  the connection as unproven, does not record the visit, and closes it after
+  20 seconds.
 
 ### Data frames
 
@@ -141,7 +151,8 @@ A sender cuts a message into chunks of at most 60 000 bytes; a Noise message
 cannot exceed 65 535 bytes, tag included. A receiver appends the `bytes` of
 each frame until `last` is 1. A message never interleaves with another in the
 same direction. A frame that does not decrypt means the channel is broken:
-close it.
+close it. A message is 64 MiB at most once its frames are put together; a
+longer one closes the connection.
 
 ### The welcome
 
@@ -160,11 +171,22 @@ requests and the host sends replies and events, as described in part 2.
 | Reason | Meaning |
 | --- | --- |
 | `no_pairing_in_progress` | No token is waiting on the host (never asked, expired, or already used) |
-| `pairing_refused` | The pairing handshake failed: wrong token |
+| `pairing_refused` | The pairing handshake failed: wrong token, or a token that expired, was replaced or served another device while this handshake was under way |
 | `unknown_device` | The device's key is not in the host's list (never paired, or revoked) |
-| `too_many_devices` | The host already has `[remote] max_devices` different devices connected |
+| `too_many_devices` | The host already has `[remote] max_devices` different devices connected. During a pairing, nothing was recorded and the token was not spent: it serves again once there is room |
+| `closed` | Remote access was closed on the host while the device was connecting |
+| `host_error` | The host could not read or write its list of devices; its log says why |
 | `bad_handshake` | The connect handshake could not be read (wrong host key, wrong prologue) |
 | `bad_frame` | The first frame was neither pair nor connect |
+
+The reason is a short identifier sent in clear text, before any encryption:
+anyone in between can forge one. Show it, never act on it: in particular, an
+error must never make a client start a pairing by itself.
+
+The whole handshake, WebSocket upgrade included, must end within 20 seconds:
+after that the host closes the connection, whatever was sent in the meantime.
+The host also handles a limited number of handshakes at the same time (32);
+beyond, new connections are closed at once and the client retries.
 
 ### Limits and lifetime
 
@@ -172,7 +194,11 @@ requests and the host sends replies and events, as described in part 2.
   device may open several connections (several tabs), and one connection may
   follow several sessions.
 - A paired device stays paired until the host's user revokes it. Revoking
-  closes its connections at once and makes its key useless.
+  closes its connections at once, drops the requests it had sent that were
+  not started yet, and makes its key useless.
+- The name of a device is the one given on the host with the token
+  (`remote_pair` `name`), or else the one the device asks for; a name already
+  borne by another device gets a suffix (`phone-2`).
 - When a connection drops, reconnect and `attach` again with the last `seq`
   you saw: the host sends only what you missed. A client should do this by
   itself, retrying with growing pauses: the host may be restarting, and its
@@ -202,6 +228,18 @@ after pairing.
   even by an intermediary that records the handshake and tries offline.
 - Session keys are new at every connection (forward secrecy: recording today's
   traffic and stealing a long-term key later does not open it).
+- A token pairs one device: it is checked when the handshake ends and spent in
+  the same step, so a handshake started earlier and kept waiting cannot use a
+  token that has served, expired or been replaced.
+- A device is recognised by its whole public key. The fingerprint (64 bits)
+  is for people to compare and to name a device, never to let one in.
+- **A paired device has the power of the host's user.** It asks models to run
+  commands on the host, with that user's rights: it can therefore read what
+  that user can read, the configuration of Serge Code included. The requests
+  that are refused to remote clients (`remote_*`, `provider_add`, `shutdown`)
+  keep an honest client in its lane; they are not a wall against a device
+  that is hostile. Pair only devices you would let type in your terminal,
+  and revoke one that is lost.
 - The design has not been reviewed by an outside cryptographer yet.
 - Not covered: hiding traffic sizes and timing, denial of service, and
   post-quantum attackers.

@@ -485,7 +485,7 @@ impl Console {
                         }
                         self.swap = Some((connected.client, connected.events, connected.host, address.to_string()));
                     }
-                    Err(error) if error.to_string().starts_with("pairing_needed") => self.say(Msg::PairingNeeded),
+                    Err(error) if error.downcast_ref::<serge_code_core::remote::client::PairingNeeded>().is_some() => self.say(Msg::PairingNeeded),
                     Err(error) => return Err(error),
                 }
             }
@@ -760,7 +760,7 @@ pub async fn run_remote(paths: Paths, address: String, token: Option<String>, na
     let name = name.unwrap_or_else(host_name);
     let lang = Lang::detect(None);
     let connected = match serge_code_core::remote::client::connect(&paths, &address, token.as_deref(), &name).await {
-        Err(error) if error.to_string().starts_with("pairing_needed") => {
+        Err(error) if error.downcast_ref::<serge_code_core::remote::client::PairingNeeded>().is_some() => {
             eprint!("{}", t(lang, Msg::AskToken));
             let mut typed = String::new();
             std::io::stdin().read_line(&mut typed)?;

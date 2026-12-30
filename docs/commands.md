@@ -27,9 +27,9 @@ In brackets: optional. In capitals: a value to give.
 | `serge-code provider list` | | Lists the providers and says whether each has its key |
 | `serge-code provider remove NAME` | | Removes a provider |
 | `serge-code remote` | | State of remote access: port, fingerprint of this host, paired devices |
-| `serge-code remote open` | | Opens the remote access port |
+| `serge-code remote open` | `[--bind IP]` `[--port N]` `[--address ADDRESS]` | Opens the remote access port. `--bind`: the IP address to listen on, `127.0.0.1` by default (this machine only), `0.0.0.0` for all its networks. `--port`: 4780 by default. `--address`: the address to give devices when a tunnel or a proxy stands in front, for example `wss://code.example.org`; `""` forgets it. All three are remembered, and the port can be moved without dropping connected devices |
 | `serge-code remote close` | | Closes the port and every remote connection |
-| `serge-code remote pair [NAME]` | | Opens the port if needed and shows a pairing token, valid 10 minutes, for one device. `NAME`: a name given to the device in advance |
+| `serge-code remote pair [NAME]` | | Opens the port if needed and shows a pairing token, valid 10 minutes, for one device, with the address to type on the device and the fingerprint of this host. `NAME`: a name given to the device in advance |
 | `serge-code remote revoke DEVICE` | | Forgets a device, by name or fingerprint, and closes its connections |
 | `serge-code connect ADDRESS` | `[--token TOKEN]` `[--name NAME]` `[--plan]` | Opens the console on a remote Serge Code. `ADDRESS`: `host:port`, or the `https://` address of a tunnel. `--token`: the token, the first time only. `--name`: the name of this device on the host (default: the machine's name) |
 | `serge-code --version` | | Version of the program |
@@ -109,7 +109,8 @@ then the project, then the general configuration.
 | Command | Argument | What it does |
 | --- | --- | --- |
 | `/remote` | | State of remote access |
-| `/remote open` or `/remote close` | | Opens or closes the port |
+| `/remote open [--bind IP] [--port N] [--address ADDRESS]` | as `serge-code remote open` | Opens the port, or moves it |
+| `/remote close` | | Closes the port |
 | `/remote pair [NAME]` | a name given to the device in advance, optional | Shows a pairing token |
 | `/remote revoke NAME` | name or fingerprint of the device | Forgets a device |
 | `/connect ADDRESS [TOKEN]` | address of the host; the token the first time | Attaches this screen to a remote Serge Code |
@@ -142,3 +143,39 @@ then the project, then the general configuration.
 Settings are in `~/.config/serge-code/config.toml`, and what a project
 declares in `.serge-code/project.toml` at its root. Both are described in the
 [README](../README.md#configuration).
+
+## Opening remote access, step by step
+
+By default the port listens on the machine itself only: nothing is exposed
+until you ask. There are two ways to make it reachable.
+
+**On the same network** (or a private one such as a VPN):
+
+```
+serge-code remote open --bind 0.0.0.0
+serge-code remote pair phone
+```
+
+The second command shows the token and the addresses of the machine
+(`192.168.1.27:4780`, for example): that is what is typed on the device.
+
+**From the Internet, through a tunnel or a proxy** (Cloudflare Tunnel, nginx,
+Caddy…): point a public name at the Serge Code port, over HTTP, with
+WebSocket allowed, then record that name:
+
+```
+serge-code remote open --bind 0.0.0.0 --address wss://code.example.org
+serge-code remote pair phone
+```
+
+`--bind 127.0.0.1` is enough when the tunnel runs on the machine itself,
+outside a container. Serge Code does not configure the tunnel and depends on
+none: it encrypts the conversation end to end by itself, the tunnel carries
+unreadable bytes only. Do not put a login page in front of that name: a
+client that is not a browser cannot pass it, and the protection is already
+there (only paired devices and the holder of a valid token are listened to).
+
+Then: `serge-code remote` lists the devices and shows who is connected,
+`serge-code remote revoke NAME` forgets one, `serge-code remote close` closes
+everything. A device remembers a host by its address: when the address
+changes, it pairs again with a new token.

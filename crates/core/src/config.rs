@@ -156,11 +156,14 @@ pub struct Remote {
     pub token_minutes: u64,
     /// Whether the port is open; set by `remote open` and `remote close`.
     pub open: bool,
+    /// The address devices are told to use, when it is not the listening one
+    /// (a tunnel or a proxy in front of the port). Only shown, never used.
+    pub address: Option<String>,
 }
 
 impl Default for Remote {
     fn default() -> Self {
-        Self { port: 4780, bind: "127.0.0.1".into(), max_devices: 3, token_minutes: 10, open: false }
+        Self { port: 4780, bind: "127.0.0.1".into(), max_devices: 3, token_minutes: 10, open: false, address: None }
     }
 }
 

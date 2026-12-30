@@ -21,12 +21,29 @@ const MAX_FAILURES: u32 = 5;
 #[derive(Default)]
 pub struct RemoteState {
     inner: Mutex<Inner>,
+    /// One change of the listening address at a time.
+    moving: tokio::sync::Mutex<()>,
+}
+
+/// What `remote open` may change before opening.
+#[derive(Default)]
+pub struct Listen {
+    pub bind: Option<String>,
+    pub port: Option<u16>,
+    pub address: Option<String>,
+}
+
+/// The port while it is open: cancelling the token closes it, and the task
+/// ends once the socket is released.
+struct Listener {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Default)]
 struct Inner {
-    /// Set while the port is open; cancelling it closes the port.
-    listener: Option<CancellationToken>,
+    /// Set while the port is open.
+    listener: Option<Listener>,
     /// The one pairing token waiting for its device.
     pending: Option<Pending>,
     /// Connections of each connected device, by fingerprint.
@@ -57,6 +74,8 @@ pub fn status(service: &Arc<Service>) -> Result<Value> {
         "open": inner.listener.is_some(),
         "port": config.port,
         "bind": config.bind,
+        "addresses": addresses(&config),
+        "local_only": local_only(&config),
         "max_devices": config.max_devices,
         "fingerprint": fingerprint(&identity.public),
         "pairing": inner.pending.as_ref().map(|p| p.expires > Instant::now()).unwrap_or(false),
@@ -64,54 +83,147 @@ pub fn status(service: &Arc<Service>) -> Result<Value> {
     }))
 }
 
-/// Opens the port. `persist` records it in the configuration, so that the
-/// port opens again when the service restarts.
-pub fn open(service: &Arc<Service>, persist: bool) -> Result<Value> {
+/// Opens the port, at another address when `listen` says so. `persist`
+/// records the result in the configuration, so that the port opens again, at
+/// the same place, when the service restarts. Moving the port leaves the
+/// connected devices connected.
+pub async fn open(service: &Arc<Service>, persist: bool, listen: Listen) -> Result<Value> {
+    let _one_at_a_time = service.remote.moving.lock().await;
     let shared = service.shared();
-    let config = shared.config.read().unwrap().remote.clone();
-    let mut inner = service.remote.inner.lock().unwrap();
-    if inner.listener.is_none() {
-        let address = format!("{}:{}", config.bind, config.port);
-        let listener = std::net::TcpListener::bind(&address).with_context(|| format!("cannot listen on {address}"))?;
-        listener.set_nonblocking(true)?;
-        let listener = tokio::net::TcpListener::from_std(listener)?;
-        let stop = CancellationToken::new();
-        inner.listener = Some(stop.clone());
-        let service = service.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        if let Ok((stream, peer)) = accepted {
-                            let service = service.clone();
-                            tokio::spawn(async move {
-                                if let Err(error) = accept(service, stream).await {
-                                    tracing::info!("remote connection from {peer} refused: {error:#}");
-                                }
-                            });
-                        }
-                    }
-                    _ = stop.cancelled() => break,
-                }
-            }
-        });
+    let current = shared.config.read().unwrap().remote.clone();
+    let mut wanted = current.clone();
+    if let Some(bind) = listen.bind {
+        wanted.bind = bind.trim().to_string();
     }
-    drop(inner);
+    if let Some(port) = listen.port {
+        wanted.port = port;
+    }
+    if let Some(address) = listen.address {
+        let address = address.trim().to_string();
+        wanted.address = (!address.is_empty()).then_some(address);
+    }
+    let moved = wanted.bind != current.bind || wanted.port != current.port;
+    // The former socket is released first: the new address may overlap it.
+    let former = if moved { service.remote.inner.lock().unwrap().listener.take() } else { None };
+    let was_open = former.is_some();
+    if let Some(former) = former {
+        former.stop.cancel();
+        let _ = former.task.await;
+    }
+    if service.remote.inner.lock().unwrap().listener.is_none() {
+        match listen_on(service, &wanted) {
+            Ok(listener) => service.remote.inner.lock().unwrap().listener = Some(listener),
+            Err(error) => {
+                // The address that worked comes back when the new one cannot be used.
+                if was_open {
+                    if let Ok(listener) = listen_on(service, &current) {
+                        service.remote.inner.lock().unwrap().listener = Some(listener);
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
     if persist {
         let mut config = shared.config.write().unwrap();
-        if !config.remote.open {
+        let changed = moved || wanted.address != current.address || !config.remote.open;
+        if changed {
+            config.remote.bind = wanted.bind.clone();
+            config.remote.port = wanted.port;
+            config.remote.address = wanted.address.clone();
             config.remote.open = true;
             config.save(&shared.paths)?;
         }
     }
-    Ok(json!({"open": true, "port": config.port, "bind": config.bind}))
+    Ok(json!({"open": true, "port": wanted.port, "bind": wanted.bind, "addresses": addresses(&wanted), "local_only": local_only(&wanted)}))
+}
+
+fn listen_on(service: &Arc<Service>, remote: &crate::config::Remote) -> Result<Listener> {
+    let ip: std::net::IpAddr = remote.bind.parse().with_context(|| format!("not an IP address to listen on: {}", remote.bind))?;
+    let address = std::net::SocketAddr::new(ip, remote.port);
+    let listener = std::net::TcpListener::bind(address).with_context(|| format!("cannot listen on {address}"))?;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    let service = service.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    if let Ok((stream, peer)) = accepted {
+                        let service = service.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = accept(service, stream).await {
+                                tracing::info!("remote connection from {peer} refused: {error:#}");
+                            }
+                        });
+                    }
+                }
+                _ = stopped.cancelled() => break,
+            }
+        }
+    });
+    Ok(Listener { stop, task })
+}
+
+/// Whether only this machine can reach the port.
+fn local_only(remote: &crate::config::Remote) -> bool {
+    remote.address.is_none() && remote.bind.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+/// The addresses a device can be given to reach this host: the recorded
+/// public one first, then the ones the port really listens on.
+fn addresses(remote: &crate::config::Remote) -> Vec<String> {
+    let mut list: Vec<String> = remote.address.iter().cloned().collect();
+    match remote.bind.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => {
+            list.extend(interface_addresses().into_iter().map(|ip| format!("{ip}:{}", remote.port)));
+        }
+        Ok(std::net::IpAddr::V6(ip)) => list.push(format!("[{ip}]:{}", remote.port)),
+        _ => list.push(format!("{}:{}", remote.bind, remote.port)),
+    }
+    list
+}
+
+/// The IPv4 addresses of this machine on its real networks: no loopback, no
+/// container bridge.
+fn interface_addresses() -> Vec<std::net::Ipv4Addr> {
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs hands out a linked list that is only read here, entry
+    // by entry, and given back with freeifaddrs before returning.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return found;
+        }
+        let mut cursor = list;
+        while !cursor.is_null() {
+            let entry = &*cursor;
+            cursor = entry.ifa_next;
+            if entry.ifa_addr.is_null() || i32::from((*entry.ifa_addr).sa_family) != libc::AF_INET {
+                continue;
+            }
+            let up = entry.ifa_flags & libc::IFF_UP as u32 != 0;
+            let loopback = entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0;
+            let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy();
+            let bridge = ["docker", "br-", "veth", "virbr"].iter().any(|prefix| name.starts_with(prefix));
+            if !up || loopback || bridge {
+                continue;
+            }
+            let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
+            found.push(std::net::Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
+        }
+        libc::freeifaddrs(list);
+    }
+    found
 }
 
 /// Closes the port and every remote connection, without touching the configuration.
 pub fn close_listener(service: &Arc<Service>) -> Result<()> {
     let mut inner = service.remote.inner.lock().unwrap();
     if let Some(listener) = inner.listener.take() {
-        listener.cancel();
+        listener.stop.cancel();
     }
     inner.pending = None;
     for (_, connections) in inner.connected.drain() {
@@ -135,8 +247,8 @@ pub fn close(service: &Arc<Service>) -> Result<Value> {
 
 /// Issues a pairing token: valid a few minutes, for one device, once. A new
 /// token replaces the one that was waiting.
-pub fn pair(service: &Arc<Service>, name: Option<String>) -> Result<Value> {
-    open(service, true)?;
+pub async fn pair(service: &Arc<Service>, name: Option<String>) -> Result<Value> {
+    open(service, true, Listen::default()).await?;
     let shared = service.shared();
     let config = shared.config.read().unwrap().remote.clone();
     let token = new_token()?;
@@ -147,7 +259,8 @@ pub fn pair(service: &Arc<Service>, name: Option<String>) -> Result<Value> {
         name,
         failures: 0,
     });
-    Ok(json!({"token": format_token(&token), "minutes": config.token_minutes, "port": config.port, "fingerprint": fingerprint(&identity.public)}))
+    Ok(json!({"token": format_token(&token), "minutes": config.token_minutes, "port": config.port, "fingerprint": fingerprint(&identity.public),
+              "addresses": addresses(&config), "local_only": local_only(&config)}))
 }
 
 /// Forgets a device and closes its connections. It would have to be paired again.

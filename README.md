@@ -150,8 +150,10 @@ send = "queue"                  # "direct": Enter starts the work; "queue": /go 
 
 [remote]
 port = 4780
-bind = "127.0.0.1"              # for a tunnel on the same machine; "0.0.0.0" opens it to the network
+bind = "127.0.0.1"              # this machine only; "0.0.0.0" opens it to its networks
+address = "wss://code.example.org"   # optional: what devices are told to use when a tunnel stands in front
 max_devices = 3                 # different devices connected at the same time
+# bind, port and address are also set by: serge-code remote open --bind … --port … --address …
 
 [site]
 port = 4781                     # the follow-up site, plain HTTP

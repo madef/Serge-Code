@@ -112,6 +112,7 @@ pub fn remote_lines(lang: Lang, status: &serde_json::Value) -> Vec<String> {
     let mut lines = Vec::new();
     if status["open"].as_bool().unwrap_or(false) {
         lines.push(format!("{} {}:{}", t(lang, Msg::RemoteOpen), status["bind"].as_str().unwrap_or(""), status["port"]));
+        lines.extend(address_lines(lang, status));
     } else {
         lines.push(t(lang, Msg::RemoteClosed).to_string());
     }
@@ -170,11 +171,21 @@ pub fn model_line(lang: Lang, index: usize, model: &serde_json::Value, kept: &[&
 }
 
 pub fn token_lines(lang: Lang, reply: &serde_json::Value) -> Vec<String> {
-    vec![
-        format!("{} {}", t(lang, Msg::RemoteToken), reply["minutes"]),
-        format!("  {}", reply["token"].as_str().unwrap_or("")),
-        t(lang, Msg::RemoteTokenHow).to_string(),
-    ]
+    let mut lines = vec![format!("{} {}", t(lang, Msg::RemoteToken), reply["minutes"]), format!("  {}", reply["token"].as_str().unwrap_or(""))];
+    lines.extend(address_lines(lang, reply));
+    lines.push(format!("{} {}", t(lang, Msg::RemoteCompare), reply["fingerprint"].as_str().unwrap_or("")));
+    lines.push(t(lang, Msg::RemoteTokenHow).to_string());
+    lines
+}
+
+/// Where a device must be pointed, or why no other machine can come yet.
+fn address_lines(lang: Lang, reply: &serde_json::Value) -> Vec<String> {
+    if reply["local_only"].as_bool().unwrap_or(false) {
+        return vec![t(lang, Msg::RemoteLocalOnly).to_string(), format!("  {}", t(lang, Msg::RemoteLocalOnlyHow))];
+    }
+    let mut lines = vec![t(lang, Msg::RemoteAddresses).to_string()];
+    lines.extend(reply["addresses"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).map(|a| format!("  {a}")));
+    lines
 }
 
 impl Console {
@@ -414,7 +425,20 @@ impl Console {
             "remote" => {
                 let reply = match (argument, parts.next()) {
                     (None, _) | (Some("status"), _) => None,
-                    (Some("open"), _) => Some(self.client.request(RequestBody::RemoteOpen).await?),
+                    (Some("open"), first) => {
+                        // /remote open [--bind IP] [--port N] [--address ADDRESS]
+                        let words: Vec<&str> = first.into_iter().chain(parts.by_ref()).collect();
+                        let option = |name: &str| words.iter().position(|w| *w == name).and_then(|at| words.get(at + 1)).map(|v| v.to_string());
+                        let port = match option("--port").map(|p| p.parse::<u16>()) {
+                            Some(Ok(port)) => Some(port),
+                            Some(Err(_)) => {
+                                self.say(Msg::RemoteUsage);
+                                return Ok(false);
+                            }
+                            None => None,
+                        };
+                        Some(self.client.request(RequestBody::RemoteOpen { bind: option("--bind"), port, address: option("--address") }).await?)
+                    }
                     (Some("close"), _) => Some(self.client.request(RequestBody::RemoteClose).await?),
                     (Some("pair"), name) => {
                         let reply = self.client.request(RequestBody::RemotePair { name: name.map(str::to_string) }).await?;

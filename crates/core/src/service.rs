@@ -99,7 +99,7 @@ impl Service {
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
         crate::site::start(&self);
         if self.shared.config.read().unwrap().remote.open {
-            if let Err(error) = crate::remote::host::open(&self, false) {
+            if let Err(error) = crate::remote::host::open(&self, false, Default::default()).await {
                 tracing::error!("remote access could not be opened: {error:#}");
             }
         }
@@ -198,7 +198,7 @@ impl Service {
         let local_only = matches!(
             body,
             RequestBody::Shutdown
-                | RequestBody::RemoteOpen
+                | RequestBody::RemoteOpen { .. }
                 | RequestBody::RemoteClose
                 | RequestBody::RemotePair { .. }
                 | RequestBody::RemoteRevoke { .. }
@@ -445,9 +445,9 @@ impl Service {
                 Ok(json!({"projects": crate::remote::projects(&roots)}))
             }
             RequestBody::RemoteStatus => crate::remote::host::status(self),
-            RequestBody::RemoteOpen => crate::remote::host::open(self, true),
+            RequestBody::RemoteOpen { bind, port, address } => crate::remote::host::open(self, true, crate::remote::host::Listen { bind, port, address }).await,
             RequestBody::RemoteClose => crate::remote::host::close(self),
-            RequestBody::RemotePair { name } => crate::remote::host::pair(self, name),
+            RequestBody::RemotePair { name } => crate::remote::host::pair(self, name).await,
             RequestBody::RemoteRevoke { device } => crate::remote::host::revoke(self, &device),
             RequestBody::Shutdown => {
                 self.shutdown.cancel();

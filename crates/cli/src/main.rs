@@ -261,8 +261,20 @@ async fn service(action: ServiceAction, paths: &Paths) -> Result<()> {
 enum RemoteAction {
     /// Show the port, this host's fingerprint and the paired devices
     Status,
-    /// Open the remote port
-    Open,
+    /// Open the remote port; the options are remembered
+    Open {
+        /// IP address to listen on: 127.0.0.1 (this machine only, the default),
+        /// 0.0.0.0 (every network of this machine), or one of its addresses
+        #[arg(long)]
+        bind: Option<String>,
+        /// Port to listen on (4780 by default)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Address devices must use when a tunnel or a proxy stands in front,
+        /// for example wss://code.example.org; "" forgets it
+        #[arg(long)]
+        address: Option<String>,
+    },
     /// Close the remote port and every remote connection
     Close,
     /// Issue a pairing token for one new device
@@ -375,8 +387,8 @@ async fn main() -> Result<()> {
             let (client, _events) = connect_or_start(&paths).await?;
             let lang = Lang::detect(client.request(RequestBody::Status).await?["language"].as_str());
             match action {
-                Some(RemoteAction::Open) => {
-                    client.request(RequestBody::RemoteOpen).await?;
+                Some(RemoteAction::Open { bind, port, address }) => {
+                    client.request(RequestBody::RemoteOpen { bind, port, address }).await?;
                 }
                 Some(RemoteAction::Close) => {
                     client.request(RequestBody::RemoteClose).await?;

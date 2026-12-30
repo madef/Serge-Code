@@ -106,7 +106,17 @@ pub enum RequestBody {
     ListProjects,
     RemoteStatus,
     /// Opens the remote port. Local screens only, like the three below.
-    RemoteOpen,
+    /// `bind` and `port` move it; `address` records the address devices are
+    /// told to use when it is not the listening one (a tunnel, a proxy), and
+    /// an empty string forgets it. All three are kept in the configuration.
+    RemoteOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+    },
     RemoteClose,
     /// Issues a pairing token for one new device.
     RemotePair {

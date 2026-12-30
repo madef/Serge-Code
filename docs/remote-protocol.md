@@ -251,9 +251,10 @@ An error is a short code, sometimes followed by `: detail`.
 | `role_list` | `session`? | `roles`, `team`; with a session, the roles that session uses and `origin`: for each role, `session`, `project` or `global` |
 | `role_set` | `role`, `model`?, `effort`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without) |
 | `provider_add`, `provider_remove` | | local clients only: they handle API keys |
-| `remote_status` | | `open`, `port`, `bind`, `max_devices`, `fingerprint`, `pairing`, `devices` |
-| `remote_open`, `remote_close` | | local clients only |
-| `remote_pair` | `name`? | `token`, `minutes`, `port`, `fingerprint`; local clients only |
+| `remote_status` | | `open`, `port`, `bind`, `addresses` (what a device can be given: the recorded public address first, then the ones the port listens on), `local_only` (true when only the host itself can reach the port), `max_devices`, `fingerprint`, `pairing`, `devices` |
+| `remote_open` | `bind`?, `port`?, `address`? | `open`, `port`, `bind`, `addresses`, `local_only`; local clients only. The three fields move the port or record the public address (`""` forgets it) and are kept |
+| `remote_close` | | local clients only |
+| `remote_pair` | `name`? | `token`, `minutes`, `port`, `fingerprint`, `addresses`, `local_only`; local clients only |
 | `remote_revoke` | `device` (name or fingerprint) | `revoked`; local clients only |
 | `shutdown` | | local clients only |
 

@@ -27,9 +27,9 @@ Entre crochets : facultatif. En majuscules : une valeur à donner.
 | `serge-code provider list` | | Liste les fournisseurs et dit si chacun a sa clé |
 | `serge-code provider remove NOM` | | Retire un fournisseur |
 | `serge-code remote` | | État de l'accès distant : port, empreinte de cet hôte, appareils associés |
-| `serge-code remote open` | | Ouvre le port de l'accès distant |
+| `serge-code remote open` | `[--bind IP]` `[--port N]` `[--address ADRESSE]` | Ouvre le port de l'accès distant. `--bind` : l'adresse IP d'écoute, `127.0.0.1` par défaut (cette machine seulement), `0.0.0.0` pour tous ses réseaux. `--port` : 4780 par défaut. `--address` : l'adresse à donner aux appareils quand un tunnel ou un proxy est placé devant, par exemple `wss://code.example.org` ; `""` l'oublie. Les trois sont retenues, et le port peut être déplacé sans couper les appareils connectés |
 | `serge-code remote close` | | Ferme le port et coupe toutes les connexions distantes |
-| `serge-code remote pair [NOM]` | | Ouvre le port si besoin et affiche un jeton d'association, valable 10 minutes, pour un seul appareil. `NOM` : nom donné d'avance à l'appareil |
+| `serge-code remote pair [NOM]` | | Ouvre le port si besoin et affiche un jeton d'association, valable 10 minutes, pour un seul appareil, avec l'adresse à saisir sur l'appareil et l'empreinte de cet hôte. `NOM` : nom donné d'avance à l'appareil |
 | `serge-code remote revoke APPAREIL` | | Oublie un appareil, par son nom ou son empreinte, et coupe ses connexions |
 | `serge-code connect ADRESSE` | `[--token JETON]` `[--name NOM]` `[--plan]` | Ouvre la console sur un Serge Code distant. `ADRESSE` : `hôte:port`, ou l'adresse `https://` d'un tunnel. `--token` : le jeton, la première fois seulement. `--name` : nom de cet appareil chez l'hôte (par défaut le nom de la machine) |
 | `serge-code --version` | | Version du programme |
@@ -110,7 +110,8 @@ session, puis le projet, puis la configuration générale.
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
 | `/remote` | | État de l'accès distant |
-| `/remote open` ou `/remote close` | | Ouvre ou ferme le port |
+| `/remote open [--bind IP] [--port N] [--address ADRESSE]` | comme `serge-code remote open` | Ouvre le port, ou le déplace |
+| `/remote close` | | Ferme le port |
 | `/remote pair [NOM]` | nom donné d'avance à l'appareil, facultatif | Affiche un jeton d'association |
 | `/remote revoke NOM` | nom ou empreinte de l'appareil | Oublie un appareil |
 | `/connect ADRESSE [JETON]` | adresse de l'hôte ; le jeton la première fois | Relie cet écran à un Serge Code distant |
@@ -143,3 +144,40 @@ session, puis le projet, puis la configuration générale.
 Les réglages sont dans `~/.config/serge-code/config.toml`, et ce qu'un projet
 déclare dans `.serge-code/project.toml` à sa racine. Les deux sont décrits
 dans le [README](../README.md#configuration).
+
+## Ouvrir l'accès distant, pas à pas
+
+Par défaut, le port n'écoute que sur la machine elle-même : rien n'est exposé
+tant que vous ne l'avez pas demandé. Il y a deux façons de le rendre joignable.
+
+**Sur le même réseau** (ou un réseau privé comme un VPN) :
+
+```
+serge-code remote open --bind 0.0.0.0
+serge-code remote pair telephone
+```
+
+La seconde commande affiche le jeton et les adresses de la machine
+(`192.168.1.27:4780`, par exemple) : c'est ce qu'on saisit sur l'appareil.
+
+**Depuis Internet, par un tunnel ou un proxy** (Cloudflare Tunnel, nginx,
+Caddy…) : faites pointer un nom public vers le port de Serge Code, en HTTP,
+WebSocket autorisé, puis notez ce nom :
+
+```
+serge-code remote open --bind 0.0.0.0 --address wss://code.example.org
+serge-code remote pair telephone
+```
+
+`--bind 127.0.0.1` suffit si le tunnel tourne sur la machine elle-même, hors
+conteneur. Serge Code ne configure pas le tunnel et ne dépend d'aucun : il
+chiffre lui-même la conversation de bout en bout, le tunnel ne transporte que
+des octets illisibles. N'ajoutez pas de page de connexion devant ce nom : un
+client qui n'est pas un navigateur ne peut pas la passer, et la protection est
+déjà là (seuls les appareils associés et le porteur d'un jeton valide sont
+écoutés).
+
+Ensuite : `serge-code remote` liste les appareils et montre qui est connecté,
+`serge-code remote revoke NOM` en oublie un, `serge-code remote close` ferme
+tout. Un appareil retient un hôte par son adresse : si l'adresse change, il
+s'associe de nouveau avec un nouveau jeton.

@@ -216,7 +216,7 @@ async fn what_travels_in_between_shows_nothing_of_the_conversation() {
 async fn an_impostor_host_is_detected_by_its_key() {
     let real = host(vec![], 3).await;
     let fake = host(vec![], 3).await;
-    fake.local.request(RequestBody::RemoteOpen).await.unwrap();
+    fake.local.request(RequestBody::RemoteOpen { bind: None, port: None, address: None }).await.unwrap();
     let home = tempfile::tempdir().unwrap();
     let device = Paths::under(home.path());
     let shown = token(&real).await;
@@ -313,4 +313,51 @@ async fn a_large_file_joined_to_a_message_crosses_the_encrypted_channel() {
     let Message::User { attachments, .. } = &requests[0].messages[1] else { panic!("no user message") };
     assert_eq!(attachments[0].media_type, "image/jpeg");
     assert_eq!(std::fs::read(&attachments[0].path).unwrap(), bytes, "the file arrived whole on the host");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_port_moves_without_dropping_anyone_and_comes_back_when_it_cannot() {
+    let host = host(vec![], 3).await;
+    let home = tempfile::tempdir().unwrap();
+    let device = Paths::under(home.path());
+    let shown = token(&host).await;
+    let connected = connect(&device, &format!("127.0.0.1:{}", host.port), Some(&shown), "laptop").await.unwrap();
+
+    // By default only this machine reaches the port, and pairing says so.
+    let status = host.local.request(RequestBody::RemoteStatus).await.unwrap();
+    assert_eq!(status["local_only"], true);
+
+    let moved = free_port();
+    let reply = host.local.request(RequestBody::RemoteOpen { bind: None, port: Some(moved), address: Some("wss://code.example.org".into()) }).await.unwrap();
+    assert_eq!(reply["port"], moved);
+    assert_eq!(reply["local_only"], false);
+    assert_eq!(reply["addresses"][0], "wss://code.example.org");
+    // The device that was connected still is.
+    let _: Value = connected.client.request(RequestBody::Status).await.unwrap();
+    // The former port is closed. A device remembers a host by its address:
+    // at the new one it pairs again, then comes back with its key.
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await.is_err());
+    let shown = token(&host).await;
+    let again = connect(&device, &format!("127.0.0.1:{moved}"), Some(&shown), "laptop").await.unwrap();
+    let _: Value = again.client.request(RequestBody::Status).await.unwrap();
+
+    // An address that cannot be listened on is refused and changes nothing.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = host.local.request(RequestBody::RemoteOpen { bind: None, port: Some(taken.local_addr().unwrap().port()), address: None }).await;
+    assert!(refused.is_err());
+    let refused = host.local.request(RequestBody::RemoteOpen { bind: Some("not an address".into()), port: None, address: None }).await;
+    assert!(refused.is_err());
+    let status = host.local.request(RequestBody::RemoteStatus).await.unwrap();
+    assert_eq!(status["open"], true);
+    assert_eq!(status["bind"], "127.0.0.1");
+    assert_eq!(status["port"], moved);
+    let third = connect(&device, &format!("127.0.0.1:{moved}"), None, "laptop").await.unwrap();
+    let _: Value = third.client.request(RequestBody::Status).await.unwrap();
+
+    // The pairing reply carries what the user must type on the device.
+    let pairing = host.local.request(RequestBody::RemotePair { name: None }).await.unwrap();
+    assert_eq!(pairing["addresses"][0], "wss://code.example.org");
+    // An empty address forgets the public one.
+    let reply = host.local.request(RequestBody::RemoteOpen { bind: None, port: None, address: Some(String::new()) }).await.unwrap();
+    assert_eq!(reply["local_only"], true);
 }

@@ -285,6 +285,17 @@ impl Session {
         }
     }
 
+    /// Moves the session to another folder, between two turns.
+    pub fn set_folder(&self, cwd: PathBuf) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        anyhow::ensure!(inner.running.is_none(), "busy: wait for the work in progress to end");
+        if inner.cwd != cwd {
+            inner.cwd = cwd.clone();
+            self.emit_locked(&mut inner, EventKind::FolderChanged { cwd });
+        }
+        Ok(())
+    }
+
     /// Stops the running turn. Returns false when nothing was running.
     pub fn stop(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();

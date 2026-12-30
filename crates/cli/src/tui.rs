@@ -74,18 +74,27 @@ pub struct Status {
     pub cost: String,
     pub host: Option<String>,
     pub connected: bool,
-    /// A question of the model waits: its suggested answers, or none for a yes or no.
-    pub question: Option<Option<Vec<String>>>,
+    /// A question waits for the user: from the model, or to authorize a folder.
+    pub question: Option<Question>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Question {
+    pub text: String,
+    /// The answers the model suggests; none at all for an authorization, answered by yes or no.
+    pub options: Option<Vec<String>>,
 }
 
 #[derive(Clone, PartialEq)]
 pub enum Dialog {
     /// Yes or no; "no" is what Enter and Escape mean.
     Confirm { title: String, detail: Vec<String> },
-    /// A value to type in the input line; empty is allowed.
-    Text { title: String, detail: Vec<String> },
+    /// A value to type in the input line; empty is allowed. `secret` hides what is typed.
+    Text { title: String, detail: Vec<String>, secret: bool },
     /// One line to choose: a label and what it is.
     Pick { title: String, items: Vec<(String, String)> },
+    /// Several lines to choose, some already ticked.
+    Choose { title: String, items: Vec<(String, String)>, ticked: Vec<bool> },
 }
 
 pub enum Answer {
@@ -93,7 +102,19 @@ pub enum Answer {
     No,
     Text(String),
     Picked(usize),
+    Chosen(Vec<usize>),
     Cancelled,
+}
+
+/// What a click on the screen means, by where it lands.
+#[derive(Clone, Copy)]
+enum Click {
+    Menu(usize),
+    DialogItem(usize),
+    Confirm(bool),
+    /// One of the answers a model suggests.
+    Suggestion(usize),
+    Allow(bool),
 }
 
 /// What the screen tells the console.
@@ -377,6 +398,12 @@ pub struct Tui {
     /// Ctrl-C pressed once on an empty line: again leaves.
     leaving: Option<Instant>,
     transcript_height: usize,
+    /// Where a click does something, as last drawn.
+    clicks: Vec<(Rect, Click)>,
+    /// The answer chosen among the suggestions of a question, or the yes/no of an authorization.
+    answer_at: Option<usize>,
+    /// The lines ticked in a choice of several.
+    ticked: Vec<bool>,
 }
 
 impl Tui {
@@ -409,6 +436,9 @@ impl Tui {
             tick: 0,
             leaving: None,
             transcript_height: 0,
+            clicks: Vec::new(),
+            answer_at: None,
+            ticked: Vec::new(),
         })
     }
 
@@ -436,10 +466,17 @@ impl Tui {
                 if !status.working {
                     self.since = None;
                 }
+                if status.question != self.status.question {
+                    self.answer_at = None;
+                }
                 self.status = status;
                 self.refresh_menu();
             }
             ToUi::Ask(dialog) => {
+                self.ticked = match &dialog {
+                    Some(Dialog::Choose { ticked, .. }) => ticked.clone(),
+                    _ => Vec::new(),
+                };
                 self.dialog = dialog;
                 self.dialog_at = 0;
             }
@@ -508,7 +545,10 @@ impl Tui {
         let text = self.editor.take();
         self.scroll = 0;
         self.edited();
-        if let Some(Dialog::Text { .. }) = self.dialog {
+        if let Some(Dialog::Text { secret, .. }) = self.dialog {
+            if secret {
+                self.editor.history.retain(|kept| kept != &text);
+            }
             let _ = out.send(FromUi::Answer(Answer::Text(text.trim().to_string())));
             return;
         }
@@ -552,6 +592,33 @@ impl Tui {
                 }
                 return;
             }
+            Some(Dialog::Choose { items, .. }) => {
+                match key.code {
+                    KeyCode::Up => self.dialog_at = self.dialog_at.checked_sub(1).unwrap_or(items.len().saturating_sub(1)),
+                    KeyCode::Down | KeyCode::Tab => self.dialog_at = (self.dialog_at + 1) % items.len().max(1),
+                    KeyCode::Char(' ') => {
+                        if let Some(tick) = self.ticked.get_mut(self.dialog_at) {
+                            *tick = !*tick;
+                        }
+                    }
+                    KeyCode::Char('a') => {
+                        let all = self.ticked.iter().all(|t| *t);
+                        self.ticked.iter_mut().for_each(|t| *t = !all);
+                    }
+                    KeyCode::Enter => {
+                        let chosen = self.ticked.iter().enumerate().filter(|(_, t)| **t).map(|(at, _)| at).collect();
+                        let _ = out.send(FromUi::Answer(Answer::Chosen(chosen)));
+                    }
+                    KeyCode::Esc => {
+                        let _ = out.send(FromUi::Answer(Answer::Cancelled));
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        let _ = out.send(FromUi::Answer(Answer::Cancelled));
+                    }
+                    _ => {}
+                }
+                return;
+            }
             Some(Dialog::Pick { items, .. }) => {
                 match key.code {
                     KeyCode::Up => self.dialog_at = self.dialog_at.checked_sub(1).unwrap_or(items.len().saturating_sub(1)),
@@ -581,6 +648,35 @@ impl Tui {
                 return;
             }
             _ => {}
+        }
+        // A question of the session: its answers are chosen with the arrows
+        // while nothing is being typed; typing answers in one's own words.
+        if let (Some(question), true, false) = (self.status.question.clone(), self.editor.text.is_empty(), self.menu_open()) {
+            let count = question.options.as_ref().map(Vec::len).unwrap_or(2);
+            let authorization = question.options.is_none();
+            match key.code {
+                KeyCode::Up | KeyCode::Left if count > 0 => {
+                    self.answer_at = Some(self.answer_at.map(|at| at.checked_sub(1).unwrap_or(count - 1)).unwrap_or(count - 1));
+                    return;
+                }
+                KeyCode::Down | KeyCode::Right | KeyCode::Tab if count > 0 => {
+                    self.answer_at = Some(self.answer_at.map(|at| (at + 1) % count).unwrap_or(0));
+                    return;
+                }
+                KeyCode::Enter if self.answer_at.is_some() => {
+                    self.answer(self.answer_at.unwrap_or(0), out);
+                    return;
+                }
+                KeyCode::Char('y' | 'Y' | 'o' | 'O') if authorization => {
+                    self.answer(0, out);
+                    return;
+                }
+                KeyCode::Char('n' | 'N') if authorization => {
+                    self.answer(1, out);
+                    return;
+                }
+                _ => {}
+            }
         }
         let page = self.transcript_height.saturating_sub(2).max(1);
         match key.code {
@@ -701,6 +797,50 @@ impl Tui {
         }
     }
 
+    /// Sends the answer chosen for the question that waits: a suggestion of
+    /// the model, or yes (0) or no (1) for an authorization.
+    fn answer(&mut self, at: usize, out: &UnboundedSender<FromUi>) {
+        let Some(question) = self.status.question.clone() else { return };
+        let line = match &question.options {
+            Some(options) => options.get(at).cloned(),
+            None => Some(if at == 0 { "y" } else { "n" }.to_string()),
+        };
+        if let Some(line) = line {
+            self.answer_at = None;
+            let _ = out.send(FromUi::Line(line));
+        }
+    }
+
+    /// What a click does, where it landed.
+    fn click(&mut self, column: u16, row: u16, out: &UnboundedSender<FromUi>) {
+        let hit = self.clicks.iter().find(|(area, _)| column >= area.x && column < area.x + area.width && row >= area.y && row < area.y + area.height).map(|(_, click)| *click);
+        match hit {
+            Some(Click::Menu(at)) => {
+                self.chosen = Some(at);
+                if self.accept() {
+                    self.submit(out);
+                }
+            }
+            Some(Click::DialogItem(at)) => match &self.dialog {
+                Some(Dialog::Choose { .. }) => {
+                    self.dialog_at = at;
+                    if let Some(tick) = self.ticked.get_mut(at) {
+                        *tick = !*tick;
+                    }
+                }
+                _ => {
+                    let _ = out.send(FromUi::Answer(Answer::Picked(at)));
+                }
+            },
+            Some(Click::Confirm(yes)) => {
+                let _ = out.send(FromUi::Answer(if yes { Answer::Yes } else { Answer::No }));
+            }
+            Some(Click::Suggestion(at)) => self.answer(at, out),
+            Some(Click::Allow(yes)) => self.answer(if yes { 0 } else { 1 }, out),
+            None => {}
+        }
+    }
+
     /// Moves the cursor one line up or down inside a message of several lines.
     fn vertical(&mut self, down: bool) {
         let text = &self.editor.text;
@@ -731,6 +871,7 @@ impl Tui {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll += 3,
                 MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(3),
+                MouseEventKind::Down(crossterm::event::MouseButton::Left) => self.click(mouse.column, mouse.row, out),
                 _ => {}
             },
             _ => {}
@@ -793,8 +934,9 @@ impl Tui {
         let field = (inner as usize).saturating_sub(prompt_width).max(4);
         let placeholder = match (&self.dialog, &self.status.question) {
             (Some(Dialog::Text { .. }), _) => self.say("Écris ta réponse, Entrée valide, Échap annule", "Type your answer, Enter confirms, Esc cancels"),
-            (_, Some(Some(_))) => self.say("Réponds à la question (ou le numéro d'une proposition)", "Answer the question (or the number of a suggestion)"),
-            (_, Some(None)) => self.say("y autorise ce dossier, n refuse", "y authorizes this folder, n refuses"),
+            (_, Some(Question { options: Some(options), .. })) if !options.is_empty() => self.say("Choisis une réponse ci-dessus, ou écris la tienne", "Choose an answer above, or type your own"),
+            (_, Some(Question { options: Some(_), .. })) => self.say("Écris ta réponse", "Type your answer"),
+            (_, Some(Question { options: None, .. })) => self.say("Choisis ci-dessus : y autorise ce dossier, n refuse", "Choose above: y authorizes this folder, n refuses"),
             _ if self.status.working => self.say("Écris la suite : elle partira quand le travail en cours finit", "Type what comes next: it starts when the work in progress ends"),
             _ => self.say("Écris un message · / pour les commandes · @ pour joindre un fichier", "Type a message · / for commands · @ to attach a file"),
         };
@@ -816,11 +958,25 @@ impl Tui {
         let dialog_height = match &self.dialog {
             Some(Dialog::Confirm { .. }) => detail_rows.len() + 4,
             Some(Dialog::Text { .. }) => detail_rows.len() + 2,
-            Some(Dialog::Pick { items, .. }) => items.len().min(10) + 3,
+            Some(Dialog::Pick { items, .. }) | Some(Dialog::Choose { items, .. }) => items.len().min(10) + 3,
             None => 0,
         };
-        let busy = self.status.working || self.status.question.is_some() || !self.status.connected || self.scroll > 0;
-        let fixed = 1 + usize::from(busy) + menu_height + dialog_height + shown + 2 + 2;
+        // The question of the session, with its answers to choose from.
+        let question = self.status.question.clone().filter(|_| self.dialog.is_none());
+        let question_rows: Vec<String> = match &question {
+            Some(question) => wrap(&vec![(question.text.clone(), Style::new())], (inner as usize).saturating_sub(2), 0).into_iter().take(6).map(|row| row.iter().map(|(text, _)| text.as_str()).collect::<String>()).collect(),
+            None => Vec::new(),
+        };
+        let question_height = match &question {
+            Some(Question { options: Some(options), .. }) => question_rows.len() + options.len().min(9) + 2,
+            Some(Question { options: None, .. }) => question_rows.len() + 4,
+            None => 0,
+        };
+        // The question has its own panel: no line repeats that it waits.
+        let busy = (self.status.working && question.is_none()) || (self.status.question.is_some() && question.is_none()) || !self.status.connected || self.scroll > 0;
+        let menu_height = if question_height > 0 && (area.height as usize) < 24 + menu_height { 0 } else { menu_height };
+        let fixed = 1 + usize::from(busy) + menu_height + dialog_height + question_height + shown + 2 + 2;
+        self.clicks.clear();
         let transcript = (area.height as usize).saturating_sub(fixed).max(1);
         let mut y = area.y;
 
@@ -861,9 +1017,9 @@ impl Tui {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][self.tick % 10];
             let line = if !self.status.connected {
                 Line::from(vec![Span::styled(format!(" {spinner} "), Style::new().fg(RED)), Span::styled(self.say("Connexion perdue, reconnexion en cours…", "Connection lost, reconnecting…"), Style::new().fg(GREY))])
-            } else if self.status.question.is_some() {
+            } else if self.status.question.is_some() && question.is_none() {
                 Line::from(vec![Span::styled(" ? ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::styled(self.say("Une question attend ta réponse", "A question is waiting for your answer"), Style::new().fg(TEXT))])
-            } else if self.status.working {
+            } else if self.status.working && question.is_none() {
                 let seconds = self.since.map(|at| at.elapsed().as_secs()).unwrap_or(0);
                 Line::from(vec![
                     Span::styled(format!(" {spinner} "), Style::new().fg(ACCENT)),
@@ -891,6 +1047,7 @@ impl Tui {
             let label_width = self.menu.choices.iter().map(|c| width_of(&c.label)).max().unwrap_or(0).min(32).min(width / 2);
             for (offset, choice) in self.menu.choices.iter().enumerate().skip(top).take(window) {
                 let row = Rect::new(area.x, y + (offset - top) as u16, area.width, 1);
+                self.clicks.push((row, Click::Menu(offset)));
                 let chosen = self.chosen == Some(offset);
                 let background = if chosen { CHOSEN } else { PANEL };
                 buffer.set_style(row, Style::new().bg(background));
@@ -917,7 +1074,7 @@ impl Tui {
             let on = Style::new().bg(PANEL);
             let mut row = y;
             let title = match &dialog {
-                Dialog::Confirm { title, .. } | Dialog::Text { title, .. } | Dialog::Pick { title, .. } => title.clone(),
+                Dialog::Confirm { title, .. } | Dialog::Text { title, .. } | Dialog::Pick { title, .. } | Dialog::Choose { title, .. } => title.clone(),
             };
             row += 1;
             buffer.set_line(area.x + 2, row - 1, &Line::styled(title, on.fg(Color::Indexed(255)).add_modifier(Modifier::BOLD)), inner);
@@ -932,9 +1089,13 @@ impl Tui {
                     let button = |label: &str, chosen: bool| Span::styled(format!("  {label}  "), if chosen { Style::new().fg(Color::Indexed(232)).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(TEXT).bg(CHOSEN) });
                     let line = Line::from(vec![button(no, self.dialog_at != 1), Span::styled("  ", on), button(yes, self.dialog_at == 1), Span::styled(self.say("     y oui · n non · ←→ puis Entrée", "     y yes · n no · ←→ then Enter"), on.fg(FAINT))]);
                     buffer.set_line(area.x + 2, row, &line, inner);
+                    let (no_width, yes_width) = (width_of(no) as u16 + 4, width_of(yes) as u16 + 4);
+                    self.clicks.push((Rect::new(area.x + 2, row, no_width, 1), Click::Confirm(false)));
+                    self.clicks.push((Rect::new(area.x + 4 + no_width, row, yes_width, 1), Click::Confirm(true)));
                 }
                 Dialog::Text { .. } => {}
-                Dialog::Pick { items, .. } => {
+                Dialog::Pick { items, .. } | Dialog::Choose { items, .. } => {
+                    let several = matches!(dialog, Dialog::Choose { .. });
                     let window = items.len().min(10);
                     let top = (self.dialog_at + 1).saturating_sub(window);
                     let label_width = items.iter().map(|(label, _)| width_of(label)).max().unwrap_or(0).min(width * 2 / 3);
@@ -942,20 +1103,74 @@ impl Tui {
                         let chosen = self.dialog_at == offset;
                         let background = if chosen { CHOSEN } else { PANEL };
                         buffer.set_style(Rect::new(area.x, row, area.width, 1), Style::new().bg(background));
+                        self.clicks.push((Rect::new(area.x, row, area.width, 1), Click::DialogItem(offset)));
                         let label = clip(label, label_width);
                         let pad = " ".repeat(label_width - width_of(&label));
+                        let ticked = self.ticked.get(offset).copied().unwrap_or(false);
+                        let lead = match (several, ticked, chosen) {
+                            (true, true, _) => " ■ ",
+                            (true, false, _) => " □ ",
+                            (false, _, true) => " › ",
+                            (false, _, false) => "   ",
+                        };
                         let line = Line::from(vec![
-                            Span::styled(if chosen { " › " } else { "   " }, Style::new().fg(ACCENT).bg(background)),
+                            Span::styled(lead, Style::new().fg(ACCENT).bg(background)),
                             Span::styled(format!("{label}{pad}  "), Style::new().fg(if chosen { Color::Indexed(255) } else { TEXT }).bg(background)),
                             Span::styled(clip(about, width.saturating_sub(label_width + 6)), Style::new().fg(GREY).bg(background)),
                         ]);
                         buffer.set_line(area.x, row, &line, area.width);
                         row += 1;
                     }
-                    buffer.set_line(area.x + 3, row, &Line::styled(self.say("↑↓ choisir · Entrée valider · Échap annuler", "↑↓ choose · Enter confirm · Esc cancel"), on.fg(FAINT)), inner);
+                    let keys = if several { self.say("↑↓ · Espace coche · a tout · Entrée valider · Échap annuler", "↑↓ · Space ticks · a all · Enter confirm · Esc cancel") } else { self.say("↑↓ choisir · Entrée valider · Échap annuler · clic", "↑↓ choose · Enter confirm · Esc cancel · click") };
+                    buffer.set_line(area.x + 3, row, &Line::styled(keys, on.fg(FAINT)), inner);
                 }
             }
             y += dialog_height as u16;
+        }
+        if let Some(question) = &question {
+            let panel = Rect::new(area.x, y, area.width, question_height as u16);
+            ratatui::widgets::Widget::render(Clear, panel, buffer);
+            buffer.set_style(panel, Style::new().bg(PANEL));
+            let on = Style::new().bg(PANEL);
+            let mut row = y;
+            for (index, line) in question_rows.iter().enumerate() {
+                let lead = if index == 0 { Span::styled("? ", on.fg(ACCENT).add_modifier(Modifier::BOLD)) } else { Span::styled("  ", on) };
+                buffer.set_line(area.x + 1, row, &Line::from(vec![lead, Span::styled(line.clone(), on.fg(Color::Indexed(255)).add_modifier(Modifier::BOLD))]), inner);
+                row += 1;
+            }
+            match &question.options {
+                Some(options) => {
+                    for (offset, option) in options.iter().enumerate().take(9) {
+                        let chosen = self.answer_at == Some(offset);
+                        let background = if chosen { CHOSEN } else { PANEL };
+                        let line_area = Rect::new(area.x, row, area.width, 1);
+                        buffer.set_style(line_area, Style::new().bg(background));
+                        self.clicks.push((line_area, Click::Suggestion(offset)));
+                        let line = Line::from(vec![
+                            Span::styled(if chosen { " › " } else { "   " }, Style::new().fg(ACCENT).bg(background)),
+                            Span::styled(clip(option, width.saturating_sub(5)), Style::new().fg(if chosen { Color::Indexed(255) } else { TEXT }).bg(background)),
+                        ]);
+                        buffer.set_line(area.x, row, &line, area.width);
+                        row += 1;
+                    }
+                    let keys = if options.is_empty() { self.say("Écris ta réponse ci-dessous", "Type your answer below") } else { self.say("↑↓ puis Entrée, ou clic · ou écris ta propre réponse ci-dessous", "↑↓ then Enter, or click · or type your own answer below") };
+                    row += 1;
+                    buffer.set_line(area.x + 3, row, &Line::styled(keys, on.fg(FAINT)), inner);
+                }
+                None => {
+                    row += 1;
+                    let (yes, no) = (self.say("Autoriser ce dossier", "Authorize this folder"), self.say("Refuser", "Refuse"));
+                    let button = |label: &str, chosen: bool| Span::styled(format!("  {label}  "), if chosen { Style::new().fg(Color::Indexed(232)).bg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(TEXT).bg(CHOSEN) });
+                    let line = Line::from(vec![button(yes, self.answer_at == Some(0)), Span::styled("  ", on), button(no, self.answer_at == Some(1))]);
+                    buffer.set_line(area.x + 2, row, &line, inner);
+                    let (yes_width, no_width) = (width_of(yes) as u16 + 4, width_of(no) as u16 + 4);
+                    self.clicks.push((Rect::new(area.x + 2, row, yes_width, 1), Click::Allow(true)));
+                    self.clicks.push((Rect::new(area.x + 4 + yes_width, row, no_width, 1), Click::Allow(false)));
+                    row += 2;
+                    buffer.set_line(area.x + 3, row - 1, &Line::styled(self.say("y oui · n non · ←→ puis Entrée · clic", "y yes · n no · ←→ then Enter · click"), on.fg(FAINT)), inner);
+                }
+            }
+            y += question_height as u16;
         }
 
         // The input, between two rules.
@@ -969,7 +1184,10 @@ impl Tui {
                 let lead = if offset == 0 { "› " } else { "  " };
                 let command = self.editor.text.starts_with('/') && !self.editor.text.contains('\n');
                 let style = if command { Style::new().fg(ACCENT) } else { Style::new().fg(Color::Indexed(255)) };
-                buffer.set_line(area.x + 1, y + (offset - first) as u16, &Line::from(vec![Span::styled(lead, Style::new().fg(ACCENT)), Span::styled(row.clone(), style)]), inner);
+                // A key being typed is never shown.
+                let secret = matches!(self.dialog, Some(Dialog::Text { secret: true, .. }));
+                let shown_row = if secret { "•".repeat(row.chars().count()) } else { row.clone() };
+                buffer.set_line(area.x + 1, y + (offset - first) as u16, &Line::from(vec![Span::styled(lead, Style::new().fg(ACCENT)), Span::styled(shown_row, style)]), inner);
             }
         }
         frame.set_cursor_position((area.x + 1 + (prompt_width + cursor_col) as u16, y + (cursor_row - first) as u16));

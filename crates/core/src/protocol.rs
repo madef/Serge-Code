@@ -100,6 +100,9 @@ pub enum RequestBody {
     Unqueue { session: String, message: u64 },
     Stop { session: String },
     SetMode { session: String, mode: Mode },
+    /// Moves a session to another authorized folder: it keeps its
+    /// conversation and works there from its next turn.
+    SetFolder { session: String, cwd: PathBuf },
     RemoveSession { session: String },
     AuthorizeFolder { path: PathBuf },
     /// The Git repositories found under the authorized folders.

@@ -517,3 +517,34 @@ async fn one_service_at_a_time_holds_an_installation() {
     std::fs::remove_file(&paths.socket).unwrap();
     assert!(bind(&paths).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_moves_to_another_project_and_keeps_its_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let (first, second) = (parent.path().join("first"), parent.path().join("second"));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(second.join("here.txt"), "second project\n").unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![say("In the first."), call("read_file", r#"{"path":"here.txt"}"#), say("In the second.")]));
+    start(&paths, config(parent.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: first.clone(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "where are we?".into(), go: None, attachments: vec![] }).await.unwrap();
+    until_turn_end(&mut events).await;
+
+    // A folder that is not authorized is refused; an authorized one is taken.
+    assert!(client.request(RequestBody::SetFolder { session: id.clone(), cwd: outside.path().to_path_buf() }).await.unwrap_err().to_string().starts_with("folder_not_authorized"));
+    client.request(RequestBody::SetFolder { session: id.clone(), cwd: second.clone() }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "and now?".into(), go: None, attachments: vec![] }).await.unwrap();
+    let seen = until_turn_end(&mut events).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::FolderChanged { .. })));
+    // The file of the second project was read by its relative name, and the first exchange is still there.
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::ToolResult { ok: true, .. })), "{seen:?}");
+    let requests = provider.requests.lock().unwrap();
+    let told = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+    assert!(told.contains("where are we?") && told.contains("second project"), "{told}");
+}

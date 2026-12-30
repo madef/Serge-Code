@@ -101,6 +101,13 @@ async fn a_device_pairs_once_then_reconnects_with_its_key() {
     let seen = ask(&again.client, &mut again.events, host.project.path(), "hello again").await;
     assert!(seen.iter().any(|k| matches!(k, EventKind::AssistantText { text } if text == "Second answer.")));
 
+    // A provider and its key can be added from a paired device: the key travels encrypted.
+    let added = again.client.request(RequestBody::ProviderAdd { name: "local".into(), kind: "ollama".into(), key: None, base_url: Some("http://127.0.0.1:9/v1".into()) }).await.unwrap();
+    assert!(added["models"].as_array().unwrap().is_empty());
+    let listed = again.client.request(RequestBody::ProviderList).await.unwrap();
+    assert!(listed["providers"].as_array().unwrap().iter().any(|p| p["name"] == "local"));
+    again.client.request(RequestBody::ProviderRemove { name: "local".into() }).await.unwrap();
+
     // A remote screen cannot stop the service or manage remote access.
     let refused = again.client.request(RequestBody::Shutdown).await.unwrap_err();
     assert_eq!(refused.to_string(), "not_allowed_remotely");

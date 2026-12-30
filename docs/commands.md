@@ -169,6 +169,18 @@ Under the input line, a grey line says what the command being typed takes
 and what it does. Pasting several commands at once runs them one after the
 other.
 
+When the model asks a question with suggested answers, they appear in a
+panel above the input: choose with the arrows and Enter, or with a click, or
+type your own answer. A request for authorization is settled the same way,
+with "Authorize this folder" or "Refuse".
+
+`/providers` opens the list of providers: add one (Anthropic, OpenAI,
+Mistral, OpenRouter, Z.ai, Ollama, or any compatible API), paste its key (it
+is not shown), tick the models to keep. `/model` without an argument sets a
+role step by step: the role, the model, the effort, then for what (this
+session, this project, everywhere). All of this also works from a remote
+screen.
+
 What cannot be undone asks for confirmation: `/remove`, `/remote close`,
 `/remote revoke`. `/remote pair` without a name asks for the name of the
 device.

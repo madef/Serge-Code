@@ -78,6 +78,19 @@ enum Pending {
     PickDevice(Vec<String>),
     /// Authorize the folder, then send the message that was waiting.
     AuthorizeAndSend(String),
+    /// The providers: the first line adds one, the others are these (name, kind).
+    ProviderMenu(Vec<(String, String)>),
+    /// What to do with a provider that exists: its models, its key, remove it.
+    ProviderAction(String, String),
+    ProviderKind(Vec<String>),
+    ProviderAddress(String),
+    ProviderKey { name: String, kind: String, base_url: Option<String> },
+    ProviderModels { name: String, ids: Vec<String> },
+    ProviderRemove(String),
+    RoleRole(Vec<String>),
+    RoleModel { role: String, models: Vec<String> },
+    RoleEffort { role: String, model: String, efforts: Vec<Option<String>> },
+    RoleScope { role: String, model: String, effort: Option<String> },
 }
 
 /// Opens the input and the output of a screen: the full-screen console in
@@ -389,6 +402,83 @@ impl Console {
         Ok(())
     }
 
+    /// One of two texts, by the language of the screen.
+    fn both(&self, fr: &'static str, en: &'static str) -> &'static str {
+        crate::commands::pick(self.lang, (fr, en))
+    }
+
+    /// Asks for the key of a provider, typed hidden.
+    fn ask_key(&mut self, name: String, kind: String, base_url: Option<String>) {
+        let title = format!("{} {name}", self.both("Clé d'API de", "API key of"));
+        let detail = vec![self.both("Colle-la ici : elle ne s'affiche pas. Elle est enregistrée sur la machine du service, dans un fichier lisible par son seul compte, et ne lui est plus jamais redemandée ni montrée.", "Paste it here: it is not shown. It is stored on the machine of the service, in a file only its account can read, and is never asked for or shown again.").to_string()];
+        self.ask(Dialog::Text { title, detail, secret: true }, Pending::ProviderKey { name, kind, base_url });
+    }
+
+    /// Records a provider with its key, then offers its models to choose from.
+    async fn add_provider(&mut self, name: String, kind: String, key: Option<String>, base_url: Option<String>) -> Result<()> {
+        let reply = self.client.request(RequestBody::ProviderAdd { name: name.clone(), kind, key, base_url }).await?;
+        if let Some(warning) = reply["warning"].as_str() {
+            let line = format!("{}{} {warning}", if self.paint == Paint::Tags { crate::tui::ERROR } else { "" }, t(self.lang, Msg::Error));
+            self.out.line(&line);
+        }
+        let models = reply["models"].as_array().cloned().unwrap_or_default();
+        // A key the provider refuses is worth saying plainly: nothing will work with it.
+        if reply["warning"].as_str().map(|w| w.contains("refused")).unwrap_or(false) && models.is_empty() {
+            let again = self.both("Vérifie la clé, puis recommence : /providers, le fournisseur, « Changer sa clé ».", "Check the key, then try again: /providers, the provider, \"Change its key\".").to_string();
+            self.out.line(&again);
+            return Ok(());
+        }
+        let saved = format!("{} {name}", self.both("Fournisseur enregistré :", "Provider saved:"));
+        self.out.line(&saved);
+        self.offer_models(name, models, None);
+        Ok(())
+    }
+
+    /// The models a provider offers, to tick the ones kept for the roles.
+    async fn choose_models(&mut self, name: String) -> Result<()> {
+        let reply = self.client.request(RequestBody::ProviderModels { name: name.clone() }).await?;
+        let kept: Vec<String> = reply["kept"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
+        self.offer_models(name, reply["models"].as_array().cloned().unwrap_or_default(), Some(kept));
+        Ok(())
+    }
+
+    fn offer_models(&mut self, name: String, models: Vec<serde_json::Value>, kept: Option<Vec<String>>) {
+        if models.is_empty() {
+            let line = self.both("Sa liste de modèles n'a pas pu être lue : donne un nom avec /model RÔLE fournisseur/modèle.", "Its list of models could not be read: give a name with /model ROLE provider/model.").to_string();
+            self.out.line(&line);
+            return;
+        }
+        let ids: Vec<String> = models.iter().map(|m| m["id"].as_str().unwrap_or("").to_string()).collect();
+        // Ticked at first: the ones already kept, or the ones whose price is known.
+        let ticked = models.iter().map(|m| match &kept {
+            Some(kept) => kept.iter().any(|k| Some(k.as_str()) == m["id"].as_str()),
+            None => m["known"].as_bool().unwrap_or(false),
+        }).collect();
+        let items = models
+            .iter()
+            .map(|m| {
+                let price = match (m["input"].as_f64(), m["output"].as_f64()) {
+                    (Some(input), Some(output)) => format!("{input} $ / {output} $"),
+                    _ => self.both("prix inconnu", "price unknown").to_string(),
+                };
+                (m["id"].as_str().unwrap_or("").to_string(), price)
+            })
+            .collect();
+        let title = format!("{} {name}", self.both("Modèles à garder pour", "Models to keep for"));
+        self.ask(Dialog::Choose { title, items, ticked }, Pending::ProviderModels { name, ids });
+    }
+
+    /// Where a choice of model holds: this session, the project, everything.
+    fn ask_scope(&mut self, role: String, model: String, effort: Option<String>) {
+        let items = vec![
+            (self.both("Cette session", "This session").to_string(), self.both("seulement elle", "only this one").to_string()),
+            (self.both("Ce projet", "This project").to_string(), self.both("enregistré dans .serge-code/project.toml", "recorded in .serge-code/project.toml").to_string()),
+            (self.both("Partout", "Everywhere").to_string(), self.both("le réglage général", "the general setting").to_string()),
+        ];
+        let title = format!("{role} → {model} : {}", self.both("pour quoi ?", "for what?"));
+        self.ask(Dialog::Pick { title, items }, Pending::RoleScope { role, model, effort });
+    }
+
     /// Says that something failed, as an error stands out on this screen.
     fn failed(&mut self, error: &anyhow::Error) {
         let mark = if self.paint == Paint::Tags { crate::tui::ERROR } else { "" };
@@ -422,11 +512,11 @@ impl Console {
                     detail.iter().for_each(|line| println!("  {line}"));
                     println!("{}", t(self.lang, Msg::AnswerYesNo));
                 }
-                Dialog::Text { title, detail } => {
+                Dialog::Text { title, detail, .. } => {
                     println!("{title}");
                     detail.iter().for_each(|line| println!("  {line}"));
                 }
-                Dialog::Pick { title, items } => {
+                Dialog::Pick { title, items } | Dialog::Choose { title, items, .. } => {
                     println!("{title}");
                     for (index, (label, about)) in items.iter().enumerate() {
                         println!("{:>3}. {label}  {about}", index + 1);
@@ -486,6 +576,122 @@ impl Console {
                 self.message(text).await?;
             }
             (Pending::AuthorizeAndSend(_), _) => self.say(Msg::NotAuthorized),
+            (Pending::ProviderMenu(_), Answer::Picked(0)) => {
+                let reply = self.client.request(RequestBody::ProviderList).await?;
+                let kinds: Vec<String> = reply["kinds"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
+                let items = kinds
+                    .iter()
+                    .map(|kind| {
+                        let about = match kind.as_str() {
+                            "anthropic" => self.both("Claude · clé de console.anthropic.com", "Claude · key from console.anthropic.com"),
+                            "openai" => self.both("GPT · clé de platform.openai.com", "GPT · key from platform.openai.com"),
+                            "mistral" => self.both("clé de console.mistral.ai", "key from console.mistral.ai"),
+                            "openrouter" => self.both("beaucoup de modèles avec une seule clé", "many models with one key"),
+                            "zai" => self.both("GLM · clé de z.ai", "GLM · key from z.ai"),
+                            "ollama" => self.both("modèles locaux, sans clé", "local models, no key"),
+                            _ => self.both("toute API au format d'OpenAI : il faudra son adresse", "any API in the OpenAI format: its address will be asked"),
+                        };
+                        (kind.clone(), about.to_string())
+                    })
+                    .collect();
+                let title = self.both("Quel fournisseur ajouter ?", "Which provider to add?").to_string();
+                self.ask(Dialog::Pick { title, items }, Pending::ProviderKind(kinds));
+            }
+            (Pending::ProviderMenu(providers), Answer::Picked(at)) => {
+                if let Some((name, kind)) = providers.get(at - 1).cloned() {
+                    let items = vec![
+                        (self.both("Choisir ses modèles", "Choose its models").to_string(), self.both("ceux qu'on garde pour les rôles", "the ones kept for the roles").to_string()),
+                        (self.both("Changer sa clé", "Change its key").to_string(), String::new()),
+                        (self.both("Le retirer", "Remove it").to_string(), String::new()),
+                    ];
+                    self.ask(Dialog::Pick { title: name.clone(), items }, Pending::ProviderAction(name, kind));
+                }
+            }
+            (Pending::ProviderAction(name, _), Answer::Picked(0)) => self.choose_models(name).await?,
+            (Pending::ProviderAction(name, kind), Answer::Picked(1)) => self.ask_key(name, kind, None),
+            (Pending::ProviderAction(name, _), Answer::Picked(_)) => {
+                let title = format!("{} {name} ?", self.both("Retirer le fournisseur", "Remove the provider"));
+                self.ask(Dialog::Confirm { title, detail: vec![self.both("Sa clé est effacée. Les rôles qui utilisaient ses modèles devront en choisir d'autres.", "Its key is erased. The roles that used its models will have to choose others.").to_string()] }, Pending::ProviderRemove(name));
+            }
+            (Pending::ProviderRemove(name), Answer::Yes) => {
+                self.client.request(RequestBody::ProviderRemove { name }).await?;
+                self.say(Msg::ProviderRemoved);
+            }
+            (Pending::ProviderKind(kinds), Answer::Picked(at)) => match kinds.get(at).cloned() {
+                Some(kind) if kind == "openai-compatible" => {
+                    let title = self.both("Adresse de l'API, jusqu'à /v1", "Address of the API, up to /v1").to_string();
+                    self.ask(Dialog::Text { title, detail: vec!["https://api.example.org/v1".to_string()], secret: false }, Pending::ProviderAddress(kind));
+                }
+                // Local models: no key to ask for.
+                Some(kind) if kind == "ollama" => self.add_provider(kind.clone(), kind, None, None).await?,
+                Some(kind) => self.ask_key(kind.clone(), kind, None),
+                None => {}
+            },
+            (Pending::ProviderAddress(kind), Answer::Text(address)) if !address.is_empty() => self.ask_key(kind.clone(), kind, Some(address)),
+            (Pending::ProviderKey { name, kind, base_url }, Answer::Text(key)) if !key.is_empty() => self.add_provider(name, kind, Some(key), base_url).await?,
+            (Pending::ProviderModels { name, ids }, Answer::Chosen(chosen)) => {
+                let kept: Vec<String> = chosen.into_iter().filter_map(|at| ids.get(at).cloned()).collect();
+                let line = format!("{} {}", t(self.lang, Msg::ModelsKept), kept.join(", "));
+                self.client.request(RequestBody::ModelsSet { provider: name, models: kept }).await?;
+                self.out.line(&line);
+                let next = self.both("Pour dire quel rôle utilise quel modèle : /model", "To say which role uses which model: /model").to_string();
+                self.out.line(&format!("{}{next}", crate::tui::DIM));
+            }
+            (Pending::RoleRole(roles), Answer::Picked(at)) => {
+                if let Some(role) = roles.get(at).cloned() {
+                    let reply = self.client.request(RequestBody::ProviderList).await?;
+                    let mut models = Vec::new();
+                    let mut items = Vec::new();
+                    for provider in reply["providers"].as_array().into_iter().flatten() {
+                        for model in provider["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()) {
+                            let full = format!("{}/{model}", provider["name"].as_str().unwrap_or(""));
+                            let about = match serge_code_core::catalog::lookup(&full) {
+                                Some(info) => format!("{} $ / {} $ {}", info.input, info.output, self.both("par million de jetons", "per million tokens")),
+                                None => String::new(),
+                            };
+                            items.push((full.clone(), about));
+                            models.push(full);
+                        }
+                    }
+                    if models.is_empty() {
+                        let none = self.both("Aucun modèle gardé : /providers pour en ajouter.", "No model kept: /providers to add some.").to_string();
+                        self.out.line(&none);
+                    } else {
+                        let title = format!("{} {role}", self.both("Modèle du rôle", "Model of the role"));
+                        self.ask(Dialog::Pick { title, items }, Pending::RoleModel { role, models });
+                    }
+                }
+            }
+            (Pending::RoleModel { role, models }, Answer::Picked(at)) => {
+                if let Some(model) = models.get(at).cloned() {
+                    let known: Vec<String> = serge_code_core::catalog::lookup(&model).map(|info| info.efforts.iter().map(|e| e.to_string()).collect()).unwrap_or_default();
+                    if known.is_empty() {
+                        self.ask_scope(role, model, None);
+                    } else {
+                        let mut efforts = vec![None];
+                        let mut items = vec![(self.both("Par défaut", "Default").to_string(), self.both("celui du modèle", "the model's own").to_string())];
+                        for effort in known {
+                            items.push((effort.clone(), String::new()));
+                            efforts.push(Some(effort));
+                        }
+                        let title = format!("{} {role}", self.both("Effort de réflexion du rôle", "Reasoning effort of the role"));
+                        self.ask(Dialog::Pick { title, items }, Pending::RoleEffort { role, model, efforts });
+                    }
+                }
+            }
+            (Pending::RoleEffort { role, model, efforts }, Answer::Picked(at)) => self.ask_scope(role, model, efforts.get(at).cloned().flatten()),
+            (Pending::RoleScope { role, model, effort }, Answer::Picked(at)) => {
+                let scope = ["session", "project", "global"][at.min(2)];
+                if scope == "session" && self.session.is_none() {
+                    // No session yet: the choice waits for the one that starts with the next message.
+                    self.pending_roles.push((role, Some(model), effort));
+                    self.say(Msg::ModelForNext);
+                } else {
+                    self.client.request(RequestBody::RoleSet { role: role.clone(), model: Some(model.clone()), effort: effort.clone(), session: self.session.clone(), scope: Some(scope.to_string()) }).await?;
+                    let effort = effort.map(|e| format!(" ({e})")).unwrap_or_default();
+                    self.out.line(&format!("{role} → {model}{effort}"));
+                }
+            }
             // A choice of session left without choosing starts a new one, quietly.
             (Pending::PickSession(_), _) => {}
             // Anything else was refused or left: nothing is done, and it is said.
@@ -513,7 +719,7 @@ impl Console {
             cost,
             host: self.remote.clone(),
             connected,
-            question: self.renderer.question.as_ref().map(|(_, options)| options.clone()),
+            question: self.renderer.asked().map(|(text, options)| crate::tui::Question { text, options }),
         };
         if self.shown.0 != status {
             let _ = screen.send(ToUi::Status(status.clone()));
@@ -760,7 +966,7 @@ impl Console {
                     }
                     // Without a name, the screen asks for one: it is what the list of devices will show.
                     (Some("pair"), None) if self.out.screen().is_some() => {
-                        self.ask(Dialog::Text { title: t(self.lang, Msg::PairNameAsk).to_string(), detail: vec![t(self.lang, Msg::PairNameDetail).to_string()] }, Pending::PairName);
+                        self.ask(Dialog::Text { title: t(self.lang, Msg::PairNameAsk).to_string(), detail: vec![t(self.lang, Msg::PairNameDetail).to_string()], secret: false }, Pending::PairName);
                         return Ok(false);
                     }
                     (Some("pair"), None) => {
@@ -933,20 +1139,28 @@ impl Console {
             }
             "provider" | "providers" => match (argument, parts.next()) {
                 (Some("remove"), Some(name)) => {
-                    self.client.request(RequestBody::ProviderRemove { name: name.to_string() }).await?;
-                    self.say(Msg::ProviderRemoved);
+                    let title = format!("{} {name} ?", self.both("Retirer le fournisseur", "Remove the provider"));
+                    self.ask(Dialog::Confirm { title, detail: vec![self.both("Sa clé est effacée. Les rôles qui utilisaient ses modèles devront en choisir d'autres.", "Its key is erased. The roles that used its models will have to choose others.").to_string()] }, Pending::ProviderRemove(name.to_string()));
                 }
-                (Some("add"), _) => self.say(Msg::ProviderAddHow),
+                // The providers, to choose from: add one, or change one.
                 _ => {
                     let reply = self.client.request(RequestBody::ProviderList).await?;
-                    for provider in reply["providers"].as_array().into_iter().flatten() {
-                        let key = t(self.lang, if provider["has_key"].as_bool().unwrap_or(false) { Msg::ProviderKey } else { Msg::ProviderNoKey });
-                        let kept = provider["models"].as_array().map(Vec::len).unwrap_or(0);
-                        let line = format!("  {} ({}) · {key} · {} {kept}", provider["name"].as_str().unwrap_or(""), provider["kind"].as_str().unwrap_or(""), t(self.lang, Msg::ModelsKept));
-                        self.out.line(&line);
+                    let providers: Vec<(String, String, bool, usize)> = reply["providers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|p| (p["name"].as_str().unwrap_or("").to_string(), p["kind"].as_str().unwrap_or("").to_string(), p["has_key"].as_bool().unwrap_or(false), p["models"].as_array().map(Vec::len).unwrap_or(0)))
+                        .collect();
+                    let mut items = vec![(self.both("＋ Ajouter un fournisseur", "＋ Add a provider").to_string(), "Anthropic, OpenAI, Mistral, OpenRouter, Z.ai, Ollama…".to_string())];
+                    for (name, kind, has_key, kept) in &providers {
+                        let key = t(self.lang, if *has_key { Msg::ProviderKey } else { Msg::ProviderNoKey });
+                        items.push((name.clone(), format!("{kind} · {key} · {} {kept}", t(self.lang, Msg::ModelsKept))));
                     }
-                    self.say(Msg::ProviderAddHow);
-                    self.say(Msg::ModelsHow);
+                    let title = self.both("Fournisseurs de modèles", "Model providers").to_string();
+                    self.ask(Dialog::Pick { title, items }, Pending::ProviderMenu(providers.into_iter().map(|(name, kind, _, _)| (name, kind)).collect()));
+                    if argument == Some("add") {
+                        self.answered(Answer::Picked(0)).await?;
+                    }
                 }
             },
             "models" => {
@@ -1003,6 +1217,29 @@ impl Console {
                     }
                     _ => self.client.request(RequestBody::RoleList { session: self.session.clone() }).await?,
                 };
+                if words.is_empty() && self.out.screen().is_some() {
+                    let mut roles = Vec::new();
+                    let mut items = Vec::new();
+                    for role in ["lead", "developer", "reviewer", "integrator", "solo"] {
+                        let value = &reply["roles"][role];
+                        let model = match value["model"].as_str().filter(|m| !m.is_empty()) {
+                            Some(model) => model.to_string(),
+                            None => value["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", "),
+                        };
+                        let effort = value["effort"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
+                        let origin = match reply["origin"][role].as_str() {
+                            Some("session") => format!("  ← {}", t(self.lang, Msg::LevelSession)),
+                            Some("project") => format!("  ← {}", t(self.lang, Msg::LevelProject)),
+                            _ => String::new(),
+                        };
+                        roles.push(role.to_string());
+                        let model = if model.is_empty() { self.both("comme le chef d'équipe", "same as the lead").to_string() } else { model };
+                        items.push((role.to_string(), format!("{model}{effort}{origin}")));
+                    }
+                    let title = self.both("Quel rôle veux-tu régler ?", "Which role do you want to set?").to_string();
+                    self.ask(Dialog::Pick { title, items }, Pending::RoleRole(roles));
+                    return Ok(false);
+                }
                 for (role, value) in reply["roles"].as_object().into_iter().flatten() {
                     let model = match value["model"].as_str().filter(|m| !m.is_empty()) {
                         Some(model) => model.to_string(),
@@ -1080,6 +1317,11 @@ impl Console {
                 }
                 Dialog::Text { .. } => Answer::Text(text.to_string()),
                 Dialog::Pick { items, .. } => text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|at| *at < items.len()).map(Answer::Picked).unwrap_or(Answer::Cancelled),
+                // Numbers separated by commas; an empty line keeps what was ticked.
+                Dialog::Choose { items, ticked, .. } => {
+                    let typed: Vec<usize> = text.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).filter_map(|n| n.checked_sub(1)).filter(|at| *at < items.len()).collect();
+                    Answer::Chosen(if typed.is_empty() { ticked.iter().enumerate().filter(|(_, t)| **t).map(|(at, _)| at).collect() } else { typed })
+                }
             };
             self.answered(answer).await?;
             return Ok(false);

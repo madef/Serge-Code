@@ -5,6 +5,16 @@ use serge_code_core::i18n::{dollars, number, t, Lang, Msg};
 use serge_code_core::protocol::{EndReason, EventKind, Mode, ServerMessage, Usage};
 use std::collections::VecDeque;
 
+/// A question that waits for its answer.
+struct Asked {
+    id: u64,
+    /// The answers the model suggests; none at all for an authorization.
+    choices: Option<Vec<String>>,
+    /// What a line-by-line terminal shows for it.
+    shown: Vec<String>,
+    text: String,
+}
+
 /// How the quiet lines and the errors are marked.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Paint {
@@ -43,7 +53,7 @@ pub struct Renderer {
     /// Every question still waiting, oldest first, with what was shown for
     /// it: two developers may ask at the same time, and a session may be
     /// loaded while it waits for an answer.
-    waiting: Vec<(u64, Option<Vec<String>>, Vec<String>)>,
+    waiting: Vec<Asked>,
     /// Address of the follow-up site, as this screen must show it.
     pub site: Option<String>,
 }
@@ -143,14 +153,20 @@ impl Renderer {
     /// The lines to print for one message of the service.
     /// A question that no longer waits: answered, withdrawn, or refused by the service.
     pub fn forget_question(&mut self, id: u64) {
-        self.waiting.retain(|(waiting, _, _)| *waiting != id);
-        self.question = self.waiting.first().map(|(id, choices, _)| (*id, choices.clone()));
+        self.waiting.retain(|asked| asked.id != id);
+        self.question = self.waiting.first().map(|asked| (asked.id, asked.choices.clone()));
+    }
+
+    /// The question that waits first: its text and its suggested answers
+    /// (none at all for an authorization).
+    pub fn asked(&self) -> Option<(String, Option<Vec<String>>)> {
+        self.waiting.first().map(|asked| (asked.text.clone(), asked.choices.clone()))
     }
 
     /// The questions that were waiting when a session was loaded, shown
     /// again as they would have been live: they can be answered from here.
     pub fn questions_again(&self) -> Vec<String> {
-        self.waiting.iter().flat_map(|(_, _, shown)| shown.clone()).collect()
+        self.waiting.iter().flat_map(|asked| asked.shown.clone()).collect()
     }
 
     pub fn handle(&mut self, message: &ServerMessage) -> Vec<String> {
@@ -200,8 +216,18 @@ impl Renderer {
                 } else {
                     out.extend(shown.clone());
                 }
-                self.waiting.push((*id, choices, shown));
-                self.question = self.waiting.first().map(|(id, choices, _)| (*id, choices.clone()));
+                // The full-screen console shows the answers in a panel of their
+                // own: the conversation keeps the question alone.
+                let asked = match path {
+                    Some(path) => format!("{} {}", t(self.lang, Msg::AskWrite), path.display()),
+                    None => text.clone(),
+                };
+                if self.paint == Paint::Tags && !replay {
+                    out.truncate(out.len() - shown.len());
+                    out.push(format!("{}? {asked}", crate::tui::TITLE));
+                }
+                self.waiting.push(Asked { id: *id, choices, shown, text: asked });
+                self.question = self.waiting.first().map(|asked| (asked.id, asked.choices.clone()));
             }
             EventKind::Answered { id, allow, text } => {
                 self.forget_question(*id);

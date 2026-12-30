@@ -170,6 +170,19 @@ Sous la ligne de saisie, une ligne grise dit ce que la commande en cours de
 frappe attend et ce qu'elle fait. Coller plusieurs commandes d'un coup les
 lance l'une après l'autre.
 
+Quand le modèle pose une question avec des réponses proposées, elles
+s'affichent dans un cadre au-dessus de la saisie : on choisit avec les
+flèches et Entrée, ou d'un clic, ou on écrit sa propre réponse. Une demande
+d'autorisation se règle de la même façon, par « Autoriser ce dossier » ou
+« Refuser ».
+
+`/providers` ouvre la liste des fournisseurs : en ajouter un (Anthropic,
+OpenAI, Mistral, OpenRouter, Z.ai, Ollama, ou toute API compatible), coller
+sa clé (elle ne s'affiche pas), cocher les modèles à garder. `/model` sans
+argument règle un rôle pas à pas : le rôle, le modèle, l'effort, puis pour
+quoi (cette session, ce projet, partout). Tout cela marche aussi depuis un
+écran distant.
+
 Ce qui ne se défait pas demande confirmation : `/remove`, `/remote close`,
 `/remote revoke`. `/remote pair` sans nom demande le nom de l'appareil.
 

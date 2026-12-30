@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1 (2026-12-30)
+
+- A question of the model shows its suggested answers in a panel: choose
+  with the arrows and Enter, or with a click, or type your own. Menus, lists
+  and yes/no buttons answer to clicks too.
+- `/providers` adds a provider step by step: its kind, its key (typed
+  hidden), the models to keep. `/model` sets a role step by step.
+- A remote screen can add and remove providers: the key travels inside the
+  encrypted channel. `set_folder` moves a session to another project.
+- The protocol document describes changing project and adding a provider
+  from a remote client.
+
 ## 0.3.0 (2026-12-30)
 
 The two faces of the product, redone after its first real use.

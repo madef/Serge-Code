@@ -205,10 +205,9 @@ beyond, new connections are closed at once and the client retries.
   sessions, its port and its list of devices come back as they were.
 - Nothing received for 75 seconds, not even a ping or a pong, means the other
   end is gone: close and reconnect.
-- A remote client can do everything a local one can, except `shutdown`, the
-  `remote_*` requests that change remote access, `site_set`, and `provider_add` /
-  `provider_remove`, which handle API keys: those answer
-  `not_allowed_remotely`.
+- A remote client can do everything a local one can, providers and their
+  keys included, except `shutdown`, the `remote_*` requests that change
+  remote access and `site_set`: those answer `not_allowed_remotely`.
 
 ### What to store, on each side
 
@@ -236,7 +235,7 @@ after pairing.
 - **A paired device has the power of the host's user.** It asks models to run
   commands on the host, with that user's rights: it can therefore read what
   that user can read, the configuration of Serge Code included. The requests
-  that are refused to remote clients (`remote_*`, `provider_add`, `shutdown`)
+  that are refused to remote clients (`remote_*`, `site_set`, `shutdown`)
   keep an honest client in its lane; they are not a wall against a device
   that is hostile. Pair only devices you would let type in your terminal,
   and revoke one that is lost.
@@ -277,6 +276,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `go` | `session` | `started` |
 | `unqueue` | `session`, `message` | `removed` |
 | `stop` | `session` | `stopped` |
+| `set_folder` | `session`, `cwd` | `cwd`. Moves a session to another authorized folder, between two turns; it keeps its conversation. A `folder_changed` event follows |
 | `set_mode` | `session`, `mode` (`auto` or `plan`) | |
 | `remove_session` | `session` | |
 | `authorize_folder` | `path` | `added`, `path` |
@@ -288,7 +288,9 @@ An error is a short code, sometimes followed by `: detail`.
 | `models_set` | `provider`, `models` | |
 | `role_list` | `session`? | `roles`, `team`; with a session, the roles that session uses and `origin`: for each role, `session`, `project` or `global` |
 | `role_set` | `role`, `model`?, `effort`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without) |
-| `provider_add`, `provider_remove` | | local clients only: they handle API keys |
+| `provider_list` | | `providers` (for each: `name`, `kind`, `base_url`, `has_key`, `models` kept), `kinds` (what can be added: `anthropic`, `openai`, `mistral`, `openrouter`, `zai`, `ollama`, `openai-compatible`) |
+| `provider_add` | `name`, `kind`, `key`?, `base_url`? | `models` the provider offers (each with `id`, `known`, `input`, `output` prices), maybe `warning`. The key travels inside the encrypted channel, is stored on the host and never comes back |
+| `provider_remove` | `name` | |
 | `site_set` | `bind`?, `port`?, `public_url`? | `enabled`, `listening`, `bind`, `port`, `public_url`, `local_only`; local clients only. Without a field, the state of the follow-up site; with one, moves it or records its public address (`""` forgets it) |
 | `remote_status` | | `open`, `port`, `bind`, `addresses` (what a device can be given: the recorded public address first, then the ones the port listens on), `local_only` (true when only the host itself can reach the port), `max_devices`, `fingerprint`, `pairing`, `devices` |
 | `remote_open` | `bind`?, `port`?, `address`? | `open`, `port`, `bind`, `addresses`, `local_only`; local clients only. The three fields move the port or record the public address (`""` forgets it) and are kept |
@@ -352,6 +354,24 @@ nor `text`. A client must then stop treating what the user types as an answer.
 In the same way, a `turn_ended` event means that no question of that turn
 waits any more. Several questions may wait at the same time (two developers
 asking for two folders): keep them all, and answer each by its `id`.
+
+### Changing project
+
+A session works in one folder. To work on another project, a client does
+what the console does: `list_projects` gives the Git repositories found
+under the authorized folders, and `new_session` with the chosen `cwd` starts
+a session there (`authorize_folder` first if the folder is not authorized
+yet; the console asks its user). A client that prefers to keep one
+conversation and move it can use `set_folder` instead.
+
+### Adding a provider from a remote client
+
+`provider_list` says which kinds exist and which providers already have a
+key. `provider_add` records one with its key and answers the models it
+offers; `models_set` keeps the ones chosen; `role_set` then gives a model to
+a role, for the session, the project or everything. That is the whole path
+from "no key" to "this session runs on that model", and all of it is open
+to a paired device.
 
 ### Modes
 

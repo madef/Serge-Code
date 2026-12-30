@@ -245,8 +245,9 @@ impl Service {
     }
 
     async fn handle(self: &Arc<Self>, body: RequestBody, out: &UnboundedSender<String>, follows: &mut HashMap<String, JoinHandle<()>>, origin: &Origin) -> Result<Value> {
-        // A remote screen does everything a local one does, except stopping
-        // the service and managing remote access itself.
+        // A remote screen does everything a local one does, providers and
+        // their keys included (the channel is encrypted from end to end),
+        // except stopping the service and managing remote access itself.
         let local_only = matches!(
             body,
             RequestBody::Shutdown
@@ -255,8 +256,6 @@ impl Service {
                 | RequestBody::RemoteClose
                 | RequestBody::RemotePair { .. }
                 | RequestBody::RemoteRevoke { .. }
-                | RequestBody::ProviderAdd { .. }
-                | RequestBody::ProviderRemove { .. }
         );
         if local_only && matches!(origin, Origin::Remote { .. }) {
             bail!("not_allowed_remotely");
@@ -473,6 +472,17 @@ impl Service {
             RequestBody::SetMode { session, mode } => {
                 self.session(&session)?.set_mode(mode);
                 Ok(Value::Null)
+            }
+            RequestBody::SetFolder { session, cwd } => {
+                let cwd = cwd.canonicalize().with_context(|| format!("{}", cwd.display()))?;
+                if !cwd.is_dir() {
+                    bail!("{} is not a folder", cwd.display());
+                }
+                if !self.shared.config.read().unwrap().is_allowed(&cwd) {
+                    bail!("folder_not_authorized: {}", cwd.display());
+                }
+                self.session(&session)?.set_folder(cwd.clone())?;
+                Ok(json!({"cwd": cwd}))
             }
             RequestBody::RemoveSession { session } => {
                 let removed = self.sessions.lock().unwrap().remove(&session).with_context(|| format!("unknown_session: {session}"))?;

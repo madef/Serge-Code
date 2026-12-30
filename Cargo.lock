@@ -2818,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "serge-code"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "serge-code-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-trait",

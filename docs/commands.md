@@ -220,7 +220,11 @@ changes, it pairs again with a new token.
 ## Publishing the follow-up site
 
 The site shows the before/after screenshots, the documents and the mock-ups
-of the projects, never a conversation. It has **no password** and by default
+of the projects, never a conversation. Every page keeps the list of projects
+on its side. Screenshots are compared in a viewer: pick the page, the width
+(phone, tablet, desktop) and the versions, then see them side by side, or two
+at a time under a divider moved with the mouse, a finger or the arrow keys.
+Documents open in a reader with their table of contents. It has **no password** and by default
 listens on the machine itself only.
 
 ```

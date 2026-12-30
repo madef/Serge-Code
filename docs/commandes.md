@@ -222,7 +222,12 @@ s'associe de nouveau avec un nouveau jeton.
 ## Publier le site de suivi
 
 Le site montre les avant-après, les documents et les maquettes des projets,
-jamais une conversation. Il n'a **aucun mot de passe** et n'écoute par défaut
+jamais une conversation. Chaque page garde la liste des projets sur le côté.
+Les captures se comparent dans une visionneuse : on choisit la page, la
+largeur (téléphone, tablette, bureau) et les versions, puis on les voit côte
+à côte, ou deux à la fois sous une réglette qui se déplace à la souris, au
+doigt ou aux flèches. Les documents s'ouvrent dans un lecteur avec leur
+sommaire. Il n'a **aucun mot de passe** et n'écoute par défaut
 que sur la machine elle-même.
 
 ```

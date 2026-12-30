@@ -26,7 +26,20 @@ The two faces of the product, redone after its first real use.
 
 ### Follow-up site
 
-- Redesigned: see below.
+- A design: dark, one theme, plain CSS and a little plain JavaScript, all
+  served by the site itself (no framework, no external font).
+- Every page has the list of projects on its side: changing project is one
+  click. The home page shows projects with their latest screenshot.
+- A viewer for screenshots, for a project (every set of every session,
+  worktree sessions included) and for a session: pick the page and the width
+  (phone, tablet, desktop), pick the versions, and see them side by side, or
+  two of them under a divider that slides with the mouse, a finger or the
+  arrow keys.
+- A reader for documents: the tree of documents, a table of contents,
+  code blocks, tables, previous and next.
+- A gallery of mock-ups, each shown at phone, tablet or desktop width.
+- Scripts and styles run only with a nonce the site gives each page;
+  document pages run no script at all.
 
 ## 0.2.0 (2026-12-30)
 

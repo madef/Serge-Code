@@ -1,0 +1,721 @@
+//! The chain: a lead that understands the request and hands out the work,
+//! developers that do it, a reviewer that compares the result with the
+//! request, and the project's own checks. No code reaches the user without a
+//! review and the checks.
+
+use crate::agent::{answer_handoff, run_turn, Sink, Turn};
+use crate::catalog;
+use crate::config::Config;
+use crate::prompt;
+use crate::protocol::{EndReason, EventKind, RoleUsage, Usage};
+use crate::provider::{Message, Providers, ToolSpec};
+use crate::tools::{self, clip, Access, ToolContext};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::Stdio;
+use tokio_util::sync::CancellationToken;
+
+pub struct Chain {
+    pub providers: Providers,
+    pub config: Config,
+    /// What the developers may touch. The lead and the reviewer only read.
+    pub tools: ToolContext,
+    pub cancel: CancellationToken,
+}
+
+pub struct ChainOutcome {
+    pub reason: EndReason,
+    pub roles: Vec<RoleUsage>,
+}
+
+/// What each role spent.
+#[derive(Default)]
+struct Ledger {
+    roles: Vec<RoleUsage>,
+}
+
+impl Ledger {
+    fn add(&mut self, role: &str, model: &str, usage: &Usage) {
+        if usage.requests == 0 {
+            return;
+        }
+        match self.roles.iter_mut().find(|r| r.role == role && r.model == model) {
+            Some(entry) => entry.usage.add(usage),
+            None => self.roles.push(RoleUsage { role: role.into(), model: model.into(), usage: *usage, cost_usd: None }),
+        }
+    }
+
+    fn finish(mut self) -> Vec<RoleUsage> {
+        for entry in &mut self.roles {
+            entry.cost_usd = catalog::cost_usd(&entry.model, &entry.usage);
+        }
+        self.roles
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Plan {
+    tasks: Vec<Task>,
+    #[serde(default)]
+    checks: Vec<String>,
+    #[serde(default)]
+    criteria: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Task {
+    title: String,
+    brief: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+fn delegate_spec(config: &Config) -> ToolSpec {
+    let (models, efforts) = config.roles.developer_choices();
+    let mut task = json!({
+        "title": {"type": "string", "description": "A few words"},
+        "brief": {"type": "string", "description": "Everything the developer needs: files, the exact change, constraints, how to check"},
+        "files": {"type": "array", "items": {"type": "string"}, "description": "Files this task reads or changes"},
+        "model": {"type": "string", "enum": models},
+    });
+    if !efforts.is_empty() {
+        task["effort"] = json!({"type": "string", "enum": efforts});
+    }
+    ToolSpec {
+        name: "delegate",
+        description: "Hand the work to developers, then get back their reports, the review, the result of the checks and the diff. Call it alone.",
+        parameters: json!({"type": "object", "properties": {
+            "tasks": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": task, "required": ["title", "brief"]}},
+            "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that prove the result, run from the working directory"},
+            "criteria": {"type": "array", "items": {"type": "string"}, "description": "What must be true at the end"}
+        }, "required": ["tasks"]}),
+    }
+}
+
+fn review_spec() -> ToolSpec {
+    ToolSpec {
+        name: "submit_review",
+        description: "Give your verdict on the change. Call it once, at the end.",
+        parameters: json!({"type": "object", "properties": {
+            "approved": {"type": "boolean", "description": "True only if the change can go to the user as it is"},
+            "remarks": {"type": "array", "items": {"type": "string"}, "description": "One remark per problem: the file, the problem, what to do instead. Empty when approved."}
+        }, "required": ["approved", "remarks"]}),
+    }
+}
+
+/// The developers the lead may choose, with what the catalogue knows of them.
+fn developers_text(config: &Config) -> String {
+    let (models, efforts) = config.roles.developer_choices();
+    let mut lines: Vec<String> = models
+        .iter()
+        .map(|model| match catalog::lookup(model) {
+            Some(info) => format!("- {model}: ${} per million input tokens, ${} per million output tokens", info.input, info.output),
+            None => format!("- {model}"),
+        })
+        .collect();
+    if !efforts.is_empty() {
+        lines.push(format!("Efforts, from cheapest to most careful: {}", efforts.join(", ")));
+    }
+    lines.join("\n")
+}
+
+/// Sub-agents report as detail: their text is not part of the conversation,
+/// and it is not streamed.
+struct RoleSink<'a> {
+    inner: &'a dyn Sink,
+    role: &'static str,
+}
+
+impl Sink for RoleSink<'_> {
+    fn event(&self, kind: EventKind) {
+        match kind {
+            EventKind::AssistantText { text } => self.inner.event(EventKind::AgentText { role: self.role.into(), text }),
+            other => self.inner.event(other),
+        }
+    }
+
+    fn delta(&self, _text: &str) {}
+}
+
+async fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git").args(args).current_dir(cwd).stdin(Stdio::null()).stderr(Stdio::null()).output().await.ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// The state of the working tree before the developers touch it.
+struct Baseline {
+    /// A commit holding the tracked files as they were, uncommitted changes included.
+    commit: Option<String>,
+    untracked: Vec<String>,
+}
+
+async fn baseline(cwd: &Path) -> Option<Baseline> {
+    if git(cwd, &["rev-parse", "--is-inside-work-tree"]).await?.trim() != "true" {
+        return None;
+    }
+    // `stash create` writes a commit object and changes nothing else.
+    let mut commit = git(cwd, &["stash", "create"]).await.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if commit.is_none() {
+        commit = git(cwd, &["rev-parse", "HEAD"]).await.map(|s| s.trim().to_string());
+    }
+    let untracked = untracked(cwd).await;
+    Some(Baseline { commit, untracked })
+}
+
+async fn untracked(cwd: &Path) -> Vec<String> {
+    git(cwd, &["ls-files", "--others", "--exclude-standard"]).await.map(|out| out.lines().map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// What changed since the baseline: a short summary and the full diff.
+async fn changes(cwd: &Path, base: &Baseline) -> (String, String) {
+    let (mut stat, mut diff) = (String::new(), String::new());
+    if let Some(commit) = &base.commit {
+        stat = git(cwd, &["diff", "--stat", commit]).await.unwrap_or_default();
+        diff = git(cwd, &["diff", commit]).await.unwrap_or_default();
+    }
+    for file in untracked(cwd).await {
+        if base.untracked.contains(&file) {
+            continue;
+        }
+        stat.push_str(&format!(" {file} (new file)\n"));
+        let content = match tokio::fs::read(cwd.join(&file)).await {
+            Ok(bytes) if !bytes.iter().take(8192).any(|b| *b == 0) => String::from_utf8_lossy(&bytes).chars().take(20_000).collect(),
+            _ => "[binary or unreadable]".to_string(),
+        };
+        diff.push_str(&format!("\n--- new file: {file} ---\n{content}\n"));
+    }
+    (stat, diff)
+}
+
+fn last_text(history: &[Message]) -> Option<String> {
+    history.iter().rev().find_map(|m| match m {
+        Message::Assistant { content, .. } if !content.trim().is_empty() => Some(content.clone()),
+        _ => None,
+    })
+}
+
+fn bullet(items: &[String]) -> String {
+    items.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n")
+}
+
+struct CheckResult {
+    command: String,
+    ok: bool,
+    output: String,
+}
+
+impl CheckResult {
+    /// The shell could not run the command (not found, not executable): the
+    /// check is wrong, not the code, and no developer can fix that.
+    fn unrunnable(&self) -> bool {
+        !self.ok && (self.output.starts_with("exit code 127") || self.output.starts_with("exit code 126"))
+    }
+}
+
+struct Worker {
+    turn: Turn,
+    history: Vec<Message>,
+    model: String,
+    report: String,
+}
+
+struct Delegation<'a> {
+    chain: &'a Chain,
+    sink: &'a dyn Sink,
+    ledger: &'a mut Ledger,
+    request: &'a str,
+}
+
+impl Delegation<'_> {
+    fn stopped(&self) -> bool {
+        self.chain.cancel.is_cancelled()
+    }
+
+    fn developer(&self, model: &str, effort: Option<String>) -> Result<Turn, String> {
+        let (provider, name) = self.chain.providers.resolve(model).map_err(|e| format!("{e:#}"))?;
+        Ok(Turn {
+            provider,
+            model: name,
+            effort,
+            tools: ToolContext { access: Access::Full, ..self.chain.tools.clone() },
+            max_steps: self.chain.config.chain.max_steps,
+            cancel: self.chain.cancel.clone(),
+            handoff_tools: Vec::new(),
+        })
+    }
+
+    async fn work(&mut self, worker: &mut Worker) {
+        let outcome = run_turn(&worker.turn, &mut worker.history, &RoleSink { inner: self.sink, role: "developer" }).await;
+        self.ledger.add("developer", &worker.model, &outcome.usage);
+        worker.report = match outcome.reason {
+            EndReason::Done => last_text(&worker.history).unwrap_or_else(|| "[no report]".into()),
+            EndReason::Error => "[the developer stopped on an error from its provider; its work may be unfinished]".into(),
+            EndReason::StepLimit => "[the developer reached the step limit; its work may be unfinished]".into(),
+            EndReason::Stopped => "[stopped by the user]".into(),
+        };
+    }
+
+    async fn run_checks(&self, commands: &[String]) -> Vec<CheckResult> {
+        let mut results = Vec::new();
+        for command in commands {
+            if self.stopped() {
+                break;
+            }
+            let arguments = json!({"command": command, "timeout_seconds": 900}).to_string();
+            let output = tools::run(&self.chain.tools, "run_command", &arguments, &self.chain.cancel).await;
+            self.sink.event(EventKind::Check { command: command.clone(), ok: output.ok, summary: output.summary.clone() });
+            results.push(CheckResult { command: command.clone(), ok: output.ok, output: output.content });
+        }
+        results
+    }
+
+    /// Asks the reviewer. `None`: no verdict could be had.
+    async fn review(&mut self, plan: &Plan, stat: &str, diff: &str, checks: &[CheckResult], earlier: &[String]) -> Option<(bool, Vec<String>)> {
+        let role = self.chain.config.roles.reviewer_role();
+        let (provider, model) = match self.chain.providers.resolve(&role.model) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.sink.event(EventKind::Error { message: format!("no review: {error:#}") });
+                return None;
+            }
+        };
+        let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
+        self.sink.event(EventKind::Stage { role: "reviewer".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
+        let cwd = &self.chain.tools.cwd;
+        let mut input = format!("The user's request:\n{}\n\nThe lead's plan:\n", self.request);
+        for (index, task) in plan.tasks.iter().enumerate() {
+            input.push_str(&format!("{}. {}: {}\n", index + 1, task.title, task.brief));
+        }
+        if !plan.criteria.is_empty() {
+            input.push_str(&format!("\nWhat must be true at the end:\n{}\n", bullet(&plan.criteria)));
+        }
+        if !checks.is_empty() {
+            input.push_str("\nChecks run after the change:\n");
+            for check in checks {
+                input.push_str(&format!("$ {} → {}\n", check.command, if check.ok { "passed" } else { "FAILED" }));
+            }
+        }
+        if !earlier.is_empty() {
+            input.push_str(&format!("\nRemarks of the previous review; make sure they were dealt with:\n{}\n", bullet(earlier)));
+        }
+        input.push_str(&format!("\nFiles changed:\n{stat}\nThe diff:\n{}", clip(diff)));
+        let turn = Turn {
+            provider,
+            model,
+            effort,
+            tools: ToolContext { access: Access::Read, ..self.chain.tools.clone() },
+            max_steps: self.chain.config.chain.max_steps,
+            cancel: self.chain.cancel.clone(),
+            handoff_tools: vec![review_spec()],
+        };
+        let mut history = vec![Message::System { content: prompt::reviewer_prompt(cwd, &self.chain.tools.roots) }, Message::User { content: input }];
+        for _ in 0..2 {
+            let outcome = run_turn(&turn, &mut history, &RoleSink { inner: self.sink, role: "reviewer" }).await;
+            self.ledger.add("reviewer", &role.model, &outcome.usage);
+            if let Some((calls, index)) = outcome.handoff {
+                let verdict: Value = serde_json::from_str(&calls[index].arguments).unwrap_or(Value::Null);
+                let remarks: Vec<String> = verdict["remarks"]
+                    .as_array()
+                    .map(|list| list.iter().map(|r| r.as_str().map(str::to_string).unwrap_or_else(|| r.to_string())).filter(|r| !r.trim().is_empty()).collect())
+                    .unwrap_or_default();
+                // A verdict with remarks is not an approval, whatever the flag says.
+                let approved = verdict["approved"].as_bool().unwrap_or(false) && remarks.is_empty();
+                self.sink.event(EventKind::Review { approved, remarks: remarks.clone() });
+                return Some((approved, remarks));
+            }
+            if outcome.reason != EndReason::Done {
+                break;
+            }
+            history.push(Message::User { content: "Finish by calling submit_review with your verdict.".into() });
+        }
+        None
+    }
+
+    async fn run(&mut self, arguments: &str) -> String {
+        let plan: Plan = match serde_json::from_str(arguments) {
+            Ok(plan) => plan,
+            Err(error) => return format!("Error: the arguments of delegate are not valid ({error}). Send tasks as a list of objects with a title and a brief."),
+        };
+        if plan.tasks.is_empty() {
+            return "Error: give at least one task.".into();
+        }
+        let config = &self.chain.config;
+        let (models, efforts) = config.roles.developer_choices();
+        let default_effort = efforts.iter().find(|e| *e == "high").or(efforts.last()).cloned();
+        let cwd = self.chain.tools.cwd.clone();
+        let roots = self.chain.tools.roots.clone();
+        let base = baseline(&cwd).await;
+        let total = plan.tasks.len();
+        let outline: Vec<String> = plan.tasks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t.title)).collect();
+
+        let mut workers: Vec<Worker> = Vec::new();
+        for (index, task) in plan.tasks.iter().enumerate() {
+            let model = task.model.clone().filter(|m| models.contains(m)).unwrap_or_else(|| models[0].clone());
+            let effort = task.effort.clone().filter(|e| efforts.contains(e)).or_else(|| default_effort.clone()).map(|e| catalog::fit_effort(&model, &e));
+            let turn = match self.developer(&model, effort.clone()) {
+                Ok(turn) => turn,
+                Err(error) => return format!("Error: {error}"),
+            };
+            let title = if total > 1 { format!("{}/{total} {}", index + 1, task.title) } else { task.title.clone() };
+            self.sink.event(EventKind::Stage { role: "developer".into(), title, model: model.clone(), effort });
+            let mut brief = format!("Task: {}\n\n{}\n", task.title, task.brief);
+            if !task.files.is_empty() {
+                brief.push_str(&format!("\nFiles concerned: {}\n", task.files.join(", ")));
+            }
+            if total > 1 {
+                brief.push_str(&format!("\nThe whole work is split into these tasks; you do only number {}:\n{}\n", index + 1, outline.join("\n")));
+            }
+            if !plan.criteria.is_empty() {
+                brief.push_str(&format!("\nWhat must be true at the end of the whole work:\n{}\n", bullet(&plan.criteria)));
+            }
+            if !plan.checks.is_empty() {
+                brief.push_str(&format!("\nChecks that will be run after your work:\n{}\n", plan.checks.iter().map(|c| format!("$ {c}")).collect::<Vec<_>>().join("\n")));
+            }
+            let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots) }, Message::User { content: brief }];
+            let mut worker = Worker { turn, history, model, report: String::new() };
+            self.work(&mut worker).await;
+            workers.push(worker);
+            if self.stopped() {
+                return "Stopped by the user.".into();
+            }
+        }
+
+        let rounds = config.chain.review_rounds.max(1);
+        let mut round = 0;
+        let (mut stat, mut diff);
+        let mut checks: Vec<CheckResult>;
+        let mut verdict: Option<(bool, Vec<String>)> = None;
+        let mut earlier: Vec<String> = Vec::new();
+        // The diff of the previous round, to see whether a fix changed anything.
+        let mut reviewed: Option<String> = None;
+        loop {
+            round += 1;
+            (stat, diff) = match &base {
+                Some(base) => changes(&cwd, base).await,
+                None => (String::new(), String::new()),
+            };
+            checks = self.run_checks(&plan.checks).await;
+            if self.stopped() {
+                return "Stopped by the user.".into();
+            }
+            if base.is_some() && stat.trim().is_empty() {
+                verdict = None;
+                break;
+            }
+            let same_diff = base.is_some() && reviewed.as_deref() == Some(diff.as_str());
+            // The same diff gets the same verdict: no second review of it.
+            if !(same_diff && verdict.is_some()) {
+                let shown = if base.is_some() {
+                    diff.clone()
+                } else {
+                    let reports: Vec<String> = workers.iter().map(|w| w.report.clone()).collect();
+                    format!("[this folder is not a Git repository: no diff. Read the files the developers name in their reports.]\n{}", reports.join("\n\n"))
+                };
+                verdict = self.review(&plan, &stat, &shown, &checks, &earlier).await;
+                if self.stopped() {
+                    return "Stopped by the user.".into();
+                }
+            }
+            let failed: Vec<&CheckResult> = checks.iter().filter(|c| !c.ok && !c.unrunnable()).collect();
+            let approved = verdict.as_ref().map(|(approved, _)| *approved).unwrap_or(true);
+            // Stop when all is well, when the rounds are spent, or when the
+            // last fix changed nothing: asking again would only cost more.
+            if (approved && failed.is_empty()) || round >= rounds || (same_diff && round > 1) {
+                break;
+            }
+            reviewed = Some(diff.clone());
+            let remarks = verdict.as_ref().map(|(_, remarks)| remarks.clone()).unwrap_or_default();
+            let mut fix = String::from("Your work was reviewed and checked. Fix what follows, run the checks again, then report.\n");
+            if !remarks.is_empty() {
+                fix.push_str(&format!("\nRemarks of the reviewer:\n{}\n", bullet(&remarks)));
+            }
+            for check in &failed {
+                fix.push_str(&format!("\nThis check failed:\n$ {}\n{}\n", check.command, check.output));
+            }
+            earlier = remarks;
+            if workers.len() == 1 {
+                let mut worker = workers.remove(0);
+                self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: worker.model.clone(), effort: worker.turn.effort.clone() });
+                worker.history.push(Message::User { content: fix });
+                self.work(&mut worker).await;
+                workers.push(worker);
+            } else {
+                // Several developers worked: a fresh one gets the whole picture.
+                let model = models[0].clone();
+                let effort = efforts.last().cloned().map(|e| catalog::fit_effort(&model, &e));
+                let turn = match self.developer(&model, effort.clone()) {
+                    Ok(turn) => turn,
+                    Err(error) => return format!("Error: {error}"),
+                };
+                self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: model.clone(), effort });
+                let brief = format!("Other developers did this work:\n{}\n\n{fix}\nThe changes so far:\n{}", outline.join("\n"), clip(&diff));
+                let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots) }, Message::User { content: brief }];
+                let mut worker = Worker { turn, history, model, report: String::new() };
+                self.work(&mut worker).await;
+                workers.push(worker);
+            }
+            if self.stopped() {
+                return "Stopped by the user.".into();
+            }
+        }
+
+        let mut report = String::from("Report of the delegation.\n\nDevelopers:\n");
+        for (index, worker) in workers.iter().enumerate() {
+            let title = plan.tasks.get(index).map(|t| t.title.as_str()).unwrap_or("fix");
+            report.push_str(&format!("{}. {title} ({}):\n{}\n\n", index + 1, worker.model, worker.report));
+        }
+        match &verdict {
+            Some((true, _)) => report.push_str(&format!("Review: approved at round {round}.\n")),
+            Some((false, remarks)) => report.push_str(&format!("Review: NOT approved after {round} round(s). Open remarks:\n{}\n", bullet(remarks))),
+            None if base.is_some() && stat.trim().is_empty() => report.push_str("Review: none, because no file was changed.\n"),
+            None => report.push_str("Review: the reviewer gave no verdict.\n"),
+        }
+        if checks.is_empty() {
+            report.push_str("Checks: none were given.\n");
+        }
+        for check in &checks {
+            if check.ok {
+                report.push_str(&format!("Check passed: $ {}\n", check.command));
+            } else if check.unrunnable() {
+                report.push_str(&format!("Check COULD NOT RUN (the command does not exist on this machine, so it proves nothing): $ {}\n{}\n", check.command, first_lines(&check.output, 5)));
+            } else {
+                report.push_str(&format!("Check FAILED: $ {}\n{}\n", check.command, first_lines(&check.output, 60)));
+            }
+        }
+        if base.is_some() {
+            report.push_str(&format!("\nFiles changed:\n{stat}\nThe diff:\n{}\n", clip(&diff)));
+        } else {
+            report.push_str("\nThis folder is not a Git repository: there is no diff. Read the files to verify.\n");
+        }
+        report.push_str("\nNow verify each criterion yourself, then answer the user, or call delegate again with a precise fix.");
+        report
+    }
+}
+
+fn first_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= count {
+        return text.to_string();
+    }
+    let tail = &lines[lines.len() - count..];
+    format!("[…]\n{}", tail.join("\n"))
+}
+
+/// Runs a turn of the whole team. `history` is the lead's conversation and
+/// already ends with the user's message.
+pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sink) -> ChainOutcome {
+    let mut ledger = Ledger::default();
+    let config = &chain.config;
+    let lead_model = config.roles.lead.model.clone();
+    let (provider, model) = match chain.providers.resolve(&lead_model) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            sink.event(EventKind::Error { message: format!("{error:#}") });
+            return ChainOutcome { reason: EndReason::Error, roles: Vec::new() };
+        }
+    };
+    let plan_only = chain.tools.access == Access::Read;
+    let system = Message::System { content: prompt::lead_prompt(&chain.tools.cwd, &chain.tools.roots, plan_only, &developers_text(config)) };
+    match history.first_mut() {
+        Some(first @ Message::System { .. }) => *first = system,
+        _ => history.insert(0, system),
+    }
+    let request = history
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::User { content } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let lead = Turn {
+        provider,
+        model,
+        effort: config.roles.lead.effort.as_deref().map(|e| catalog::fit_effort(&lead_model, e)),
+        tools: ToolContext { access: if plan_only { Access::Read } else { Access::ReadAndRun }, ..chain.tools.clone() },
+        max_steps: config.chain.max_steps,
+        cancel: chain.cancel.clone(),
+        handoff_tools: if plan_only { Vec::new() } else { vec![delegate_spec(config)] },
+    };
+    let mut delegations = 0;
+    loop {
+        let outcome = run_turn(&lead, history, sink).await;
+        ledger.add("lead", &lead_model, &outcome.usage);
+        let Some((calls, index)) = outcome.handoff else {
+            return ChainOutcome { reason: outcome.reason, roles: ledger.finish() };
+        };
+        delegations += 1;
+        if delegations > config.chain.max_delegations {
+            answer_handoff(history, &calls, index, "Not run: the limit of delegations for one turn is reached.".into());
+            return ChainOutcome { reason: EndReason::StepLimit, roles: ledger.finish() };
+        }
+        let report = Delegation { chain, sink, ledger: &mut ledger, request: &request }.run(&calls[index].arguments).await;
+        answer_handoff(history, &calls, index, report);
+        if chain.cancel.is_cancelled() {
+            return ChainOutcome { reason: EndReason::Stopped, roles: ledger.finish() };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tests::{call, say, Recorder};
+    use crate::provider::scripted::Scripted;
+    use std::sync::Arc;
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "start\n").unwrap();
+        for args in [vec!["init", "-q"], vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "start"]] {
+            assert!(std::process::Command::new("git").args(&args).current_dir(dir.path()).status().unwrap().success());
+        }
+        dir
+    }
+
+    fn chain(dir: &Path, provider: Arc<Scripted>, access: Access) -> Chain {
+        let mut config = Config::default();
+        config.roles.lead.model = "test/lead".into();
+        config.roles.developer.models = vec!["test/dev".into()];
+        config.roles.reviewer = Some(crate::config::Role { model: "test/reviewer".into(), ..Default::default() });
+        let mut tools = crate::tools::test_context(dir);
+        tools.access = access;
+        Chain { providers: Providers::single("test", provider), config, tools, cancel: CancellationToken::new() }
+    }
+
+    #[tokio::test]
+    async fn a_remark_and_a_failed_check_go_back_to_the_developer() {
+        let dir = repo();
+        let plan = r#"{"tasks":[{"title":"Create the file","brief":"Write out.txt saying good."}],"checks":["test -f out.txt","grep -q good out.txt"],"criteria":["out.txt says good"]}"#;
+        let provider = Arc::new(Scripted::new(vec![
+            call("l1", "delegate", plan),
+            call("d1", "write_file", r#"{"path":"out.txt","content":"bad\n"}"#),
+            say("Wrote out.txt."),
+            call("r1", "submit_review", r#"{"approved":false,"remarks":["out.txt: it says bad, it must say good"]}"#),
+            call("d2", "edit_file", r#"{"path":"out.txt","old_string":"bad","new_string":"good"}"#),
+            say("Fixed."),
+            call("r2", "submit_review", r#"{"approved":true,"remarks":[]}"#),
+            say("Done: out.txt is there and says good."),
+        ]));
+        let chain = chain(dir.path(), provider.clone(), Access::Full);
+        let mut history = vec![Message::User { content: "Create out.txt saying good".into() }];
+        let sink = Recorder::default();
+        let outcome = run_chain(&chain, &mut history, &sink).await;
+
+        assert_eq!(outcome.reason, EndReason::Done);
+        assert_eq!(std::fs::read_to_string(dir.path().join("out.txt")).unwrap(), "good\n");
+        let spent = |role: &str| outcome.roles.iter().find(|r| r.role == role).map(|r| r.usage.requests).unwrap_or(0);
+        assert_eq!((spent("lead"), spent("developer"), spent("reviewer")), (2, 4, 2));
+
+        let events = sink.events.lock().unwrap();
+        let checks: Vec<bool> = events.iter().filter_map(|e| match e { EventKind::Check { ok, .. } => Some(*ok), _ => None }).collect();
+        assert_eq!(checks, [true, false, true, true]);
+        let reviews: Vec<bool> = events.iter().filter_map(|e| match e { EventKind::Review { approved, .. } => Some(*approved), _ => None }).collect();
+        assert_eq!(reviews, [false, true]);
+        // Only the lead speaks to the user.
+        let said: Vec<&String> = events.iter().filter_map(|e| match e { EventKind::AssistantText { text } => Some(text), _ => None }).collect();
+        assert_eq!(said, ["Done: out.txt is there and says good."]);
+
+        let requests = provider.requests.lock().unwrap();
+        // The lead cannot write; the developer can; the reviewer reads and gives a verdict.
+        let names = |i: usize| requests[i].tools.iter().map(|t| t.name).collect::<Vec<_>>();
+        assert!(names(0).contains(&"delegate") && names(0).contains(&"run_command") && !names(0).contains(&"edit_file"));
+        assert!(names(1).contains(&"edit_file") && !names(1).contains(&"delegate"));
+        assert!(names(3).contains(&"submit_review") && !names(3).contains(&"run_command"));
+        // The reviewer sees the request, the new file and the failed check.
+        let Message::User { content: review_input } = &requests[3].messages[1] else { panic!("no review input") };
+        assert!(review_input.contains("Create out.txt saying good") && review_input.contains("new file: out.txt") && review_input.contains("FAILED"));
+        // The developer gets the remark and the failing check back.
+        let Message::User { content: fix } = requests[4].messages.last().unwrap() else { panic!("no fix") };
+        assert!(fix.contains("it must say good") && fix.contains("grep -q good out.txt"));
+        // The lead gets the whole report.
+        let Message::Tool { content: report, .. } = requests[7].messages.last().unwrap() else { panic!("no report") };
+        assert!(report.contains("Review: approved at round 2") && report.contains("Check passed: $ grep -q good out.txt") && report.contains("out.txt (new file)"));
+    }
+
+    #[tokio::test]
+    async fn a_check_that_cannot_run_does_not_send_the_developer_in_circles() {
+        let dir = repo();
+        let plan = r#"{"tasks":[{"title":"Create the file","brief":"Write out.txt."}],"checks":["no-such-command-here --version"]}"#;
+        let provider = Arc::new(Scripted::new(vec![
+            call("l1", "delegate", plan),
+            call("d1", "write_file", r#"{"path":"out.txt","content":"x\n"}"#),
+            say("Wrote out.txt."),
+            call("r1", "submit_review", r#"{"approved":true,"remarks":[]}"#),
+            say("Done, but the check could not run."),
+        ]));
+        let chain = chain(dir.path(), provider.clone(), Access::Full);
+        let mut history = vec![Message::User { content: "Create out.txt".into() }];
+        let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
+        assert_eq!(outcome.reason, EndReason::Done);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5, "one developer pass and one review, no fix round");
+        let Message::Tool { content: report, .. } = requests[4].messages.last().unwrap() else { panic!("no report") };
+        assert!(report.contains("Check COULD NOT RUN"));
+    }
+
+    #[tokio::test]
+    async fn a_fix_that_changes_nothing_ends_the_rounds_and_is_not_reviewed_again() {
+        let dir = repo();
+        let plan = r#"{"tasks":[{"title":"Create the file","brief":"Write out.txt."}],"checks":["grep -q good out.txt"]}"#;
+        let provider = Arc::new(Scripted::new(vec![
+            call("l1", "delegate", plan),
+            call("d1", "write_file", r#"{"path":"out.txt","content":"bad\n"}"#),
+            say("Wrote out.txt."),
+            call("r1", "submit_review", r#"{"approved":true,"remarks":[]}"#),
+            say("I cannot make this check pass."),
+            say("The check still fails."),
+        ]));
+        let chain = chain(dir.path(), provider.clone(), Access::Full);
+        let mut history = vec![Message::User { content: "Create out.txt".into() }];
+        let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
+        assert_eq!(outcome.reason, EndReason::Done);
+        let reviews = outcome.roles.iter().find(|r| r.role == "reviewer").unwrap().usage.requests;
+        assert_eq!(reviews, 1);
+        let requests = provider.requests.lock().unwrap();
+        let Message::Tool { content: report, .. } = requests[5].messages.last().unwrap() else { panic!("no report") };
+        assert!(report.contains("Check FAILED: $ grep -q good out.txt"));
+    }
+
+    #[tokio::test]
+    async fn the_lead_answers_a_question_alone() {
+        let dir = repo();
+        let provider = Arc::new(Scripted::new(vec![call("l1", "read_file", r#"{"path":"README.md"}"#), say("It says start.")]));
+        let chain = chain(dir.path(), provider, Access::Full);
+        let mut history = vec![Message::User { content: "What does the README say?".into() }];
+        let sink = Recorder::default();
+        let outcome = run_chain(&chain, &mut history, &sink).await;
+        assert_eq!(outcome.reason, EndReason::Done);
+        assert_eq!(outcome.roles.len(), 1);
+        assert!(!sink.events.lock().unwrap().iter().any(|e| matches!(e, EventKind::Stage { .. })));
+    }
+
+    #[tokio::test]
+    async fn plan_mode_gives_the_lead_no_way_to_delegate() {
+        let dir = repo();
+        let provider = Arc::new(Scripted::new(vec![say("Plan: change README.md.")]));
+        let chain = chain(dir.path(), provider.clone(), Access::Read);
+        let mut history = vec![Message::User { content: "Plan it".into() }];
+        run_chain(&chain, &mut history, &Recorder::default()).await;
+        let requests = provider.requests.lock().unwrap();
+        assert!(!requests[0].tools.iter().any(|t| t.name == "delegate"));
+        assert!(matches!(&requests[0].messages[0], Message::System { content } if content.contains("plan mode")));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_plan_goes_back_to_the_lead() {
+        let dir = repo();
+        let provider = Arc::new(Scripted::new(vec![call("l1", "delegate", r#"{"tasks":"do it"}"#), say("I could not delegate.")]));
+        let chain = chain(dir.path(), provider.clone(), Access::Full);
+        let mut history = vec![Message::User { content: "Do it".into() }];
+        let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
+        assert_eq!(outcome.reason, EndReason::Done);
+        let requests = provider.requests.lock().unwrap();
+        assert!(matches!(requests[1].messages.last().unwrap(), Message::Tool { content, .. } if content.starts_with("Error: the arguments of delegate")));
+    }
+}

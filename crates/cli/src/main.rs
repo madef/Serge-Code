@@ -1,0 +1,170 @@
+//! serge-code: the terminal screen, the headless runner and the service.
+
+mod console;
+mod render;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use serge_code_core::client::{connect_or_start, Client};
+use serge_code_core::config::Paths;
+use serge_code_core::i18n::{t, Lang, Msg};
+use serge_code_core::protocol::{RequestBody, SessionInfo};
+use serge_code_core::service::{bind, Service};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "serge-code", version, about = "A terminal coding agent driven by a team of models")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    /// Start in plan mode: read and propose, write nothing
+    #[arg(long)]
+    plan: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the service in the foreground (it normally starts by itself)
+    Daemon,
+    /// Send one request, print the answer, and exit
+    Run {
+        /// The request
+        prompt: Vec<String>,
+        /// Folder to work in (default: the current folder)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Plan mode: read and propose, write nothing
+        #[arg(long)]
+        plan: bool,
+    },
+    /// List the sessions
+    Sessions,
+    /// Show the state of the service
+    Status,
+    /// Stop the service
+    Stop,
+    /// Manage the authorized folders
+    Folder {
+        #[command(subcommand)]
+        action: FolderAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum FolderAction {
+    /// Authorize a folder and its sub-folders (default: the current folder)
+    Add { path: Option<PathBuf> },
+    /// List the authorized folders
+    List,
+}
+
+async fn daemon(paths: Paths) -> Result<()> {
+    tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).init();
+    // The socket first: it proves no other service owns these sessions.
+    let listener = bind(&paths)?;
+    let service = Service::from_disk(paths.clone())?;
+    let shutdown = service.shutdown.clone();
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        shutdown.cancel();
+    });
+    tracing::info!("serge-code {} listening on {}", serge_code_core::VERSION, paths.socket.display());
+    service.serve(listener).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    Ok(())
+}
+
+fn session_line(lang: Lang, index: usize, info: &SessionInfo) -> String {
+    let state = if info.working {
+        format!("[{}] ", t(lang, Msg::Working))
+    } else if info.queued > 0 {
+        format!("[{} : {}] ", t(lang, Msg::Waiting), info.queued)
+    } else {
+        String::new()
+    };
+    let title = if info.title.is_empty() { "—" } else { &info.title };
+    format!("{:>3}. {state}{title}  ({} · {})", index + 1, info.cwd.display(), info.id)
+}
+
+async fn sessions(client: &Client) -> Result<Vec<SessionInfo>> {
+    let reply = client.request(RequestBody::ListSessions).await?;
+    Ok(serde_json::from_value(reply["sessions"].clone())?)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = Paths::from_env()?;
+    match cli.command {
+        None => console::run(paths, cli.plan).await,
+        Some(Command::Daemon) => daemon(paths).await,
+        Some(Command::Run { prompt, cwd, plan }) => {
+            let prompt = prompt.join(" ");
+            anyhow::ensure!(!prompt.trim().is_empty(), "the request is empty");
+            let cwd = match cwd {
+                Some(cwd) => cwd,
+                None => std::env::current_dir()?,
+            };
+            let code = console::run_once(paths, prompt, cwd, plan).await?;
+            std::process::exit(code);
+        }
+        Some(Command::Sessions) => {
+            let (client, _events) = connect_or_start(&paths).await?;
+            let status = client.request(RequestBody::Status).await?;
+            let lang = Lang::detect(status["language"].as_str());
+            let list = sessions(&client).await?;
+            if list.is_empty() {
+                println!("{}", t(lang, Msg::NoSessions));
+            }
+            for (index, info) in list.iter().enumerate() {
+                println!("{}", session_line(lang, index, info));
+            }
+            Ok(())
+        }
+        Some(Command::Status) => {
+            let (client, _events) = connect_or_start(&paths).await?;
+            let status = client.request(RequestBody::Status).await?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
+        }
+        Some(Command::Stop) => {
+            let Ok((client, _events)) = Client::connect(&paths.socket).await else {
+                println!("{}", t(Lang::detect(None), Msg::ServiceStopped));
+                return Ok(());
+            };
+            let status = client.request(RequestBody::Status).await?;
+            client.request(RequestBody::Shutdown).await?;
+            println!("{}", t(Lang::detect(status["language"].as_str()), Msg::ServiceStopped));
+            Ok(())
+        }
+        Some(Command::Folder { action }) => {
+            let (client, _events) = connect_or_start(&paths).await?;
+            let status = client.request(RequestBody::Status).await?;
+            let lang = Lang::detect(status["language"].as_str());
+            match action {
+                FolderAction::Add { path } => {
+                    let path = match path {
+                        Some(path) => path,
+                        None => std::env::current_dir()?,
+                    };
+                    let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
+                    let reply = client.request(RequestBody::AuthorizeFolder { path }).await?;
+                    println!("{} {}", t(lang, Msg::Authorized), reply["path"].as_str().unwrap_or(""));
+                }
+                FolderAction::List => {
+                    for folder in status["folders"].as_array().into_iter().flatten() {
+                        println!("{}", folder.as_str().unwrap_or(""));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}

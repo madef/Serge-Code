@@ -1,0 +1,106 @@
+# Serge Code
+
+A terminal coding agent for Linux, written in Rust, that works with a **team of
+models** paid per token: a lead that understands the request, cheaper
+developers that do the work, a reviewer from another family, then the project's
+own checks.
+
+*Un agent de code en ligne de commande pour Linux, écrit en Rust, qui fait
+travailler une équipe de modèles payés au jeton. L'interface est en français
+et en anglais.*
+
+**Status: early.** The service, the sessions, the tools and the team of models
+work with Mistral. Skills, the browser, encrypted remote access and the
+follow-up site are being built.
+
+## What works
+
+- **A team for each request.** The lead (the most capable model) reads the
+  code and may run commands to inspect, but has no tool to write files. It
+  hands precise tasks to developers, choosing a model and an effort for each.
+  A reviewer then compares the whole diff with the request, the checks named
+  by the lead (the project's tests, linter, build) are run, and remarks or
+  failures go back to the developer, three rounds by default. The lead verifies
+  the result and reports, with the cost of each role.
+- One **service** owns every session; a terminal is only a view. Work goes on
+  when the terminal is closed, and several terminals on one session show the
+  same thing, because each replays the session's numbered journal.
+- **Tools** for the model: read, list, glob, grep, edit, write, run a command.
+  Paths are confined to the folders you authorize (sub-folders included).
+- **Mistral** as the first provider, with streaming, tool calls, reasoning
+  effort, prompt caching and the cost of each request.
+- **Two-step sending**: with `send = "queue"`, Enter only queues a message and
+  `/go` starts the work on everything queued, from any screen.
+- **Modes**: automatic, or `plan` (reads and proposes, writes and runs nothing).
+- Sessions survive a restart of the service.
+- Project instructions are read from `AGENTS.md` and `CLAUDE.md`.
+
+## Try it
+
+```sh
+cargo build --release
+export MISTRAL_API_KEY=...          # or ~/.config/serge-code/keys.toml
+cd your/project
+./target/release/serge-code         # the console; it asks before authorizing the folder
+./target/release/serge-code run "explain what this project does"
+```
+
+Console commands: `/new`, `/sessions`, `/load N`, `/remove`, `/go`,
+`/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`, `/help`, `/quit`
+(French names work too: `/aide`, `/cout`, `/retire`).
+
+Other commands: `serge-code sessions`, `status`, `stop`, `folder add [PATH]`,
+`folder list`, `daemon`.
+
+## Configuration
+
+`~/.config/serge-code/config.toml` (every key is optional):
+
+```toml
+language = "fr"                 # "fr" or "en"; default: from the environment
+
+[[folders]]
+path = "/home/me/work"          # authorized with all its sub-folders
+
+[providers.mistral]
+kind = "mistral"
+key = "env:MISTRAL_API_KEY"     # or put it in keys.toml: [keys] mistral = "..."
+
+[roles.lead]
+model = "mistral/mistral-large-4"
+effort = "high"
+
+[roles.developer]
+models = ["mistral/mistral-5-flash"]    # the lead picks from this list
+efforts = ["low", "high", "max"]        # and sets the effort task by task
+
+[roles.reviewer]                # default: the lead's model
+model = "mistral/mistral-large-4"
+
+[chain]
+team = true                     # false: one model works alone (roles.solo, else the lead)
+review_rounds = 3               # a default, not a cap
+
+[console]
+send = "queue"                  # "direct": Enter starts the work; "queue": /go does
+```
+
+Data lives in `~/.local/share/serge-code/`. `SERGE_CODE_HOME=/some/dir` moves
+configuration, data and socket under one directory, which is how a second,
+separate instance runs on the same machine.
+
+## Safety
+
+Commands run by the model are **not sandboxed yet**: a command can touch
+anything your account can. File tools are confined to the authorized folders.
+Run it on code you can restore.
+
+## Layout
+
+- `crates/core`: the service, sessions and journal, tools, providers, and the
+  client side of the local protocol (JSON lines on a Unix socket).
+- `crates/cli`: the `serge-code` program: console, headless `run`, service.
+
+## License
+
+Apache-2.0.

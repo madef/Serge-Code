@@ -1,0 +1,226 @@
+//! Messages exchanged between a screen (client) and the service, one JSON
+//! document per line. Remote screens will carry the same messages inside an
+//! encrypted channel.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    #[serde(flatten)]
+    pub body: RequestBody,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RequestBody {
+    Hello { client: String, version: String },
+    Status,
+    ListSessions,
+    NewSession {
+        cwd: PathBuf,
+        #[serde(default)]
+        mode: Option<Mode>,
+    },
+    /// Replays the journal after `after_seq`, then follows the session live.
+    Attach {
+        session: String,
+        #[serde(default)]
+        after_seq: u64,
+    },
+    Detach { session: String },
+    /// Adds a message to the session. `go`: start the work now (true), only
+    /// queue it (false), or follow the configured behaviour (absent).
+    Send {
+        session: String,
+        text: String,
+        #[serde(default)]
+        go: Option<bool>,
+    },
+    /// Starts the work on the queued messages.
+    Go { session: String },
+    Unqueue { session: String, message: u64 },
+    Stop { session: String },
+    SetMode { session: String, mode: Mode },
+    RemoveSession { session: String },
+    AuthorizeFolder { path: PathBuf },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    Reply {
+        id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        data: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// A journaled event of a session.
+    Event {
+        session: String,
+        #[serde(flatten)]
+        event: Event,
+    },
+    /// Text being written by a model. Not journaled: the full text follows as an event.
+    Delta { session: String, text: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Event {
+    pub seq: u64,
+    /// Unix time in milliseconds.
+    pub time: u64,
+    #[serde(flatten)]
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EventKind {
+    SessionCreated { cwd: PathBuf, title: String },
+    TitleChanged { title: String },
+    /// A user message waiting for the work to start.
+    Queued { id: u64, text: String },
+    Unqueued { id: u64 },
+    TurnStarted { messages: Vec<u64>, model: String, mode: Mode },
+    AssistantText { text: String },
+    ToolCall { call_id: String, name: String, summary: String },
+    ToolResult { call_id: String, ok: bool, summary: String },
+    /// A member of the team starts working: "lead", "developer", "reviewer".
+    Stage {
+        role: String,
+        title: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Text written by a member of the team other than the lead: detail, not conversation.
+    AgentText { role: String, text: String },
+    Review { approved: bool, remarks: Vec<String> },
+    /// A command of the project run to check the work.
+    Check { command: String, ok: bool, summary: String },
+    TurnEnded {
+        reason: EndReason,
+        usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        by_role: Vec<RoleUsage>,
+    },
+    ModeChanged { mode: Mode },
+    Notice { text: String },
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Reads, edits and runs commands inside the authorized folders without asking.
+    #[default]
+    Auto,
+    /// Reads and proposes a plan; writes nothing and runs nothing.
+    Plan,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    Done,
+    Stopped,
+    Error,
+    StepLimit,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    /// Part of `input_tokens` read from the provider's cache.
+    #[serde(default)]
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub requests: u64,
+}
+
+/// What one role spent in a turn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoleUsage {
+    pub role: String,
+    /// "provider/model".
+    pub model: String,
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+impl Usage {
+    pub fn add(&mut self, other: &Usage) {
+        self.input_tokens += other.input_tokens;
+        self.cached_tokens += other.cached_tokens;
+        self.output_tokens += other.output_tokens;
+        self.requests += other.requests;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub mode: Mode,
+    pub working: bool,
+    pub queued: usize,
+    pub last_seq: u64,
+    pub updated: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_is_one_flat_object() {
+        let request = Request {
+            id: 3,
+            body: RequestBody::Send { session: "ab".into(), text: "hi".into(), go: Some(false) },
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["op"], "send");
+        assert_eq!(json["id"], 3);
+        let back: Request = serde_json::from_value(json).unwrap();
+        assert!(matches!(back.body, RequestBody::Send { go: Some(false), .. }));
+    }
+
+    /// The request number and the fields of a request share one JSON object:
+    /// no request may have a field called "id".
+    #[test]
+    fn no_request_field_hides_the_request_number() {
+        let request = Request { id: 9, body: RequestBody::Unqueue { session: "ab".into(), message: 3 } };
+        let back: Request = serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert_eq!(back.id, 9);
+        assert!(matches!(back.body, RequestBody::Unqueue { message: 3, .. }));
+    }
+
+    #[test]
+    fn event_message_round_trips() {
+        let message = ServerMessage::Event {
+            session: "ab".into(),
+            event: Event { seq: 7, time: 1, kind: EventKind::Queued { id: 2, text: "x".into() } },
+        };
+        let line = serde_json::to_string(&message).unwrap();
+        let back: ServerMessage = serde_json::from_str(&line).unwrap();
+        match back {
+            ServerMessage::Event { session, event } => {
+                assert_eq!(session, "ab");
+                assert_eq!(event.seq, 7);
+                assert_eq!(event.kind, EventKind::Queued { id: 2, text: "x".into() });
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

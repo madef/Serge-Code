@@ -1,0 +1,353 @@
+//! The tools a model works with: read, search, edit, run a command.
+
+mod fs;
+mod search;
+mod shell;
+
+use crate::protocol::Mode;
+use crate::provider::ToolSpec;
+use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
+use tokio_util::sync::CancellationToken;
+
+/// What a tool may touch, for one session.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    pub cwd: PathBuf,
+    /// Authorized folders, canonical. A folder covers all its sub-folders.
+    pub roots: Vec<PathBuf>,
+    /// Never readable nor writable, even inside a root: Serge Code's own keys.
+    pub denied: Vec<PathBuf>,
+    pub access: Access,
+}
+
+/// What a role may do with the tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Read and search only: plan mode, and the reviewer.
+    Read,
+    /// Read, and run commands to inspect and to check: the lead.
+    ReadAndRun,
+    /// Everything: a developer, or a model working alone.
+    Full,
+}
+
+impl Access {
+    pub fn of(mode: Mode) -> Self {
+        match mode {
+            Mode::Auto => Access::Full,
+            Mode::Plan => Access::Read,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub ok: bool,
+    /// What the model reads.
+    pub content: String,
+    /// One line for the screen.
+    pub summary: String,
+}
+
+impl ToolOutput {
+    pub fn ok(content: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self { ok: true, content: content.into(), summary: summary.into() }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self { ok: false, summary: first_line(&message, 120), content: format!("Error: {message}") }
+    }
+}
+
+/// Longest output handed back to a model, in characters.
+const MAX_OUTPUT: usize = 30_000;
+
+pub fn first_line(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or("");
+    if line.chars().count() > max {
+        let cut: String = line.chars().take(max).collect();
+        format!("{cut}…")
+    } else {
+        line.to_string()
+    }
+}
+
+/// Keeps the start and the end of a long text; the end is where errors are.
+pub fn clip(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= MAX_OUTPUT {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(MAX_OUTPUT * 2 / 5).collect();
+    let tail: String = text.chars().skip(count - MAX_OUTPUT * 3 / 5).collect();
+    format!("{head}\n[… {} characters left out …]\n{tail}", count - MAX_OUTPUT)
+}
+
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Turns a path given by a model into a canonical path inside the authorized
+/// folders, or explains why it is refused. The file itself may not exist yet.
+pub fn resolve(ctx: &ToolContext, raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("the path is empty".into());
+    }
+    let joined = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { ctx.cwd.join(raw) };
+    let joined = lexical(&joined);
+    let mut existing = joined.as_path();
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut path = existing.canonicalize().map_err(|e| format!("{}: {e}", existing.display()))?;
+    for name in rest.into_iter().rev() {
+        path.push(name);
+    }
+    if ctx.denied.iter().any(|d| path.starts_with(d)) {
+        return Err(format!("{} is not accessible", path.display()));
+    }
+    if !ctx.roots.iter().any(|r| path.starts_with(r)) {
+        return Err(format!(
+            "{} is outside the authorized folders. Tell the user; they can authorize the folder.",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// A path as shown to models and users: relative to the working directory when inside it.
+pub fn display(ctx: &ToolContext, path: &Path) -> String {
+    match path.strip_prefix(&ctx.cwd) {
+        Ok(rel) if rel.as_os_str().is_empty() => ".".into(),
+        Ok(rel) => rel.display().to_string(),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+pub fn specs(access: Access) -> Vec<ToolSpec> {
+    let mut specs = vec![
+        ToolSpec {
+            name: "read_file",
+            description: "Read a text file. Returns lines prefixed with their number and a tab. Read a file before editing it.",
+            parameters: json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "File path, absolute or relative to the working directory"},
+                "offset": {"type": "integer", "description": "First line to read, starting at 1"},
+                "limit": {"type": "integer", "description": "Number of lines to read (default 2000)"}
+            }, "required": ["path"]}),
+        },
+        ToolSpec {
+            name: "list_dir",
+            description: "List the entries of a directory. Directories end with a slash.",
+            parameters: json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Directory path (default: the working directory)"}
+            }}),
+        },
+        ToolSpec {
+            name: "glob",
+            description: "Find files by name pattern, for example \"**/*.rs\" or \"src/**/test_*.py\". Files ignored by Git are skipped.",
+            parameters: json!({"type": "object", "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string", "description": "Directory to search (default: the working directory)"}
+            }, "required": ["pattern"]}),
+        },
+        ToolSpec {
+            name: "grep",
+            description: "Search file contents with a regular expression. Returns matching lines as path:line: text. Files ignored by Git are skipped.",
+            parameters: json!({"type": "object", "properties": {
+                "pattern": {"type": "string", "description": "Regular expression (Rust syntax)"},
+                "path": {"type": "string", "description": "File or directory to search (default: the working directory)"},
+                "glob": {"type": "string", "description": "Only search files matching this pattern, for example \"*.ts\""},
+                "ignore_case": {"type": "boolean"},
+                "max_results": {"type": "integer", "description": "Default 200"}
+            }, "required": ["pattern"]}),
+        },
+    ];
+    if access == Access::Full {
+        specs.extend([
+            ToolSpec {
+                name: "edit_file",
+                description: "Replace an exact piece of text in a file. old_string must match the file exactly, including indentation, and must be unique unless replace_all is true. Do not include the line numbers shown by read_file.",
+                parameters: json!({"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "old_string": {"type": "string", "description": "Exact text to replace"},
+                    "new_string": {"type": "string", "description": "Text to put in its place"},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"}
+                }, "required": ["path", "old_string", "new_string"]}),
+            },
+            ToolSpec {
+                name: "write_file",
+                description: "Create a file, or replace its whole content. Prefer edit_file to change part of an existing file.",
+                parameters: json!({"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"}
+                }, "required": ["path", "content"]}),
+            },
+        ]);
+    }
+    if access != Access::Read {
+        specs.push(
+            ToolSpec {
+                name: "run_command",
+                description: "Run a shell command with bash in the working directory and return its output and exit code. Use it for tests, builds, linters and Git. The command cannot read the keyboard.",
+                parameters: json!({"type": "object", "properties": {
+                    "command": {"type": "string"},
+                    "timeout_seconds": {"type": "integer", "description": "Default 120"}
+                }, "required": ["command"]}),
+            },
+        );
+    }
+    specs
+}
+
+pub(crate) fn text_arg<'a>(args: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|n| args[*n].as_str())
+}
+
+fn parse(arguments: &str) -> Result<Value, String> {
+    let value: Value = serde_json::from_str(arguments).map_err(|e| format!("the arguments are not valid JSON: {e}"))?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err("the arguments must be a JSON object".into())
+    }
+}
+
+/// One line that tells the user what a call does.
+pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
+    let args = parse(arguments).unwrap_or(Value::Null);
+    let path = display(ctx, Path::new(text_arg(&args, &["path", "file_path"]).unwrap_or(".")));
+    match name {
+        "read_file" => format!("read {path}"),
+        "list_dir" => format!("list {path}"),
+        "glob" => format!("glob {}", args["pattern"].as_str().unwrap_or("")),
+        "grep" => format!("grep {}", first_line(args["pattern"].as_str().unwrap_or(""), 80)),
+        "edit_file" => format!("edit {path}"),
+        "write_file" => format!("write {path}"),
+        "run_command" => format!("$ {}", first_line(args["command"].as_str().unwrap_or(""), 100)),
+        other => other.to_string(),
+    }
+}
+
+pub async fn run(ctx: &ToolContext, name: &str, arguments: &str, cancel: &CancellationToken) -> ToolOutput {
+    let args = match parse(arguments) {
+        Ok(args) => args,
+        Err(message) => return ToolOutput::error(message),
+    };
+    let allowed = match name {
+        "edit_file" | "write_file" => ctx.access == Access::Full,
+        "run_command" => ctx.access != Access::Read,
+        _ => true,
+    };
+    if !allowed {
+        return ToolOutput::error("writing files and running commands are not available to you here.");
+    }
+    match name {
+        "read_file" => fs::read_file(ctx, &args).await,
+        "list_dir" => fs::list_dir(ctx, &args).await,
+        "edit_file" => fs::edit_file(ctx, &args).await,
+        "write_file" => fs::write_file(ctx, &args).await,
+        "glob" => search::glob(ctx, &args).await,
+        "grep" => search::grep(ctx, &args).await,
+        "run_command" => shell::run_command(ctx, &args, cancel).await,
+        other => ToolOutput::error(format!("unknown tool \"{other}\"")),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_context(dir: &Path) -> ToolContext {
+    let root = dir.canonicalize().unwrap();
+    ToolContext { cwd: root.clone(), roots: vec![root], denied: vec![], access: Access::Full }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_stay_inside_the_authorized_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        std::fs::create_dir(ctx.cwd.join("src")).unwrap();
+        assert_eq!(resolve(&ctx, "src/new.rs").unwrap(), ctx.cwd.join("src/new.rs"));
+        assert_eq!(resolve(&ctx, "src/../a/b.txt").unwrap(), ctx.cwd.join("a/b.txt"));
+        assert!(resolve(&ctx, "../outside.txt").is_err());
+        assert!(resolve(&ctx, "/etc/passwd").is_err());
+        assert!(resolve(&ctx, "").is_err());
+    }
+
+    #[test]
+    fn a_symlink_cannot_lead_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        std::os::unix::fs::symlink(outside.path(), ctx.cwd.join("link")).unwrap();
+        assert!(resolve(&ctx, "link/secret.txt").is_err());
+    }
+
+    #[test]
+    fn denied_folders_win_over_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_context(dir.path());
+        std::fs::create_dir(ctx.cwd.join("keys")).unwrap();
+        ctx.denied.push(ctx.cwd.join("keys"));
+        assert!(resolve(&ctx, "keys/keys.toml").is_err());
+    }
+
+    #[test]
+    fn plan_mode_offers_only_reading_tools() {
+        let names: Vec<_> = specs(Access::of(Mode::Plan)).iter().map(|s| s.name).collect();
+        assert_eq!(names, ["read_file", "list_dir", "glob", "grep"]);
+        assert_eq!(specs(Access::of(Mode::Auto)).len(), 7);
+        // The lead may run commands but has no tool to write files.
+        let lead: Vec<_> = specs(Access::ReadAndRun).iter().map(|s| s.name).collect();
+        assert_eq!(lead, ["read_file", "list_dir", "glob", "grep", "run_command"]);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_refuses_a_write_even_if_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_context(dir.path());
+        ctx.access = Access::Read;
+        let out = run(&ctx, "write_file", "{\"path\":\"a\",\"content\":\"x\"}", &CancellationToken::new()).await;
+        assert!(!out.ok);
+        assert!(!ctx.cwd.join("a").exists());
+    }
+
+    #[test]
+    fn a_call_is_shown_with_a_short_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let inside = format!("{{\"path\":\"{}/src/a.rs\"}}", ctx.cwd.display());
+        assert_eq!(call_summary(&ctx, "read_file", &inside), "read src/a.rs");
+        assert_eq!(call_summary(&ctx, "list_dir", "{}"), "list .");
+        assert_eq!(call_summary(&ctx, "run_command", "{\"command\":\"make test\\nmake lint\"}"), "$ make test");
+    }
+
+    #[test]
+    fn long_output_keeps_both_ends() {
+        let text = format!("START{}END", "x".repeat(100_000));
+        let clipped = clip(&text);
+        assert!(clipped.starts_with("START") && clipped.ends_with("END"));
+        assert!(clipped.chars().count() < 31_000);
+    }
+}

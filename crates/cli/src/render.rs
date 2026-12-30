@@ -1,0 +1,309 @@
+//! Turns the events of a session into lines for a terminal: a conversation,
+//! with the detail of the work kept quiet.
+
+use serge_code_core::i18n::{dollars, number, t, Lang, Msg};
+use serge_code_core::protocol::{EndReason, EventKind, Mode, ServerMessage, Usage};
+use std::collections::VecDeque;
+
+pub struct Renderer {
+    lang: Lang,
+    color: bool,
+    /// Text received but not yet ended by a line break.
+    partial: String,
+    streamed: bool,
+    /// Messages typed on this screen, not to be echoed back.
+    own: VecDeque<String>,
+    /// Events up to this number are a replay of the past.
+    pub replay_until: u64,
+    pub last_seq: u64,
+    pub working: bool,
+    pub queued: Vec<u64>,
+    pub mode: Mode,
+    pub total: Usage,
+    pub cost: f64,
+    pub cost_unknown: bool,
+}
+
+impl Renderer {
+    pub fn new(lang: Lang, color: bool) -> Self {
+        Self {
+            lang,
+            color,
+            partial: String::new(),
+            streamed: false,
+            own: VecDeque::new(),
+            replay_until: 0,
+            last_seq: 0,
+            working: false,
+            queued: Vec::new(),
+            mode: Mode::Auto,
+            total: Usage::default(),
+            cost: 0.0,
+            cost_unknown: false,
+        }
+    }
+
+    pub fn sent(&mut self, text: &str) {
+        self.own.push_back(text.to_string());
+    }
+
+    fn dim(&self, text: &str) -> String {
+        if self.color {
+            format!("\x1b[2m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn red(&self, text: &str) -> String {
+        if self.color {
+            format!("\x1b[31m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn role(&self, role: &str) -> String {
+        match role {
+            "lead" => t(self.lang, Msg::RoleLead).to_string(),
+            "developer" => t(self.lang, Msg::RoleDeveloper).to_string(),
+            "reviewer" => t(self.lang, Msg::RoleReviewer).to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<String>) {
+        if !self.partial.is_empty() {
+            out.push(std::mem::take(&mut self.partial));
+        }
+    }
+
+    pub fn cost_line(&self) -> String {
+        let cost = if self.cost_unknown { t(self.lang, Msg::CostUnknown).to_string() } else { dollars(self.lang, self.cost) };
+        format!(
+            "{} {} · {} {} ({} {}) · {} {}",
+            t(self.lang, Msg::CostTotal),
+            cost,
+            number(self.lang, self.total.input_tokens),
+            t(self.lang, Msg::TokensIn),
+            number(self.lang, self.total.cached_tokens),
+            t(self.lang, Msg::TokensCached),
+            number(self.lang, self.total.output_tokens),
+            t(self.lang, Msg::TokensOut),
+        )
+    }
+
+    /// The lines to print for one message of the service.
+    pub fn handle(&mut self, message: &ServerMessage) -> Vec<String> {
+        let mut out = Vec::new();
+        let event = match message {
+            ServerMessage::Reply { .. } => return out,
+            ServerMessage::Delta { text, .. } => {
+                self.streamed = true;
+                self.partial.push_str(text);
+                while let Some(end) = self.partial.find('\n') {
+                    let line: String = self.partial.drain(..=end).collect();
+                    out.push(line.trim_end_matches('\n').to_string());
+                }
+                return out;
+            }
+            ServerMessage::Event { event, .. } => event,
+        };
+        self.last_seq = self.last_seq.max(event.seq);
+        let replay = event.seq <= self.replay_until;
+        match &event.kind {
+            EventKind::SessionCreated { .. } | EventKind::TitleChanged { .. } => {}
+            EventKind::Queued { id, text } => {
+                self.queued.push(*id);
+                let mine = !replay && self.own.front().map(|own| own == text).unwrap_or(false);
+                if mine {
+                    self.own.pop_front();
+                } else {
+                    for (index, line) in text.lines().enumerate() {
+                        out.push(self.dim(&format!("{} {line}", if index == 0 { "›" } else { " " })));
+                    }
+                    if !replay {
+                        out.push(self.dim(&format!("  ({})", t(self.lang, Msg::FromAnotherScreen))));
+                    }
+                }
+            }
+            EventKind::Unqueued { id } => {
+                self.queued.retain(|q| q != id);
+                out.push(self.dim(&format!("  #{id} : {}", t(self.lang, Msg::Unqueued))));
+            }
+            EventKind::TurnStarted { messages, model, mode } => {
+                self.queued.retain(|q| !messages.contains(q));
+                self.working = true;
+                self.mode = *mode;
+                let plan = if *mode == Mode::Plan { " · plan" } else { "" };
+                out.push(self.dim(&format!("▶ {model}{plan}")));
+            }
+            EventKind::AssistantText { text } => {
+                if self.streamed {
+                    self.flush(&mut out);
+                    self.streamed = false;
+                } else {
+                    out.extend(text.lines().map(str::to_string));
+                }
+            }
+            EventKind::ToolCall { summary, .. } => {
+                self.flush(&mut out);
+                out.push(self.dim(&format!("  · {summary}")));
+            }
+            EventKind::ToolResult { ok, summary, .. } => {
+                if !ok {
+                    out.push(self.dim(&format!("    ✗ {summary}")));
+                }
+            }
+            EventKind::Stage { role, title, model, effort } => {
+                self.flush(&mut out);
+                let mut line = format!("◆ {} · {model}", self.role(role));
+                if let Some(effort) = effort {
+                    line.push_str(&format!(" ({effort})"));
+                }
+                if !title.is_empty() {
+                    line.push_str(&format!(" · {title}"));
+                }
+                out.push(self.dim(&line));
+            }
+            EventKind::AgentText { text, .. } => {
+                // Detail of the work, not conversation: one line is enough.
+                if let Some(line) = text.lines().find(|l| !l.trim().is_empty()) {
+                    let short: String = line.chars().take(160).collect();
+                    out.push(self.dim(&format!("    {short}")));
+                }
+            }
+            EventKind::Review { approved, remarks } => {
+                if *approved {
+                    out.push(self.dim(&format!("  ✓ {}", t(self.lang, Msg::ReviewOk))));
+                } else {
+                    out.push(self.dim(&format!("  ✗ {}", t(self.lang, Msg::ReviewRemarks))));
+                    for remark in remarks {
+                        let short: String = remark.lines().next().unwrap_or("").chars().take(200).collect();
+                        out.push(self.dim(&format!("    - {short}")));
+                    }
+                }
+            }
+            EventKind::Check { command, ok, summary } => {
+                let line = if *ok { format!("  ✓ $ {command}") } else { format!("  ✗ $ {command} — {summary}") };
+                out.push(self.dim(&line));
+            }
+            EventKind::TurnEnded { reason, usage, cost_usd, by_role } => {
+                self.flush(&mut out);
+                self.streamed = false;
+                self.working = false;
+                self.total.add(usage);
+                match cost_usd {
+                    Some(cost) => self.cost += cost,
+                    None if usage.requests > 0 => self.cost_unknown = true,
+                    None => {}
+                }
+                let label = t(self.lang, match reason {
+                    EndReason::Done => Msg::EndDone,
+                    EndReason::Stopped => Msg::EndStopped,
+                    EndReason::Error => Msg::EndError,
+                    EndReason::StepLimit => Msg::EndStepLimit,
+                });
+                let cost = match cost_usd {
+                    Some(cost) => dollars(self.lang, *cost),
+                    None => t(self.lang, Msg::CostUnknown).to_string(),
+                };
+                out.push(self.dim(&format!(
+                    "■ {label} · {} {} ({} {}) · {} {} · {cost}",
+                    number(self.lang, usage.input_tokens),
+                    t(self.lang, Msg::TokensIn),
+                    number(self.lang, usage.cached_tokens),
+                    t(self.lang, Msg::TokensCached),
+                    number(self.lang, usage.output_tokens),
+                    t(self.lang, Msg::TokensOut),
+                )));
+                if by_role.len() > 1 {
+                    for entry in by_role {
+                        let cost = match entry.cost_usd {
+                            Some(cost) => dollars(self.lang, cost),
+                            None => t(self.lang, Msg::CostUnknown).to_string(),
+                        };
+                        out.push(self.dim(&format!("    {} · {} · {cost}", self.role(&entry.role), entry.model)));
+                    }
+                }
+            }
+            EventKind::ModeChanged { mode } => {
+                self.mode = *mode;
+                let name = if *mode == Mode::Plan { "plan" } else { "auto" };
+                out.push(self.dim(&format!("{} {name}", t(self.lang, Msg::ModeIs))));
+            }
+            EventKind::Notice { text } => out.push(self.dim(text)),
+            EventKind::Error { message } => {
+                self.flush(&mut out);
+                out.push(self.red(&format!("{} {message}", t(self.lang, Msg::Error))));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serge_code_core::protocol::Event;
+
+    fn event(seq: u64, kind: EventKind) -> ServerMessage {
+        ServerMessage::Event { session: "s".into(), event: Event { seq, time: 0, kind } }
+    }
+
+    fn delta(text: &str) -> ServerMessage {
+        ServerMessage::Delta { session: "s".into(), text: text.into() }
+    }
+
+    #[test]
+    fn streamed_text_is_not_printed_twice() {
+        let mut r = Renderer::new(Lang::En, false);
+        assert_eq!(r.handle(&delta("Hello\nwor")), ["Hello"]);
+        assert!(r.handle(&delta("ld")).is_empty());
+        assert_eq!(r.handle(&event(1, EventKind::AssistantText { text: "Hello\nworld".into() })), ["world"]);
+        // Without stream (a replay), the full text is printed.
+        assert_eq!(r.handle(&event(2, EventKind::AssistantText { text: "Again".into() })), ["Again"]);
+    }
+
+    #[test]
+    fn own_messages_are_not_echoed_but_others_are() {
+        let mut r = Renderer::new(Lang::En, false);
+        r.sent("mine");
+        assert!(r.handle(&event(1, EventKind::Queued { id: 1, text: "mine".into() })).is_empty());
+        let other = r.handle(&event(2, EventKind::Queued { id: 2, text: "theirs".into() }));
+        assert_eq!(other[0], "› theirs");
+        assert_eq!(r.queued, [1, 2]);
+        r.handle(&event(3, EventKind::TurnStarted { messages: vec![1, 2], model: "m".into(), mode: Mode::Auto }));
+        assert!(r.queued.is_empty() && r.working);
+    }
+
+    #[test]
+    fn the_end_of_a_turn_shows_its_cost() {
+        let mut r = Renderer::new(Lang::Fr, false);
+        let usage = Usage { input_tokens: 12000, cached_tokens: 8000, output_tokens: 300, requests: 2 };
+        let lines = r.handle(&event(1, EventKind::TurnEnded { reason: EndReason::Done, usage, cost_usd: Some(0.0042), by_role: Vec::new() }));
+        assert_eq!(lines, ["■ terminé · 12\u{202f}000 jetons en entrée (8\u{202f}000 en cache) · 300 en sortie · 0,0042 $"]);
+        assert!(!r.working);
+        assert!(r.cost_line().contains("0,0042 $"));
+    }
+
+    #[test]
+    fn the_team_shows_as_quiet_stages() {
+        let mut r = Renderer::new(Lang::Fr, false);
+        let stage = EventKind::Stage { role: "developer".into(), title: "1/2 Corriger le total".into(), model: "mistral/mistral-5-flash".into(), effort: Some("high".into()) };
+        assert_eq!(r.handle(&event(1, stage)), ["◆ développeur · mistral/mistral-5-flash (high) · 1/2 Corriger le total"]);
+        assert_eq!(r.handle(&event(2, EventKind::AgentText { role: "developer".into(), text: "\nChanged a.py.\nRan tests.".into() })), ["    Changed a.py."]);
+        assert_eq!(r.handle(&event(3, EventKind::Check { command: "make test".into(), ok: false, summary: "exit 2".into() })), ["  ✗ $ make test — exit 2"]);
+        let review = r.handle(&event(4, EventKind::Review { approved: false, remarks: vec!["a.py: off by one".into()] }));
+        assert_eq!(review, ["  ✗ relecture : à reprendre", "    - a.py: off by one"]);
+        assert_eq!(r.handle(&event(5, EventKind::Review { approved: true, remarks: vec![] })), ["  ✓ relecture : accord"]);
+    }
+
+    #[test]
+    fn a_failed_tool_shows_but_a_successful_one_stays_quiet() {
+        let mut r = Renderer::new(Lang::En, false);
+        assert_eq!(r.handle(&event(1, EventKind::ToolCall { call_id: "c".into(), name: "grep".into(), summary: "grep x".into() })), ["  · grep x"]);
+        assert!(r.handle(&event(2, EventKind::ToolResult { call_id: "c".into(), ok: true, summary: "3 matches".into() })).is_empty());
+        assert_eq!(r.handle(&event(3, EventKind::ToolResult { call_id: "c".into(), ok: false, summary: "exit 1".into() })), ["    ✗ exit 1"]);
+    }
+}

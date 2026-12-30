@@ -1,0 +1,399 @@
+//! The terminal screen: a client of the service like any other.
+
+use crate::render::Renderer;
+use crate::{session_line, sessions};
+use anyhow::Result;
+use rustyline::error::ReadlineError;
+use rustyline::{DefaultEditor, ExternalPrinter};
+use serge_code_core::client::{connect_or_start, Client, Events};
+use serge_code_core::config::Paths;
+use serge_code_core::i18n::{t, Lang, Msg};
+use serge_code_core::protocol::{EndReason, EventKind, Mode, RequestBody, ServerMessage, SessionInfo};
+use std::io::{BufRead, IsTerminal};
+use std::path::PathBuf;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+enum Input {
+    Line(String),
+    Interrupt,
+    Eof,
+}
+
+/// Where lines go: above the prompt in a terminal, plain output otherwise.
+enum Out {
+    Printer(Box<dyn ExternalPrinter + Send>),
+    Plain,
+}
+
+impl Out {
+    fn line(&mut self, text: &str) {
+        match self {
+            Out::Printer(printer) => {
+                let _ = printer.print(format!("{text}\n"));
+            }
+            Out::Plain => println!("{text}"),
+        }
+    }
+}
+
+fn start_input() -> Result<(UnboundedReceiver<Input>, Out)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let mut editor = DefaultEditor::new()?;
+        let printer = editor.create_external_printer()?;
+        std::thread::spawn(move || loop {
+            let input = match editor.readline("› ") {
+                Ok(line) => {
+                    let _ = editor.add_history_entry(line.as_str());
+                    Input::Line(line)
+                }
+                Err(ReadlineError::Interrupted) => Input::Interrupt,
+                Err(_) => Input::Eof,
+            };
+            let eof = matches!(input, Input::Eof);
+            if tx.send(input).is_err() || eof {
+                break;
+            }
+        });
+        Ok((rx, Out::Printer(Box::new(printer))))
+    } else {
+        // Piped input: one message per line, then wait for the work to end.
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(|l| l.ok()) {
+                if tx.send(Input::Line(line)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Input::Eof);
+        });
+        Ok((rx, Out::Plain))
+    }
+}
+
+struct Console {
+    client: Client,
+    out: Out,
+    lang: Lang,
+    color: bool,
+    renderer: Renderer,
+    cwd: PathBuf,
+    mode: Mode,
+    session: Option<String>,
+    /// A message kept while the user is asked to authorize the folder.
+    pending: Option<String>,
+    listed: Vec<SessionInfo>,
+    /// Work was asked for and its end has not been seen yet.
+    expecting: bool,
+}
+
+impl Console {
+    fn say(&mut self, msg: Msg) {
+        let text = t(self.lang, msg);
+        self.out.line(text);
+    }
+
+    async fn leave_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            let _ = self.client.request(RequestBody::Detach { session }).await;
+        }
+        self.renderer = Renderer::new(self.lang, self.color);
+        self.expecting = false;
+    }
+
+    async fn message(&mut self, text: String) -> Result<()> {
+        if self.session.is_none() {
+            let created = self.client.request(RequestBody::NewSession { cwd: self.cwd.clone(), mode: Some(self.mode) }).await;
+            let reply = match created {
+                Ok(reply) => reply,
+                Err(error) if error.to_string().starts_with("folder_not_authorized") => {
+                    self.out.line(&format!("{}\n  {}", t(self.lang, Msg::AskAuthorize), self.cwd.display()));
+                    self.pending = Some(text);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let info: SessionInfo = serde_json::from_value(reply["session"].clone())?;
+            self.client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
+            self.session = Some(info.id);
+        }
+        let session = self.session.clone().unwrap_or_default();
+        self.renderer.sent(&text);
+        let reply = self.client.request(RequestBody::Send { session, text, go: None }).await?;
+        if reply["started"].as_bool().unwrap_or(false) {
+            self.expecting = true;
+        } else {
+            let line = format!("  ⏸ #{} {}", reply["id"], t(self.lang, Msg::QueuedHint));
+            self.out.line(&line);
+        }
+        Ok(())
+    }
+
+    async fn command(&mut self, command: &str) -> Result<bool> {
+        let mut parts = command.split_whitespace();
+        let name = parts.next().unwrap_or("");
+        let argument = parts.next();
+        match name {
+            "quit" | "exit" | "q" | "quitter" => return Ok(true),
+            "aide" | "help" | "?" => self.say(Msg::Help),
+            "new" | "nouveau" => {
+                self.leave_session().await;
+                self.say(Msg::NewSession);
+            }
+            "sessions" => {
+                self.listed = sessions(&self.client).await?;
+                if self.listed.is_empty() {
+                    self.say(Msg::NoSessions);
+                }
+                for index in 0..self.listed.len() {
+                    let line = session_line(self.lang, index, &self.listed[index]);
+                    self.out.line(&line);
+                }
+            }
+            "load" | "charger" => {
+                if self.listed.is_empty() {
+                    self.listed = sessions(&self.client).await?;
+                }
+                let chosen = argument
+                    .and_then(|a| a.parse::<usize>().ok().and_then(|n| self.listed.get(n.wrapping_sub(1))).or_else(|| self.listed.iter().find(|s| s.id == a)))
+                    .cloned();
+                let Some(info) = chosen else {
+                    self.say(Msg::LoadUsage);
+                    return Ok(false);
+                };
+                self.leave_session().await;
+                self.renderer.replay_until = info.last_seq;
+                self.out.line(&format!("— {} {} · {} —", t(self.lang, Msg::SessionOpened), info.id, info.title));
+                self.client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
+                self.cwd = info.cwd.clone();
+                self.mode = info.mode;
+                self.session = Some(info.id);
+            }
+            "remove" | "supprimer" => match self.session.clone() {
+                Some(session) => {
+                    self.client.request(RequestBody::RemoveSession { session }).await?;
+                    self.session = None;
+                    self.renderer = Renderer::new(self.lang, self.color);
+                    self.listed.clear();
+                    self.say(Msg::SessionRemoved);
+                }
+                None => self.say(Msg::NoSession),
+            },
+            "go" | "send" | "work" => match self.session.clone() {
+                Some(session) => {
+                    let reply = self.client.request(RequestBody::Go { session }).await?;
+                    if reply["started"].as_bool().unwrap_or(false) {
+                        self.expecting = true;
+                    } else if self.renderer.working {
+                        self.say(Msg::QueuedWhileWorking);
+                    } else {
+                        self.say(Msg::NothingQueued);
+                    }
+                }
+                None => self.say(Msg::NothingQueued),
+            },
+            "retire" | "unqueue" => match (self.session.clone(), argument.and_then(|a| a.trim_start_matches('#').parse::<u64>().ok())) {
+                (Some(session), Some(id)) => {
+                    let reply = self.client.request(RequestBody::Unqueue { session, message: id }).await?;
+                    if !reply["removed"].as_bool().unwrap_or(false) {
+                        self.say(Msg::NothingQueued);
+                    }
+                }
+                _ => self.say(Msg::NothingQueued),
+            },
+            "mode" => {
+                let mode = match argument {
+                    Some("plan") => Mode::Plan,
+                    Some("auto") => Mode::Auto,
+                    _ if self.mode == Mode::Auto => Mode::Plan,
+                    _ => Mode::Auto,
+                };
+                if mode == self.mode && self.session.is_some() {
+                    let line = format!("{} {}", t(self.lang, Msg::ModeIs), if mode == Mode::Plan { "plan" } else { "auto" });
+                    self.out.line(&line);
+                }
+                self.mode = mode;
+                match self.session.clone() {
+                    Some(session) => {
+                        self.client.request(RequestBody::SetMode { session, mode }).await?;
+                    }
+                    None => {
+                        let line = format!("{} {}", t(self.lang, Msg::ModeIs), if mode == Mode::Plan { "plan" } else { "auto" });
+                        self.out.line(&line);
+                    }
+                }
+            }
+            "stop" => self.stop().await?,
+            "cout" | "coût" | "cost" => {
+                let line = self.renderer.cost_line();
+                self.out.line(&line);
+            }
+            _ => self.say(Msg::UnknownCommand),
+        }
+        Ok(false)
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        let stopped = match self.session.clone() {
+            Some(session) => self.client.request(RequestBody::Stop { session }).await?["stopped"].as_bool().unwrap_or(false),
+            None => false,
+        };
+        self.say(if stopped { Msg::Stopping } else { Msg::NothingRunning });
+        Ok(())
+    }
+
+    /// Handles one line typed by the user. Returns true to leave.
+    async fn line(&mut self, line: String) -> Result<bool> {
+        let text = line.trim();
+        if text.is_empty() {
+            return Ok(false);
+        }
+        if let Some(pending) = self.pending.take() {
+            if matches!(text.to_lowercase().as_str(), "o" | "oui" | "y" | "yes") {
+                let reply = self.client.request(RequestBody::AuthorizeFolder { path: self.cwd.clone() }).await?;
+                self.out.line(&format!("{} {}", t(self.lang, Msg::Authorized), reply["path"].as_str().unwrap_or("")));
+                self.message(pending).await?;
+            } else {
+                self.say(Msg::NotAuthorized);
+            }
+            return Ok(false);
+        }
+        if let Some(command) = text.strip_prefix('/') {
+            return self.command(command).await;
+        }
+        self.message(text.to_string()).await?;
+        Ok(false)
+    }
+
+    fn render(&mut self, message: &ServerMessage) {
+        let ours = match message {
+            ServerMessage::Event { session, .. } | ServerMessage::Delta { session, .. } => Some(session) == self.session.as_ref(),
+            ServerMessage::Reply { .. } => false,
+        };
+        if !ours {
+            return;
+        }
+        for line in self.renderer.handle(message) {
+            self.out.line(&line);
+        }
+        if matches!(message, ServerMessage::Event { event, .. } if matches!(event.kind, EventKind::TurnEnded { .. })) {
+            // A queued follow-up starts by itself after a finished turn.
+            self.expecting = !self.renderer.queued.is_empty() && self.expecting;
+        }
+    }
+}
+
+pub async fn run(paths: Paths, plan: bool) -> Result<()> {
+    let (client, mut events) = connect_or_start(&paths).await?;
+    client.request(RequestBody::Hello { client: "console".into(), version: serge_code_core::VERSION.into() }).await?;
+    let status = client.request(RequestBody::Status).await?;
+    let lang = Lang::detect(status["language"].as_str());
+    let color = std::io::stdout().is_terminal();
+    let (mut input, out) = start_input()?;
+    let mut console = Console {
+        client,
+        out,
+        lang,
+        color,
+        renderer: Renderer::new(lang, color),
+        cwd: std::env::current_dir()?,
+        mode: if plan { Mode::Plan } else { Mode::Auto },
+        session: None,
+        pending: None,
+        listed: Vec::new(),
+        expecting: false,
+    };
+    let send = if status["send"] == "queue" { Msg::SendQueue } else { Msg::SendDirect };
+    console.out.line(&format!(
+        "Serge Code {} · {} · {} · {}",
+        serge_code_core::VERSION,
+        console.cwd.display(),
+        status["model"].as_str().unwrap_or("?"),
+        t(lang, send)
+    ));
+    if !status["model_ready"].as_bool().unwrap_or(false) {
+        console.out.line(&format!("{} {}", t(lang, Msg::Error), t(lang, Msg::NoKey)));
+    }
+    let (mut input_open, mut leaving) = (true, false);
+    loop {
+        if leaving && !console.renderer.working && !console.expecting {
+            break;
+        }
+        tokio::select! {
+            typed = input.recv(), if input_open => match typed {
+                Some(Input::Line(line)) => match console.line(line).await {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(error) => console.out.line(&format!("{} {error:#}", t(lang, Msg::Error))),
+                },
+                Some(Input::Interrupt) => {
+                    if console.renderer.working {
+                        if let Err(error) = console.stop().await {
+                            console.out.line(&format!("{} {error:#}", t(lang, Msg::Error)));
+                        }
+                    } else {
+                        console.say(Msg::InterruptHint);
+                    }
+                }
+                Some(Input::Eof) | None => {
+                    input_open = false;
+                    leaving = true;
+                }
+            },
+            message = events.recv() => match message {
+                Some(message) => console.render(&message),
+                None => {
+                    console.say(Msg::ServiceGone);
+                    break;
+                }
+            },
+        }
+    }
+    if std::io::stdin().is_terminal() {
+        console.say(Msg::Bye);
+    }
+    // The input thread may still be waiting for a key: leave without it.
+    std::process::exit(0);
+}
+
+async fn until_end(events: &mut Events, renderer: &mut Renderer) -> Option<EndReason> {
+    while let Some(message) = events.recv().await {
+        for line in renderer.handle(&message) {
+            println!("{line}");
+        }
+        if let ServerMessage::Event { event, .. } = &message {
+            if let EventKind::TurnEnded { reason, .. } = event.kind {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+/// One request, without a prompt: for scripts and for the benchmark.
+pub async fn run_once(paths: Paths, prompt: String, cwd: PathBuf, plan: bool) -> Result<i32> {
+    let (client, mut events) = connect_or_start(&paths).await?;
+    let status = client.request(RequestBody::Status).await?;
+    let lang = Lang::detect(status["language"].as_str());
+    let mode = if plan { Mode::Plan } else { Mode::Auto };
+    let reply = match client.request(RequestBody::NewSession { cwd, mode: Some(mode) }).await {
+        Ok(reply) => reply,
+        Err(error) if error.to_string().starts_with("folder_not_authorized") => {
+            eprintln!("{}", t(lang, Msg::FolderHint));
+            return Ok(2);
+        }
+        Err(error) => return Err(error),
+    };
+    let info: SessionInfo = serde_json::from_value(reply["session"].clone())?;
+    client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
+    let mut renderer = Renderer::new(lang, std::io::stdout().is_terminal());
+    renderer.sent(&prompt);
+    client.request(RequestBody::Send { session: info.id, text: prompt, go: Some(true) }).await?;
+    Ok(match until_end(&mut events, &mut renderer).await {
+        Some(EndReason::Done) => 0,
+        Some(_) => 1,
+        None => {
+            eprintln!("{}", t(lang, Msg::ServiceGone));
+            1
+        }
+    })
+}

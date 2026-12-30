@@ -1,0 +1,348 @@
+//! Configuration file, data locations and API keys.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Where Serge Code keeps its files. `SERGE_CODE_HOME` moves everything under
+/// one directory, which is how a second instance runs on the same machine.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub socket: PathBuf,
+}
+
+impl Paths {
+    pub fn from_env() -> Result<Self> {
+        if let Some(home) = std::env::var_os("SERGE_CODE_HOME") {
+            return Ok(Self::under(Path::new(&home)));
+        }
+        let config_dir = dirs::config_dir()
+            .context("no configuration directory")?
+            .join("serge-code");
+        let data_dir = dirs::data_dir()
+            .context("no data directory")?
+            .join("serge-code");
+        let socket = match dirs::runtime_dir() {
+            Some(dir) => dir.join("serge-code.sock"),
+            None => data_dir.join("serge-code.sock"),
+        };
+        Ok(Self { config_dir, data_dir, socket })
+    }
+
+    pub fn under(home: &Path) -> Self {
+        Self {
+            config_dir: home.join("config"),
+            data_dir: home.join("data"),
+            socket: home.join("serge-code.sock"),
+        }
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn keys_file(&self) -> PathBuf {
+        self.config_dir.join("keys.toml")
+    }
+
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.data_dir.join("sessions")
+    }
+
+    pub fn log_file(&self) -> PathBuf {
+        self.data_dir.join("service.log")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Interface language: "fr" or "en". Unset: taken from the environment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
+    pub providers: BTreeMap<String, ProviderConfig>,
+    pub roles: Roles,
+    pub chain: Chain,
+    pub console: Console,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "mistral".to_string(),
+            ProviderConfig {
+                kind: "mistral".into(),
+                key: Some("env:MISTRAL_API_KEY".into()),
+                base_url: None,
+                models: Vec::new(),
+            },
+        );
+        Self {
+            language: None,
+            folders: Vec::new(),
+            providers,
+            roles: Roles::default(),
+            chain: Chain::default(),
+            console: Console::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Folder {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub kind: FolderKind,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderKind {
+    /// A working directory: every Git repository below it is a project.
+    #[default]
+    Workspace,
+    /// One precise repository.
+    Repo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    /// "mistral" or "openai-compatible".
+    pub kind: String,
+    /// "env:NAME" reads an environment variable. Unset: the keys file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Models kept for this provider. Empty: no restriction yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Role {
+    /// "provider/model".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// For developers: the models the lead may pick from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Roles {
+    /// The single model used when the chain is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solo: Option<Role>,
+    pub lead: Role,
+    pub developer: Role,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrator: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Role>,
+}
+
+impl Default for Roles {
+    fn default() -> Self {
+        Self {
+            solo: None,
+            lead: Role {
+                model: "mistral/mistral-large-4".into(),
+                effort: Some("high".into()),
+                ..Role::default()
+            },
+            developer: Role {
+                models: vec!["mistral/mistral-5-flash".into()],
+                efforts: vec!["low".into(), "high".into(), "max".into()],
+                ..Role::default()
+            },
+            reviewer: None,
+            integrator: None,
+            summary: None,
+        }
+    }
+}
+
+impl Roles {
+    /// The role that works alone when the chain is off.
+    pub fn solo_role(&self) -> Role {
+        self.solo.clone().unwrap_or_else(|| self.lead.clone())
+    }
+
+    /// The reviewer; by default the lead's model, which is not the developers'.
+    pub fn reviewer_role(&self) -> Role {
+        self.reviewer.clone().unwrap_or_else(|| self.lead.clone())
+    }
+
+    /// The developer models, and the efforts the lead may ask of them.
+    pub fn developer_choices(&self) -> (Vec<String>, Vec<String>) {
+        let mut models = self.developer.models.clone();
+        if !self.developer.model.is_empty() && !models.contains(&self.developer.model) {
+            models.insert(0, self.developer.model.clone());
+        }
+        if models.is_empty() {
+            models.push(self.lead.model.clone());
+        }
+        let mut efforts = self.developer.efforts.clone();
+        if efforts.is_empty() {
+            efforts.extend(self.developer.effort.clone());
+        }
+        (models, efforts)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chain {
+    /// Review rounds before the chain hands back to the user. A default, not a cap.
+    pub review_rounds: u32,
+    /// Model calls one member makes in a turn before Serge Code pauses and says so.
+    pub max_steps: u32,
+    /// True: lead, developers, reviewer, checks. False: one model works alone.
+    pub team: bool,
+    /// Times the lead may hand work to developers in one turn before a pause.
+    pub max_delegations: u32,
+}
+
+impl Default for Chain {
+    fn default() -> Self {
+        Self { review_rounds: 3, max_steps: 200, team: true, max_delegations: 4 }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Console {
+    pub send: SendMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SendMode {
+    /// Enter sends the message and starts the work.
+    #[default]
+    Direct,
+    /// Enter only queues the message; `/go` starts the work.
+    Queue,
+}
+
+impl Config {
+    pub fn load(paths: &Paths) -> Result<Self> {
+        let file = paths.config_file();
+        if !file.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("cannot read {}", file.display()))?;
+        toml::from_str(&text).with_context(|| format!("invalid configuration in {}", file.display()))
+    }
+
+    pub fn save(&self, paths: &Paths) -> Result<()> {
+        std::fs::create_dir_all(&paths.config_dir)?;
+        let text = toml::to_string_pretty(self)?;
+        std::fs::write(paths.config_file(), text)?;
+        Ok(())
+    }
+
+    /// Adds a folder unless a listed folder already contains it. Returns true when added.
+    pub fn authorize(&mut self, path: &Path) -> bool {
+        if self.folders.iter().any(|f| path.starts_with(&f.path)) {
+            return false;
+        }
+        self.folders.push(Folder { path: path.to_path_buf(), kind: FolderKind::Workspace });
+        true
+    }
+
+    pub fn allowed_roots(&self) -> Vec<PathBuf> {
+        self.folders
+            .iter()
+            .map(|f| f.path.canonicalize().unwrap_or_else(|_| f.path.clone()))
+            .collect()
+    }
+
+    pub fn is_allowed(&self, path: &Path) -> bool {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.allowed_roots().iter().any(|root| path.starts_with(root))
+    }
+}
+
+/// Splits "provider/model" at the first slash.
+pub fn split_model(reference: &str) -> Result<(&str, &str)> {
+    reference
+        .split_once('/')
+        .filter(|(p, m)| !p.is_empty() && !m.is_empty())
+        .with_context(|| format!("model \"{reference}\" should be written provider/model"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KeysFile {
+    #[serde(default)]
+    keys: BTreeMap<String, String>,
+}
+
+/// Finds the API key of a provider: `env:NAME`, a literal, or the keys file.
+pub fn resolve_key(paths: &Paths, name: &str, provider: &ProviderConfig) -> Option<String> {
+    if let Some(key) = &provider.key {
+        if let Some(var) = key.strip_prefix("env:") {
+            if let Ok(value) = std::env::var(var) {
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        } else if !key.is_empty() {
+            return Some(key.clone());
+        }
+    }
+    let text = std::fs::read_to_string(paths.keys_file()).ok()?;
+    let file: KeysFile = toml::from_str(&text).ok()?;
+    file.keys.get(name).cloned().filter(|k| !k.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_round_trips() {
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.roles.lead.model, "mistral/mistral-large-4");
+        assert_eq!(back.console.send, SendMode::Direct);
+        assert_eq!(back.chain.review_rounds, 3);
+    }
+
+    #[test]
+    fn partial_file_keeps_defaults() {
+        let config: Config = toml::from_str("[console]\nsend = \"queue\"\n").unwrap();
+        assert_eq!(config.console.send, SendMode::Queue);
+        assert!(config.providers.contains_key("mistral"));
+    }
+
+    #[test]
+    fn authorize_skips_nested_folders() {
+        let mut config = Config::default();
+        assert!(config.authorize(Path::new("/work")));
+        assert!(!config.authorize(Path::new("/work/project")));
+        assert!(config.authorize(Path::new("/other")));
+        assert_eq!(config.folders.len(), 2);
+    }
+
+    #[test]
+    fn model_reference_needs_a_provider() {
+        assert_eq!(split_model("mistral/mistral-5-flash").unwrap(), ("mistral", "mistral-5-flash"));
+        assert!(split_model("mistral-5-flash").is_err());
+    }
+}

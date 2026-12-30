@@ -36,6 +36,9 @@ enum Command {
         /// Plan mode: read and propose, write nothing
         #[arg(long)]
         plan: bool,
+        /// Print the events as JSON lines instead of text
+        #[arg(long)]
+        json: bool,
     },
     /// List the sessions
     Sessions,
@@ -105,14 +108,14 @@ async fn main() -> Result<()> {
     match cli.command {
         None => console::run(paths, cli.plan).await,
         Some(Command::Daemon) => daemon(paths).await,
-        Some(Command::Run { prompt, cwd, plan }) => {
+        Some(Command::Run { prompt, cwd, plan, json }) => {
             let prompt = prompt.join(" ");
             anyhow::ensure!(!prompt.trim().is_empty(), "the request is empty");
             let cwd = match cwd {
                 Some(cwd) => cwd,
                 None => std::env::current_dir()?,
             };
-            let code = console::run_once(paths, prompt, cwd, plan).await?;
+            let code = console::run_once(paths, prompt, cwd, plan, json).await?;
             std::process::exit(code);
         }
         Some(Command::Sessions) => {

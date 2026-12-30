@@ -42,12 +42,24 @@ fn instructions(cwd: &Path) -> String {
     out
 }
 
-pub fn system_prompt(cwd: &Path, roots: &[std::path::PathBuf], mode: Mode) -> String {
+/// The skills section of a prompt. `how` says what to do with a matching skill.
+fn skills_section(listing: &str, how: &str) -> String {
+    if listing.is_empty() {
+        return String::new();
+    }
+    format!("\n\nSkills are packaged instructions for particular kinds of task. {how}\n{listing}")
+}
+
+const USE_SKILL: &str = "When a task matches one, call the skill tool with its name before you start, and follow what it returns.";
+const NAME_SKILL: &str = "When a task you delegate matches one, put its name in the task's skills: the developer then receives its instructions. Call the skill tool yourself when you need to read one.";
+
+pub fn system_prompt(cwd: &Path, roots: &[std::path::PathBuf], mode: Mode, skills: &str) -> String {
     let mut prompt = format!("{BASE}\n\n{}", place(cwd, roots));
     if mode == Mode::Plan {
         prompt.push_str("\n\n");
         prompt.push_str(PLAN);
     }
+    prompt.push_str(&skills_section(skills, USE_SKILL));
     prompt.push_str(&instructions(cwd));
     prompt
 }
@@ -122,10 +134,22 @@ fn environment() -> &'static str {
     })
 }
 
+static LANGUAGE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Tells the models which language the user's interface is in, so that an
+/// answer to a bare command such as `/review-diff` comes in that language.
+pub fn set_language(name: &'static str) {
+    let _ = LANGUAGE.set(name);
+}
+
 fn place(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
     let folders: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    let language = match LANGUAGE.get() {
+        Some(name) => format!("\nThe user's interface is in {name}: write to the user in {name} unless they write to you in another language."),
+        None => String::new(),
+    };
     format!(
-        "Working directory: {}\nAuthorized folders (with all their sub-folders): {}\n{}",
+        "Working directory: {}\nAuthorized folders (with all their sub-folders): {}\n{}{language}",
         cwd.display(),
         if folders.is_empty() { "none".to_string() } else { folders.join(", ") },
         environment()
@@ -133,7 +157,7 @@ fn place(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
 }
 
 /// `developers` describes the models and efforts the lead may choose from.
-pub fn lead_prompt(cwd: &Path, roots: &[std::path::PathBuf], plan_only: bool, developers: &str) -> String {
+pub fn lead_prompt(cwd: &Path, roots: &[std::path::PathBuf], plan_only: bool, developers: &str, skills: &str) -> String {
     let mut prompt = format!("{LEAD}\n\n{}", place(cwd, roots));
     if plan_only {
         prompt.push_str("\n\n");
@@ -141,13 +165,14 @@ pub fn lead_prompt(cwd: &Path, roots: &[std::path::PathBuf], plan_only: bool, de
     } else {
         prompt.push_str("\n\nDevelopers you can choose from:\n");
         prompt.push_str(developers);
+        prompt.push_str(&skills_section(skills, NAME_SKILL));
     }
     prompt.push_str(&instructions(cwd));
     prompt
 }
 
-pub fn developer_prompt(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
-    format!("{DEVELOPER}\n\n{}{}", place(cwd, roots), instructions(cwd))
+pub fn developer_prompt(cwd: &Path, roots: &[std::path::PathBuf], skills: &str) -> String {
+    format!("{DEVELOPER}\n\n{}{}{}", place(cwd, roots), skills_section(skills, USE_SKILL), instructions(cwd))
 }
 
 pub fn reviewer_prompt(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
@@ -162,9 +187,10 @@ mod tests {
     fn project_instructions_are_included() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("AGENTS.md"), "Always run make check.").unwrap();
-        let prompt = system_prompt(dir.path(), &[dir.path().to_path_buf()], Mode::Auto);
+        let prompt = system_prompt(dir.path(), &[dir.path().to_path_buf()], Mode::Auto, "- commit: Commits.");
+        assert!(prompt.contains("- commit: Commits.") && prompt.contains("skill tool"));
         assert!(prompt.contains("Always run make check."));
         assert!(!prompt.contains("plan mode"));
-        assert!(system_prompt(dir.path(), &[], Mode::Plan).contains("plan mode"));
+        assert!(system_prompt(dir.path(), &[], Mode::Plan, "").contains("plan mode"));
     }
 }

@@ -9,8 +9,8 @@ own checks.
 travailler une équipe de modèles payés au jeton. L'interface est en français
 et en anglais.*
 
-**Status: early.** The service, the sessions, the tools and the team of models
-work with Mistral. Skills, the browser, encrypted remote access and the
+**Status: early.** The service, the sessions, the tools, the team of models and
+skills work with Mistral. The browser, encrypted remote access and the
 follow-up site are being built.
 
 ## What works
@@ -22,6 +22,13 @@ follow-up site are being built.
   by the lead (the project's tests, linter, build) are run, and remarks or
   failures go back to the developer, three rounds by default. The lead verifies
   the result and reports, with the cost of each role.
+- **Skills in Claude's format** (the open Agent Skills format): a folder with
+  a `SKILL.md`. Serge Code reads `.claude/skills/` and `~/.claude/skills/` as
+  they are, plus `.serge-code/skills/` and `~/.config/serge-code/skills/`, and
+  ships a few of its own (`review-diff`, `write-tests`, `fix-failing-tests`,
+  `commit`, `explain-code`). Models see names and descriptions and load a
+  skill when a task calls for it; the lead names the skills a developer must
+  follow; `/skill-name` starts one by hand.
 - One **service** owns every session; a terminal is only a view. Work goes on
   when the terminal is closed, and several terminals on one session show the
   same thing, because each replays the session's numbered journal.
@@ -46,8 +53,8 @@ cd your/project
 ```
 
 Console commands: `/new`, `/sessions`, `/load N`, `/remove`, `/go`,
-`/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`, `/help`, `/quit`
-(French names work too: `/aide`, `/cout`, `/retire`).
+`/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`, `/skills`, `/help`,
+`/quit` (French names work too: `/aide`, `/cout`, `/retire`).
 
 Other commands: `serge-code sessions`, `status`, `stop`, `folder add [PATH]`,
 `folder list`, `daemon`.
@@ -88,6 +95,14 @@ send = "queue"                  # "direct": Enter starts the work; "queue": /go 
 Data lives in `~/.local/share/serge-code/`. `SERGE_CODE_HOME=/some/dir` moves
 configuration, data and socket under one directory, which is how a second,
 separate instance runs on the same machine.
+
+## Benchmark
+
+`bench/run.py` runs every task of `bench/tasks` under every configuration of
+`bench/configs` and reports, for each, whether the task's check passes, the
+cost and the time. A task is a small project, a request, and tests the agent
+never sees. `bench/run.py --validate` checks the tasks themselves, without any
+model: each must fail as given and pass with its reference solution.
 
 ## Safety
 

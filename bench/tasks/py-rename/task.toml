@@ -1,0 +1,3 @@
+title = "Rename across a package, keeping the old name alive"
+prompt = "Renomme la fonction calc_total en compute_total dans tout le paquet billing (définition, appels, imports, documentation README.md). L'ancien nom doit rester importable depuis billing.totals pour les utilisateurs existants, mais émettre un DeprecationWarning à l'appel et rendre le même résultat. Aucun module du paquet ne doit plus appeler l'ancien nom."
+check = "python3 -m unittest discover -s tests -q"

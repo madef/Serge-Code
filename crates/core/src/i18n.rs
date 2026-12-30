@@ -64,13 +64,14 @@ pub enum Msg {
     RoleReviewer,
     ReviewOk,
     ReviewRemarks,
+    NoSkills,
 }
 
 pub fn t(lang: Lang, msg: Msg) -> &'static str {
     let (fr, en) = match msg {
         Msg::Help => (
-            "Commandes :\n  /new          nouvelle session\n  /sessions     liste des sessions\n  /load N       ouvre la session numéro N de la liste\n  /remove       supprime la session courante\n  /go           lance le travail sur les messages en attente\n  /retire N     retire le message en attente numéro N\n  /mode [plan|auto]  change de mode de travail\n  /stop         interrompt le travail en cours\n  /cout         coût de la session\n  /aide         cette liste\n  /quit         quitte l'écran (le service continue)",
-            "Commands:\n  /new          new session\n  /sessions     list sessions\n  /load N       open session number N of the list\n  /remove       delete the current session\n  /go           start the work on the queued messages\n  /unqueue N    remove queued message number N\n  /mode [plan|auto]  change the working mode\n  /stop         interrupt the work in progress\n  /cost         cost of the session\n  /help         this list\n  /quit         leave this screen (the service keeps running)",
+            "Commandes :\n  /new          nouvelle session\n  /sessions     liste des sessions\n  /load N       ouvre la session numéro N de la liste\n  /remove       supprime la session courante\n  /go           lance le travail sur les messages en attente\n  /retire N     retire le message en attente numéro N\n  /mode [plan|auto]  change de mode de travail\n  /stop         interrompt le travail en cours\n  /cout         coût de la session\n  /skills       liste des skills ; /nom-du-skill en lance un\n  /aide         cette liste\n  /quit         quitte l'écran (le service continue)",
+            "Commands:\n  /new          new session\n  /sessions     list sessions\n  /load N       open session number N of the list\n  /remove       delete the current session\n  /go           start the work on the queued messages\n  /unqueue N    remove queued message number N\n  /mode [plan|auto]  change the working mode\n  /stop         interrupt the work in progress\n  /cost         cost of the session\n  /skills       list the skills; /skill-name starts one\n  /help         this list\n  /quit         leave this screen (the service keeps running)",
         ),
         Msg::QueuedHint => ("en attente — /go pour lancer", "queued — /go to start"),
         Msg::FromAnotherScreen => ("depuis un autre écran", "from another screen"),
@@ -114,6 +115,7 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::RoleReviewer => ("relecteur", "reviewer"),
         Msg::ReviewOk => ("relecture : accord", "review: approved"),
         Msg::ReviewRemarks => ("relecture : à reprendre", "review: changes asked"),
+        Msg::NoSkills => ("Aucun skill.", "No skill."),
         Msg::LoadUsage => ("Donne le numéro d'une session de /sessions.", "Give the number of a session from /sessions."),
     };
     match lang {

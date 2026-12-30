@@ -1,0 +1,3 @@
+title = "Bug across two modules"
+prompt = "free_slots (dans intervals/schedule.py) rend de mauvais créneaux libres quand des réunions se touchent, sont données dans le désordre, sont incluses l'une dans l'autre, ou débordent de la journée. Trouve les causes et corrige."
+check = "python3 -m unittest discover -s tests -q"

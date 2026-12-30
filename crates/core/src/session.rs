@@ -9,6 +9,7 @@ use crate::journal::{now_ms, Journal};
 use crate::prompt::system_prompt;
 use crate::protocol::{EndReason, Event, EventKind, Mode, RoleUsage, ServerMessage, SessionInfo, Usage};
 use crate::provider::{Message, Providers};
+use crate::skills;
 use crate::tools::{Access, ToolContext};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -229,15 +230,19 @@ impl Session {
                 }
             };
             let roots = config.allowed_roots();
+            let found = Arc::new(skills::discover(&inner.cwd, &self.shared.paths.config_dir));
             let tools = ToolContext {
                 cwd: inner.cwd.clone(),
                 roots: roots.clone(),
                 denied: vec![self.shared.paths.config_dir.canonicalize().unwrap_or_else(|_| self.shared.paths.config_dir.clone())],
                 access: Access::of(inner.mode),
+                readable: found.iter().filter_map(|s| s.dir.clone()).collect(),
+                skills: found.clone(),
             };
             let queued: Vec<(u64, String)> = std::mem::take(&mut inner.queue);
             let messages: Vec<u64> = queued.iter().map(|(id, _)| *id).collect();
-            let text = queued.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n");
+            // `/name …` starts a skill: its instructions go in front of the request.
+            let text = queued.into_iter().map(|(_, text)| skills::expand(&found, &text).unwrap_or(text)).collect::<Vec<_>>().join("\n\n");
             inner.history.push(Message::User { content: text });
             let mode = inner.mode;
             self.emit_locked(&mut inner, EventKind::TurnStarted { messages, model: role.model.clone(), mode });
@@ -247,14 +252,14 @@ impl Session {
             let work = if team {
                 Work::Team(Box::new(Chain { providers, config, tools, cancel }))
             } else {
-                let system = Message::System { content: system_prompt(&inner.cwd, &roots, inner.mode) };
+                let system = Message::System { content: system_prompt(&inner.cwd, &roots, inner.mode, &skills::listing(&found)) };
                 match inner.history.first_mut() {
                     Some(first @ Message::System { .. }) => *first = system,
                     _ => inner.history.insert(0, system),
                 }
                 let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
                 let turn = Turn { provider, model, effort, tools, max_steps: config.chain.max_steps, cancel, handoff_tools: Vec::new() };
-                Work::Solo(turn, role.model)
+                Work::Solo(Box::new(turn), role.model)
             };
             (work, std::mem::take(&mut inner.history))
         };
@@ -311,7 +316,7 @@ impl Session {
 }
 
 enum Work {
-    Solo(Turn, String),
+    Solo(Box<Turn>, String),
     Team(Box<Chain>),
 }
 

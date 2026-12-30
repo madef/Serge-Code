@@ -1,0 +1,7 @@
+# One capable model working alone.
+[chain]
+team = false
+
+[roles.solo]
+model = "mistral/mistral-large-4"
+effort = "high"

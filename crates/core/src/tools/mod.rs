@@ -6,8 +6,10 @@ mod shell;
 
 use crate::protocol::Mode;
 use crate::provider::ToolSpec;
+use crate::skills::{self, Skill};
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// What a tool may touch, for one session.
@@ -19,6 +21,9 @@ pub struct ToolContext {
     /// Never readable nor writable, even inside a root: Serge Code's own keys.
     pub denied: Vec<PathBuf>,
     pub access: Access,
+    /// Folders outside the roots that may be read but not written: the skills.
+    pub readable: Vec<PathBuf>,
+    pub skills: Arc<Vec<Skill>>,
 }
 
 /// What a role may do with the tools.
@@ -102,6 +107,15 @@ fn lexical(path: &Path) -> PathBuf {
 /// Turns a path given by a model into a canonical path inside the authorized
 /// folders, or explains why it is refused. The file itself may not exist yet.
 pub fn resolve(ctx: &ToolContext, raw: &str) -> Result<PathBuf, String> {
+    resolve_in(ctx, raw, &[])
+}
+
+/// Like [`resolve`], for reading: the read-only folders are accepted too.
+pub fn resolve_read(ctx: &ToolContext, raw: &str) -> Result<PathBuf, String> {
+    resolve_in(ctx, raw, &ctx.readable)
+}
+
+fn resolve_in(ctx: &ToolContext, raw: &str, also: &[PathBuf]) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("the path is empty".into());
@@ -126,7 +140,7 @@ pub fn resolve(ctx: &ToolContext, raw: &str) -> Result<PathBuf, String> {
     if ctx.denied.iter().any(|d| path.starts_with(d)) {
         return Err(format!("{} is not accessible", path.display()));
     }
-    if !ctx.roots.iter().any(|r| path.starts_with(r)) {
+    if !ctx.roots.iter().chain(also).any(|r| path.starts_with(r)) {
         return Err(format!(
             "{} is outside the authorized folders. Tell the user; they can authorize the folder.",
             path.display()
@@ -144,7 +158,8 @@ pub fn display(ctx: &ToolContext, path: &Path) -> String {
     }
 }
 
-pub fn specs(access: Access) -> Vec<ToolSpec> {
+pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
+    let access = ctx.access;
     let mut specs = vec![
         ToolSpec {
             name: "read_file",
@@ -204,6 +219,14 @@ pub fn specs(access: Access) -> Vec<ToolSpec> {
             },
         ]);
     }
+    let names: Vec<&str> = ctx.skills.iter().filter(|s| s.model_invocable).map(|s| s.name.as_str()).collect();
+    if !names.is_empty() {
+        specs.push(ToolSpec {
+            name: "skill",
+            description: "Load the instructions of a skill. Call it before starting a task that a listed skill covers, then follow what it returns.",
+            parameters: json!({"type": "object", "properties": {"name": {"type": "string", "enum": names}}, "required": ["name"]}),
+        });
+    }
     if access != Access::Read {
         specs.push(
             ToolSpec {
@@ -244,6 +267,7 @@ pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
         "edit_file" => format!("edit {path}"),
         "write_file" => format!("write {path}"),
         "run_command" => format!("$ {}", first_line(args["command"].as_str().unwrap_or(""), 100)),
+        "skill" => format!("skill {}", args["name"].as_str().unwrap_or("")),
         other => other.to_string(),
     }
 }
@@ -269,6 +293,13 @@ pub async fn run(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cancel
         "glob" => search::glob(ctx, &args).await,
         "grep" => search::grep(ctx, &args).await,
         "run_command" => shell::run_command(ctx, &args, cancel).await,
+        "skill" => {
+            let name = args["name"].as_str().unwrap_or("");
+            match ctx.skills.iter().find(|s| s.name == name) {
+                Some(skill) => ToolOutput::ok(skills::load(skill), format!("skill {name}")),
+                None => ToolOutput::error(format!("no skill named \"{name}\"")),
+            }
+        }
         other => ToolOutput::error(format!("unknown tool \"{other}\"")),
     }
 }
@@ -276,7 +307,7 @@ pub async fn run(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cancel
 #[cfg(test)]
 pub(crate) fn test_context(dir: &Path) -> ToolContext {
     let root = dir.canonicalize().unwrap();
-    ToolContext { cwd: root.clone(), roots: vec![root], denied: vec![], access: Access::Full }
+    ToolContext { cwd: root.clone(), roots: vec![root], denied: vec![], access: Access::Full, readable: vec![], skills: Arc::default() }
 }
 
 #[cfg(test)]
@@ -315,12 +346,38 @@ mod tests {
 
     #[test]
     fn plan_mode_offers_only_reading_tools() {
-        let names: Vec<_> = specs(Access::of(Mode::Plan)).iter().map(|s| s.name).collect();
-        assert_eq!(names, ["read_file", "list_dir", "glob", "grep"]);
-        assert_eq!(specs(Access::of(Mode::Auto)).len(), 7);
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_context(dir.path());
+        let names = |ctx: &ToolContext| specs(ctx).iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(&ctx).len(), 7);
+        ctx.access = Access::of(Mode::Plan);
+        assert_eq!(names(&ctx), ["read_file", "list_dir", "glob", "grep"]);
         // The lead may run commands but has no tool to write files.
-        let lead: Vec<_> = specs(Access::ReadAndRun).iter().map(|s| s.name).collect();
-        assert_eq!(lead, ["read_file", "list_dir", "glob", "grep", "run_command"]);
+        ctx.access = Access::ReadAndRun;
+        assert_eq!(names(&ctx), ["read_file", "list_dir", "glob", "grep", "run_command"]);
+    }
+
+    #[tokio::test]
+    async fn a_skill_is_loaded_by_name_and_its_folder_is_readable_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let folder = elsewhere.path().canonicalize().unwrap().join("say-hi");
+        std::fs::create_dir_all(folder.join("references")).unwrap();
+        std::fs::write(folder.join("references/words.md"), "hello\n").unwrap();
+        let skill = skills::parse("---\nname: say-hi\ndescription: Greets.\n---\nRead references/words.md.", Some(&folder), "user").unwrap();
+        let mut ctx = test_context(dir.path());
+        ctx.readable = vec![folder.clone()];
+        ctx.skills = Arc::new(vec![skill]);
+        assert!(specs(&ctx).iter().any(|s| s.name == "skill"));
+        let cancel = CancellationToken::new();
+        let loaded = run(&ctx, "skill", "{\"name\":\"say-hi\"}", &cancel).await;
+        assert!(loaded.ok && loaded.content.contains("references/words.md"));
+        let file = folder.join("references/words.md");
+        let read = run(&ctx, "read_file", &json!({"path": file}).to_string(), &cancel).await;
+        assert!(read.ok, "{}", read.content);
+        let write = run(&ctx, "write_file", &json!({"path": file, "content": "x"}).to_string(), &cancel).await;
+        assert!(!write.ok);
+        assert!(!run(&ctx, "skill", "{\"name\":\"nope\"}", &cancel).await.ok);
     }
 
     #[tokio::test]

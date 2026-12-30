@@ -1,0 +1,3 @@
+title = "A parser with edge cases, in JavaScript"
+prompt = "parseCsv (csv.js) découpe naïvement sur les virgules. Rends-le correct : champs entre guillemets pouvant contenir des virgules et des retours à la ligne, guillemet doublé (\"\") pour un guillemet dans un champ, fins de ligne CRLF ou LF, pas de ligne vide en trop à cause du retour final, champs vides conservés. Un guillemet jamais refermé doit lever une Error. La fonction rend toujours un tableau de lignes, chaque ligne étant un tableau de chaînes."
+check = "node --test"

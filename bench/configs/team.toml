@@ -1,0 +1,15 @@
+# The team: a capable lead, cheap developers, a reviewer, the checks.
+[chain]
+team = true
+
+[roles.lead]
+model = "mistral/mistral-large-4"
+effort = "high"
+
+[roles.developer]
+models = ["mistral/mistral-5-flash"]
+efforts = ["low", "high", "max"]
+
+[roles.reviewer]
+model = "mistral/mistral-large-4"
+effort = "high"

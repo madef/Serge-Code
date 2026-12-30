@@ -78,6 +78,10 @@ impl Service {
     /// Reads the configuration and the keys, then builds the service.
     pub fn from_disk(paths: Paths) -> Result<Arc<Self>> {
         let config = Config::load(&paths)?;
+        crate::prompt::set_language(match crate::i18n::Lang::detect(config.language.as_deref()) {
+            crate::i18n::Lang::Fr => "French",
+            crate::i18n::Lang::En => "English",
+        });
         let providers = Providers::from_config(&paths, &config);
         Self::new(paths, config, providers)
     }
@@ -156,6 +160,14 @@ impl Service {
                 let mut infos: Vec<_> = self.sessions.lock().unwrap().values().map(|s| s.info()).collect();
                 infos.sort_by_key(|i| std::cmp::Reverse(i.updated));
                 Ok(json!({"sessions": infos}))
+            }
+            RequestBody::ListSkills { cwd } => {
+                let skills: Vec<Value> = crate::skills::discover(&cwd, &self.shared.paths.config_dir)
+                    .iter()
+                    .filter(|s| s.user_invocable)
+                    .map(|s| json!({"name": s.name, "description": s.description, "origin": s.origin}))
+                    .collect();
+                Ok(json!({"skills": skills}))
             }
             RequestBody::NewSession { cwd, mode } => {
                 let cwd = cwd.canonicalize().with_context(|| format!("{}", cwd.display()))?;

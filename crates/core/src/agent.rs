@@ -55,7 +55,7 @@ pub fn answer_handoff(history: &mut Vec<Message>, calls: &[ToolCall], index: usi
 /// messages and the tool results are appended to it.
 pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) -> Outcome {
     let mut usage = Usage::default();
-    let mut specs = tools::specs(turn.tools.access);
+    let mut specs = tools::specs(&turn.tools);
     specs.extend(turn.handoff_tools.iter().cloned());
     for _ in 0..turn.max_steps.max(1) {
         let request = ChatRequest {

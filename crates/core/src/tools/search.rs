@@ -1,4 +1,4 @@
-use super::{clip, display, first_line, resolve, text_arg, ToolContext, ToolOutput};
+use super::{clip, display, first_line, resolve_read, text_arg, ToolContext, ToolOutput};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use serde_json::Value;
@@ -30,7 +30,7 @@ pub async fn glob(ctx: &ToolContext, args: &Value) -> ToolOutput {
     let Some(pattern) = text_arg(args, &["pattern"]) else {
         return ToolOutput::error("missing \"pattern\"");
     };
-    let base = match resolve(ctx, text_arg(args, &["path"]).unwrap_or(".")) {
+    let base = match resolve_read(ctx, text_arg(args, &["path"]).unwrap_or(".")) {
         Ok(path) => path,
         Err(message) => return ToolOutput::error(message),
     };
@@ -70,7 +70,7 @@ pub async fn grep(ctx: &ToolContext, args: &Value) -> ToolOutput {
     let Some(pattern) = text_arg(args, &["pattern"]) else {
         return ToolOutput::error("missing \"pattern\"");
     };
-    let base = match resolve(ctx, text_arg(args, &["path"]).unwrap_or(".")) {
+    let base = match resolve_read(ctx, text_arg(args, &["path"]).unwrap_or(".")) {
         Ok(path) => path,
         Err(message) => return ToolOutput::error(message),
     };

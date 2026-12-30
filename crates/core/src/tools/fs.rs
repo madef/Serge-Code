@@ -1,4 +1,4 @@
-use super::{display, resolve, text_arg, ToolContext, ToolOutput};
+use super::{display, resolve, resolve_read, text_arg, ToolContext, ToolOutput};
 use serde_json::Value;
 
 const DEFAULT_LINES: usize = 2000;
@@ -9,7 +9,7 @@ pub async fn read_file(ctx: &ToolContext, args: &Value) -> ToolOutput {
     let Some(raw) = text_arg(args, &["path", "file_path"]) else {
         return ToolOutput::error("missing \"path\"");
     };
-    let path = match resolve(ctx, raw) {
+    let path = match resolve_read(ctx, raw) {
         Ok(path) => path,
         Err(message) => return ToolOutput::error(message),
     };
@@ -55,7 +55,7 @@ pub async fn read_file(ctx: &ToolContext, args: &Value) -> ToolOutput {
 
 pub async fn list_dir(ctx: &ToolContext, args: &Value) -> ToolOutput {
     let raw = text_arg(args, &["path"]).unwrap_or(".");
-    let path = match resolve(ctx, raw) {
+    let path = match resolve_read(ctx, raw) {
         Ok(path) => path,
         Err(message) => return ToolOutput::error(message),
     };

@@ -227,9 +227,36 @@ impl Console {
                 let line = self.renderer.cost_line();
                 self.out.line(&line);
             }
-            _ => self.say(Msg::UnknownCommand),
+            "skills" => {
+                let skills = self.skills().await?;
+                if skills.is_empty() {
+                    self.say(Msg::NoSkills);
+                }
+                for (name, description) in skills {
+                    let short: String = description.chars().take(110).collect();
+                    self.out.line(&format!("  /{name}  {short}"));
+                }
+            }
+            // Not a command: a skill started by its name, if there is one.
+            other => {
+                if self.skills().await?.iter().any(|(name, _)| name == other) {
+                    self.message(format!("/{command}")).await?;
+                } else {
+                    self.say(Msg::UnknownCommand);
+                }
+            }
         }
         Ok(false)
+    }
+
+    async fn skills(&self) -> Result<Vec<(String, String)>> {
+        let reply = self.client.request(RequestBody::ListSkills { cwd: self.cwd.clone() }).await?;
+        Ok(reply["skills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| (s["name"].as_str().unwrap_or("").to_string(), s["description"].as_str().unwrap_or("").to_string()))
+            .collect())
     }
 
     async fn stop(&mut self) -> Result<()> {
@@ -355,10 +382,17 @@ pub async fn run(paths: Paths, plan: bool) -> Result<()> {
     std::process::exit(0);
 }
 
-async fn until_end(events: &mut Events, renderer: &mut Renderer) -> Option<EndReason> {
+async fn until_end(events: &mut Events, renderer: &mut Renderer, json: bool) -> Option<EndReason> {
     while let Some(message) = events.recv().await {
-        for line in renderer.handle(&message) {
-            println!("{line}");
+        if json {
+            // One JSON document per line, as the service sends them: for scripts.
+            if let Ok(line) = serde_json::to_string(&message) {
+                println!("{line}");
+            }
+        } else {
+            for line in renderer.handle(&message) {
+                println!("{line}");
+            }
         }
         if let ServerMessage::Event { event, .. } = &message {
             if let EventKind::TurnEnded { reason, .. } = event.kind {
@@ -370,7 +404,7 @@ async fn until_end(events: &mut Events, renderer: &mut Renderer) -> Option<EndRe
 }
 
 /// One request, without a prompt: for scripts and for the benchmark.
-pub async fn run_once(paths: Paths, prompt: String, cwd: PathBuf, plan: bool) -> Result<i32> {
+pub async fn run_once(paths: Paths, prompt: String, cwd: PathBuf, plan: bool, json: bool) -> Result<i32> {
     let (client, mut events) = connect_or_start(&paths).await?;
     let status = client.request(RequestBody::Status).await?;
     let lang = Lang::detect(status["language"].as_str());
@@ -388,7 +422,7 @@ pub async fn run_once(paths: Paths, prompt: String, cwd: PathBuf, plan: bool) ->
     let mut renderer = Renderer::new(lang, std::io::stdout().is_terminal());
     renderer.sent(&prompt);
     client.request(RequestBody::Send { session: info.id, text: prompt, go: Some(true) }).await?;
-    Ok(match until_end(&mut events, &mut renderer).await {
+    Ok(match until_end(&mut events, &mut renderer, json).await {
         Some(EndReason::Done) => 0,
         Some(_) => 1,
         None => {

@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod provider;
 pub mod service;
 pub mod session;
+pub mod skills;
 pub mod tools;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

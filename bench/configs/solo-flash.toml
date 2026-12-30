@@ -1,0 +1,7 @@
+# One cheap model working alone.
+[chain]
+team = false
+
+[roles.solo]
+model = "mistral/mistral-5-flash"
+effort = "high"

@@ -1,0 +1,3 @@
+title = "Feature spread over several files"
+prompt = "Catalog.price (shop/catalog.py) appelle l'API à chaque fois, c'est lent. Ajoute un cache par référence avec une durée de vie : paramètre ttl du constructeur, en secondes, 60 par défaut ; l'heure doit venir de shop.clock.now pour rester testable ; une méthode invalidate(sku=None) vide une référence ou tout le cache. Une erreur de l'API ne doit pas être mise en cache. Catalog.total doit profiter du cache."
+check = "python3 -m unittest discover -s tests -q"

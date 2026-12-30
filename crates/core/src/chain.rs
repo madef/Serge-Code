@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::prompt;
 use crate::protocol::{EndReason, EventKind, RoleUsage, Usage};
 use crate::provider::{Message, Providers, ToolSpec};
+use crate::skills;
 use crate::tools::{self, clip, Access, ToolContext};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -73,9 +74,12 @@ struct Task {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    /// Skills whose instructions the developer must follow.
+    #[serde(default)]
+    skills: Vec<String>,
 }
 
-fn delegate_spec(config: &Config) -> ToolSpec {
+fn delegate_spec(config: &Config, skill_names: &[&str]) -> ToolSpec {
     let (models, efforts) = config.roles.developer_choices();
     let mut task = json!({
         "title": {"type": "string", "description": "A few words"},
@@ -85,6 +89,9 @@ fn delegate_spec(config: &Config) -> ToolSpec {
     });
     if !efforts.is_empty() {
         task["effort"] = json!({"type": "string", "enum": efforts});
+    }
+    if !skill_names.is_empty() {
+        task["skills"] = json!({"type": "array", "items": {"type": "string", "enum": skill_names}, "description": "Skills the developer must follow for this task"});
     }
     ToolSpec {
         name: "delegate",
@@ -349,6 +356,7 @@ impl Delegation<'_> {
         let default_effort = efforts.iter().find(|e| *e == "high").or(efforts.last()).cloned();
         let cwd = self.chain.tools.cwd.clone();
         let roots = self.chain.tools.roots.clone();
+        let listing = skills::listing(&self.chain.tools.skills);
         let base = baseline(&cwd).await;
         let total = plan.tasks.len();
         let outline: Vec<String> = plan.tasks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t.title)).collect();
@@ -367,6 +375,11 @@ impl Delegation<'_> {
             if !task.files.is_empty() {
                 brief.push_str(&format!("\nFiles concerned: {}\n", task.files.join(", ")));
             }
+            for name in &task.skills {
+                if let Some(skill) = self.chain.tools.skills.iter().find(|s| &s.name == name) {
+                    brief.push_str(&format!("\n{}\n", skills::load(skill)));
+                }
+            }
             if total > 1 {
                 brief.push_str(&format!("\nThe whole work is split into these tasks; you do only number {}:\n{}\n", index + 1, outline.join("\n")));
             }
@@ -376,7 +389,7 @@ impl Delegation<'_> {
             if !plan.checks.is_empty() {
                 brief.push_str(&format!("\nChecks that will be run after your work:\n{}\n", plan.checks.iter().map(|c| format!("$ {c}")).collect::<Vec<_>>().join("\n")));
             }
-            let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots) }, Message::User { content: brief }];
+            let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots, &listing) }, Message::User { content: brief }];
             let mut worker = Worker { turn, history, model, report: String::new() };
             self.work(&mut worker).await;
             workers.push(worker);
@@ -454,7 +467,7 @@ impl Delegation<'_> {
                 };
                 self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: model.clone(), effort });
                 let brief = format!("Other developers did this work:\n{}\n\n{fix}\nThe changes so far:\n{}", outline.join("\n"), clip(&diff));
-                let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots) }, Message::User { content: brief }];
+                let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots, &listing) }, Message::User { content: brief }];
                 let mut worker = Worker { turn, history, model, report: String::new() };
                 self.work(&mut worker).await;
                 workers.push(worker);
@@ -520,7 +533,9 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         }
     };
     let plan_only = chain.tools.access == Access::Read;
-    let system = Message::System { content: prompt::lead_prompt(&chain.tools.cwd, &chain.tools.roots, plan_only, &developers_text(config)) };
+    let listing = skills::listing(&chain.tools.skills);
+    let skill_names: Vec<&str> = chain.tools.skills.iter().map(|s| s.name.as_str()).collect();
+    let system = Message::System { content: prompt::lead_prompt(&chain.tools.cwd, &chain.tools.roots, plan_only, &developers_text(config), &listing) };
     match history.first_mut() {
         Some(first @ Message::System { .. }) => *first = system,
         _ => history.insert(0, system),
@@ -540,7 +555,7 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         tools: ToolContext { access: if plan_only { Access::Read } else { Access::ReadAndRun }, ..chain.tools.clone() },
         max_steps: config.chain.max_steps,
         cancel: chain.cancel.clone(),
-        handoff_tools: if plan_only { Vec::new() } else { vec![delegate_spec(config)] },
+        handoff_tools: if plan_only { Vec::new() } else { vec![delegate_spec(config, &skill_names)] },
     };
     let mut delegations = 0;
     loop {
@@ -680,6 +695,22 @@ mod tests {
         let requests = provider.requests.lock().unwrap();
         let Message::Tool { content: report, .. } = requests[5].messages.last().unwrap() else { panic!("no report") };
         assert!(report.contains("Check FAILED: $ grep -q good out.txt"));
+    }
+
+    #[tokio::test]
+    async fn a_skill_named_by_the_lead_reaches_the_developer() {
+        let dir = repo();
+        let plan = r#"{"tasks":[{"title":"Commit","brief":"Commit the change.","skills":["commit"]}]}"#;
+        let provider = Arc::new(Scripted::new(vec![call("l1", "delegate", plan), say("Nothing to commit."), say("Nothing was changed.")]));
+        let mut chain = chain(dir.path(), provider.clone(), Access::Full);
+        chain.tools.skills = Arc::new(skills::discover(dir.path(), dir.path()));
+        let mut history = vec![Message::User { content: "Commit".into() }];
+        run_chain(&chain, &mut history, &Recorder::default()).await;
+        let requests = provider.requests.lock().unwrap();
+        // The lead sees the list and may name a skill; the developer gets the instructions themselves.
+        assert!(matches!(&requests[0].messages[0], Message::System { content } if content.contains("- commit:")));
+        assert!(requests[0].tools.iter().any(|t| t.name == "delegate" && t.parameters.to_string().contains("fix-failing-tests")));
+        assert!(matches!(&requests[1].messages[1], Message::User { content } if content.contains("Skill \"commit\"") && content.contains("Do not push")));
     }
 
     #[tokio::test]

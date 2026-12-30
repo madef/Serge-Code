@@ -19,6 +19,8 @@ pub enum RequestBody {
     Hello { client: String, version: String },
     Status,
     ListSessions,
+    /// The skills a session started in `cwd` can use.
+    ListSkills { cwd: PathBuf },
     NewSession {
         cwd: PathBuf,
         #[serde(default)]

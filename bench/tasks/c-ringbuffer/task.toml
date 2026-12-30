@@ -1,0 +1,3 @@
+title = "Memory bug in C"
+prompt = "Le tampon circulaire (ring.c) perd des données : rb_push accepte un élément de trop quand le tampon est plein et écrase le plus ancien, et rb_len rend une mauvaise valeur une fois que les indices ont fait le tour. Corrige sans changer ring.h. `make test` doit passer."
+check = "make -s test"

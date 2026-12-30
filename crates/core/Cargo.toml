@@ -8,12 +8,14 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.95"
+axum = "0.8.9"
 base64 = "0.23.1"
 dirs = "7.0.0"
 futures-util = "0.3.34"
 globset = "0.4.22"
 ignore = "0.4.35"
 libc = "0.2.192"
+pulldown-cmark = "0.13.6"
 regex = "1.13.2"
 reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "json", "stream", "http2"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -28,4 +30,5 @@ toml = "1.2.3"
 tracing = "0.1.45"
 
 [dev-dependencies]
+base64 = "0.23.1"
 tempfile = "3.27.0"

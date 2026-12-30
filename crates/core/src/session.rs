@@ -54,10 +54,16 @@ struct Inner {
     /// A start was asked while a turn was running: start again when it ends.
     go_again: bool,
     /// Questions put to the screens and not answered yet.
-    questions: HashMap<u64, oneshot::Sender<bool>>,
+    questions: HashMap<u64, oneshot::Sender<Reply>>,
     next_question: u64,
     /// Size of the conversation at the end of the last turn, as the provider counted it.
     context_tokens: u64,
+}
+
+/// What a screen answered to a question.
+enum Reply {
+    Allow(bool),
+    Text(String),
 }
 
 fn title_of(text: &str) -> String {
@@ -162,6 +168,7 @@ impl Session {
             cwd: inner.cwd.clone(),
             mode: inner.mode,
             working: inner.running.is_some(),
+            asking: !inner.questions.is_empty(),
             queued: inner.queue.len(),
             last_seq: inner.journal.last_seq(),
             updated: inner.journal.events().last().map(|e| e.time).unwrap_or_else(now_ms),
@@ -260,15 +267,36 @@ impl Session {
         }
     }
 
-    /// The answer of a screen to a question; the first one wins.
-    pub fn answer(&self, question: u64, allow: bool) -> bool {
+    /// The answer of a screen to a question; the first one wins. Returns false
+    /// when the question is not waiting any more, or the answer has the wrong shape.
+    pub fn answer(&self, question: u64, allow: Option<bool>, text: Option<String>) -> bool {
         let mut inner = self.inner.lock().unwrap();
+        let reply = match (allow, text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())) {
+            (_, Some(text)) => Reply::Text(text),
+            (Some(allow), None) => Reply::Allow(allow),
+            (None, None) => return false,
+        };
         let Some(waiting) = inner.questions.remove(&question) else {
             return false;
         };
-        self.emit_locked(&mut inner, EventKind::Answered { id: question, allow });
-        let _ = waiting.send(allow);
+        let (allow, text) = match &reply {
+            Reply::Allow(allow) => (Some(*allow), None),
+            Reply::Text(text) => (None, Some(text.clone())),
+        };
+        self.emit_locked(&mut inner, EventKind::Answered { id: question, allow, text });
+        let _ = waiting.send(reply);
         true
+    }
+
+    /// Puts a question to the screens and returns what will carry the answer.
+    fn question(&self, text: String, path: Option<PathBuf>, options: Vec<String>) -> oneshot::Receiver<Reply> {
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.next_question;
+        inner.next_question += 1;
+        let (answer, waiting) = oneshot::channel();
+        inner.questions.insert(id, answer);
+        self.emit_locked(&mut inner, EventKind::Question { id, text, path, options });
+        waiting
     }
 
     /// The changes of the session's folder: a summary and the diff against the last commit.
@@ -296,6 +324,17 @@ impl Session {
         inner.cwd = cwd.clone();
         self.emit_locked(&mut inner, EventKind::FolderChanged { cwd: cwd.clone() });
         Ok(cwd)
+    }
+
+    /// Takes screenshots of the project's pages now, as a new set on the follow-up site.
+    pub async fn capture(&self) -> Result<Value> {
+        let cwd = self.cwd();
+        let preview = crate::project::Project::load(&cwd).preview.context("no_preview: the project does not say how to show itself (.serge-code/project.toml, [preview] url = …)")?;
+        let set = crate::captures::next_set(&self.dir);
+        let pages = crate::captures::take(&cwd, &preview, &set, "after").await?;
+        let path = format!("/s/{}#set-{}", self.id, set.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+        self.emit(EventKind::Captures { path: path.clone(), pages });
+        Ok(json!({"path": path, "pages": pages}))
     }
 
     /// The summarizer of conversations for a model: the `summary` role when it
@@ -339,12 +378,25 @@ impl Session {
             let found = Arc::new(skills::discover(&inner.cwd, &self.shared.paths.config_dir, &self.shared.paths.data_dir));
             let mut readable: Vec<PathBuf> = found.iter().filter_map(|s| s.dir.clone()).collect();
             readable.extend(self.dir.join("attachments").canonicalize());
+            readable.push(self.dir.join("captures"));
+            // The scratch folder where the browser skill keeps its screenshots.
+            readable.extend(dirs::cache_dir().map(|d| d.join("serge-code")));
             let tools = ToolContext {
                 denied: vec![self.shared.paths.config_dir.canonicalize().unwrap_or_else(|_| self.shared.paths.config_dir.clone())],
                 readable,
                 skills: found.clone(),
                 asker: Some(Arc::new(Screens(self.clone()))),
                 sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true),
+                asks: true,
+                sandbox: (config.commands.isolation == "landlock").then(|| {
+                    let home = dirs::home_dir().unwrap_or_default();
+                    let mut writable: Vec<PathBuf> = config.commands.writable.iter().map(|w| match w.strip_prefix("~/") {
+                        Some(rest) => home.join(rest),
+                        None => PathBuf::from(w),
+                    }).collect();
+                    writable.extend([PathBuf::from("/tmp"), PathBuf::from("/dev"), self.shared.paths.worktrees_dir()]);
+                    crate::tools::Sandbox { program: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("serge-code")), writable }
+                }),
                 memory_dir: Some(self.shared.paths.config_dir.join("memory")),
                 ..ToolContext::new(inner.cwd.clone(), roots.clone(), Access::of(inner.mode))
             };
@@ -448,18 +500,10 @@ struct Screens(Arc<Session>);
 impl Asker for Screens {
     async fn authorize(&self, folder: &Path, path: &Path) -> bool {
         let session = &self.0;
-        let waiting = {
-            let mut inner = session.inner.lock().unwrap();
-            let id = inner.next_question;
-            inner.next_question += 1;
-            let (answer, waiting) = oneshot::channel();
-            inner.questions.insert(id, answer);
-            let text = format!("Authorize writing in {} (asked for {})?", folder.display(), path.display());
-            session.emit_locked(&mut inner, EventKind::Question { id, text, path: folder.to_path_buf() });
-            waiting
-        };
+        let text = format!("Authorize writing in {} (asked for {})?", folder.display(), path.display());
+        let waiting = session.question(text, Some(folder.to_path_buf()), Vec::new());
         // A stopped turn drops the question: that is a refusal.
-        if !waiting.await.unwrap_or(false) {
+        if !matches!(waiting.await, Ok(Reply::Allow(true))) {
             return false;
         }
         let mut config = session.shared.config.write().unwrap();
@@ -469,6 +513,13 @@ impl Asker for Screens {
             }
         }
         true
+    }
+
+    async fn ask(&self, question: &str, options: &[String]) -> Option<String> {
+        match self.0.question(question.to_string(), None, options.to_vec()).await {
+            Ok(Reply::Text(text)) => Some(text),
+            _ => None,
+        }
     }
 }
 

@@ -1,0 +1,9 @@
+title = "A template engine to complete (harder)"
+prompt = """Le moteur de gabarits tmpl/engine.py ne sait que remplacer {{ nom }}. Complète-le, sans dépendance externe, en gardant render(template, context) et TemplateError :
+1. Accès pointés {{ a.b.c }} dans des dictionnaires ou des attributs d'objets ; une valeur absente ou None donne une chaîne vide.
+2. Échappement HTML par défaut de tout ce qui est affiché (comme html.escape de Python, guillemets compris).
+3. Filtres chaînés {{ x|upper|truncate:5 }} : upper, lower, title, length, truncate:N (ajoute « … » seulement si le texte est coupé), default:"texte" (si la valeur est absente, None ou vide), join:", " (pour une liste), safe (pas d'échappement). L'argument d'un filtre est une chaîne entre guillemets, un nombre ou une variable. Un filtre inconnu lève TemplateError.
+4. {% if cond %}…{% elif cond %}…{% else %}…{% endif %} où cond accepte : une variable (vraie ou fausse au sens de Python), not, les comparaisons == != < > <= >= avec des chaînes entre guillemets, des nombres ou des variables, et and / or (and est prioritaire sur or).
+5. {% for x in liste %}…{% else %}…{% endfor %} : la branche else sert quand la liste est vide ou absente ; dans la boucle, loop.index (à partir de 1), loop.first, loop.last et loop.length existent ; les boucles s'imbriquent.
+6. Une balise inconnue, un bloc jamais fermé ou une balise de fermeture inattendue lèvent TemplateError, dont l'attribut line donne le numéro de ligne (à partir de 1) de la balise en cause (pour un bloc jamais fermé : la ligne de son ouverture)."""
+check = "python3 -m unittest discover -s tests -q"

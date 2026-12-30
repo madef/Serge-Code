@@ -83,6 +83,25 @@ pub struct Config {
     pub remote: Remote,
     pub context: ContextLimits,
     pub site: Site,
+    pub commands: Commands,
+}
+
+/// How the commands run by models are confined.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Commands {
+    /// "none": a command can do what the account can. "landlock": a command
+    /// reads everything but writes only in the authorized folders, in /tmp
+    /// and in the folders of `writable`.
+    pub isolation: String,
+    /// Folders commands may also write in when isolated: caches of the tools they run.
+    pub writable: Vec<String>,
+}
+
+impl Default for Commands {
+    fn default() -> Self {
+        Self { isolation: "none".into(), writable: vec!["~/.cache".into(), "~/.npm".into(), "~/.cargo".into()] }
+    }
 }
 
 /// How long conversations are kept within what a model can read.
@@ -167,6 +186,7 @@ impl Default for Config {
             remote: Remote::default(),
             context: ContextLimits::default(),
             site: Site::default(),
+            commands: Commands::default(),
         }
     }
 }

@@ -8,6 +8,7 @@ show that the protocol can be implemented from its description.
     pip install noiseprotocol websockets
     python client.py ws://127.0.0.1:4780 --token ABCD-EFGH-... "What is in this project?"
     python client.py ws://127.0.0.1:4780 "And the tests?"          # later: no token
+    python client.py ws://127.0.0.1:4780 --attach shot.png "What is wrong on this page?"
 
 State (this device's key, the hosts it knows) is kept in --state, a JSON file.
 """
@@ -114,6 +115,7 @@ def main():
     parser.add_argument("question", nargs="?")
     parser.add_argument("--token")
     parser.add_argument("--name", default="python-example")
+    parser.add_argument("--attach", action="append", default=[], help="a file to join to the question; may be repeated")
     parser.add_argument("--state", default=os.path.expanduser("~/.config/serge-code-example.json"))
     args = parser.parse_args()
 
@@ -156,7 +158,11 @@ def talk(ws, args, state):
         return
     session = request("new_session", cwd=status["folders"][0])["session"]["id"]
     request("attach", session=session, after_seq=0)
-    request("send", session=session, text=args.question, go=True)
+    attachments = []
+    for path in args.attach:
+        with open(path, "rb") as handle:
+            attachments.append({"name": os.path.basename(path), "data": base64.b64encode(handle.read()).decode()})
+    request("send", session=session, text=args.question, go=True, attachments=attachments)
     streamed = False
     while True:
         message = channel.recv()
@@ -170,6 +176,14 @@ def talk(ws, args, state):
                 streamed = False
             elif kind == "tool_call":
                 print(f"  · {message['summary']}")
+            elif kind == "question":
+                # The work waits for an answer: a yes/no to authorize a folder, or free text.
+                print(f"? {message['text']}  {message.get('options') or ''}")
+                typed = input("> ").strip()
+                if "path" in message:
+                    channel.send({"id": 0, "op": "answer", "session": session, "question": message["id"], "allow": typed.lower() in ("y", "yes", "o", "oui")})
+                else:
+                    channel.send({"id": 0, "op": "answer", "session": session, "question": message["id"], "text": typed})
             elif kind == "error":
                 print(f"error: {message['message']}")
             elif kind == "turn_ended":

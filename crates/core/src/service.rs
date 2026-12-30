@@ -97,6 +97,7 @@ impl Service {
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
+        crate::site::start(&self);
         if self.shared.config.read().unwrap().remote.open {
             if let Err(error) = crate::remote::host::open(&self, false) {
                 tracing::error!("remote access could not be opened: {error:#}");
@@ -177,6 +178,10 @@ impl Service {
         // The models the catalogue knows come first: they are the ones with a price.
         models.sort_by_key(|m| !m["known"].as_bool().unwrap_or(false));
         models
+    }
+
+    pub(crate) fn sessions(&self) -> Vec<Arc<Session>> {
+        self.sessions.lock().unwrap().values().cloned().collect()
     }
 
     pub(crate) fn shared(&self) -> &Arc<Shared> {
@@ -300,9 +305,13 @@ impl Service {
                 let id = session.send(text, attachments, go)?;
                 Ok(json!({"id": id, "started": go}))
             }
-            RequestBody::Answer { session, question, allow } => Ok(json!({"answered": self.session(&session)?.answer(question, allow)})),
+            RequestBody::Answer { session, question, allow, text } => Ok(json!({"answered": self.session(&session)?.answer(question, allow, text)})),
             RequestBody::Diff { session } => self.session(&session)?.diff(),
             RequestBody::Worktree { session } => Ok(json!({"cwd": self.session(&session)?.worktree()?})),
+            RequestBody::Capture { session } => {
+                let session = self.session(&session)?;
+                session.capture().await
+            }
             RequestBody::ProviderList => {
                 let config = self.shared.config.read().unwrap();
                 let providers: Vec<Value> = config

@@ -39,7 +39,22 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
         return ToolOutput::error("missing \"command\"");
     };
     let timeout = Duration::from_secs(args["timeout_seconds"].as_u64().filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT));
-    let mut child = match tokio::process::Command::new("bash")
+    // Confined, the command runs through the program that applies the rules,
+    // then becomes bash: it may read everything but write only where allowed.
+    let mut launcher = match &ctx.sandbox {
+        Some(sandbox) => {
+            let mut launcher = tokio::process::Command::new(&sandbox.program);
+            launcher.arg("sandbox-exec");
+            let granted = ctx.granted.lock().unwrap().clone();
+            for folder in ctx.roots.iter().chain(&sandbox.writable).chain(&granted) {
+                launcher.arg("--write").arg(folder);
+            }
+            launcher.arg("--").arg("bash");
+            launcher
+        }
+        None => tokio::process::Command::new("bash"),
+    };
+    let mut child = match launcher
         .arg("-c")
         .arg(command)
         .current_dir(&ctx.cwd)

@@ -44,12 +44,22 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Upload>,
     },
-    /// Answers a question the service asked the screens of a session.
-    Answer { session: String, question: u64, allow: bool },
+    /// Answers a question the service put to the screens of a session:
+    /// `allow` for an authorization, `text` for a question of the model.
+    Answer {
+        session: String,
+        question: u64,
+        #[serde(default)]
+        allow: Option<bool>,
+        #[serde(default)]
+        text: Option<String>,
+    },
     /// The changes of the session's folder against its last commit.
     Diff { session: String },
     /// Moves the session into a Git worktree of its own.
     Worktree { session: String },
+    /// Takes screenshots of the project's pages now, for the follow-up site.
+    Capture { session: String },
     ProviderList,
     /// Adds or replaces a provider, then lists its models: the test of the key.
     ProviderAdd {
@@ -158,9 +168,25 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Joined>,
     },
-    /// The service asks the screens; the first answer wins.
-    Question { id: u64, text: String, path: PathBuf },
-    Answered { id: u64, allow: bool },
+    /// A question put to every screen of the session; the first answer wins
+    /// and the work waits for it. With `path`, it asks to authorize writing in
+    /// that folder and is answered by `allow`. Without, it is a question of
+    /// the model, answered by `text`; `options` are suggested answers.
+    Question {
+        id: u64,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+    },
+    Answered {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// The conversation grew too long and was replaced by its summary.
     Compacted { tokens: u64 },
     /// The session now works in another folder (a worktree).
@@ -263,6 +289,9 @@ pub struct SessionInfo {
     pub cwd: PathBuf,
     pub mode: Mode,
     pub working: bool,
+    /// A question is waiting for an answer from the user.
+    #[serde(default)]
+    pub asking: bool,
     pub queued: usize,
     pub last_seq: u64,
     pub updated: u64,

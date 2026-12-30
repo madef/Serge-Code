@@ -9,6 +9,8 @@ This uses `playwright-cli` through run_command. If `playwright-cli` is not insta
 
 ## Steps
 
+Work from a scratch folder, so that the browser leaves no file in the project: `mkdir -p ~/.cache/serge-code/browser && cd ~/.cache/serge-code/browser` at the start of each command that calls `playwright-cli`. Screenshots go there too, never in the repository.
+
 1. **Have the application running.** Use the address the project or the user gives. If you must start it yourself, start it in the background so that the command returns (`some-server > /tmp/server.log 2>&1 &`), wait a second, and remember to stop it at the end.
 2. **Open the page**: `playwright-cli open <url>`. The browser has no window and stays open between commands.
 3. **Read the page as text**: `playwright-cli snapshot`. Elements have references such as `e12`.
@@ -20,7 +22,7 @@ This uses `playwright-cli` through run_command. If `playwright-cli` is not insta
    playwright-cli --raw eval "$(cat <folder of this skill>/scripts/layout.js)"
    ```
    The script lists texts that overlap, content wider than the window and cut text. Fix what it reports, then run it again.
-7. **Take screenshots when asked**, or when the change is visual: `playwright-cli screenshot --full-page --filename=<name>-390.png`. Say where the files are; you cannot see them yourself.
+7. **Take screenshots when asked**, or when the change is visual: `playwright-cli screenshot --full-page --filename=<name>-390.png`. Say where the files are. Look at them with view_image when you have that tool.
 8. **Close**: `playwright-cli close`, and stop any server you started.
 
 ## Report

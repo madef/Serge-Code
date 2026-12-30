@@ -179,8 +179,9 @@ requests and the host sends replies and events, as described in part 2.
   sessions, its port and its list of devices come back as they were.
 - Nothing received for 75 seconds, not even a ping or a pong, means the other
   end is gone: close and reconnect.
-- A remote client can do everything a local one can, except `shutdown` and the
-  `remote_*` requests that change remote access: those answer
+- A remote client can do everything a local one can, except `shutdown`, the
+  `remote_*` requests that change remote access, and `provider_add` /
+  `provider_remove`, which handle API keys: those answer
   `not_allowed_remotely`.
 
 ### What to store, on each side
@@ -226,32 +227,97 @@ An error is a short code, sometimes followed by `: detail`.
 | `op` | Fields | Reply `data` |
 | --- | --- | --- |
 | `hello` | `client`, `version` | `version` |
-| `status` | | `version`, `send` (`direct` or `queue`), `language`, `folders`, `model`, `model_ready`, `sessions` |
+| `status` | | `version`, `send` (`direct` or `queue`), `language`, `folders`, `team`, `model`, `model_ready`, `sessions`, `site` (`local` and `public` addresses of the follow-up site) |
 | `list_sessions` | | `sessions`: list of session descriptions |
 | `list_projects` | | `projects`: Git repositories under the authorized folders |
 | `list_skills` | `cwd` | `skills`: `name`, `description`, `origin` |
 | `new_session` | `cwd`, `mode`? | `session`: a session description. Error `folder_not_authorized: <path>` |
 | `attach` | `session`, `after_seq`? | `session`. Then the journal after `after_seq`, then live events |
 | `detach` | `session` | |
-| `send` | `session`, `text`, `go`? | `id` of the queued message, `started` |
+| `send` | `session`, `text`, `go`?, `attachments`? | `id` of the queued message, `started` |
+| `answer` | `session`, `question`, `allow`? or `text`? | `answered`: false when the question was already answered |
 | `go` | `session` | `started` |
 | `unqueue` | `session`, `message` | `removed` |
 | `stop` | `session` | `stopped` |
 | `set_mode` | `session`, `mode` (`auto` or `plan`) | |
 | `remove_session` | `session` | |
 | `authorize_folder` | `path` | `added`, `path` |
+| `diff` | `session` | `status` (short Git status), `diff` (against the last commit) |
+| `worktree` | `session` | `cwd`: the session now works in a Git worktree of its own |
+| `capture` | `session` | `path`, `pages`: screenshots taken now for the follow-up site |
+| `provider_list` | | `providers` (`name`, `kind`, `base_url`, `has_key`, `models`), `kinds` |
+| `provider_models` | `name` | `models` offered by the provider, `kept` |
+| `models_set` | `provider`, `models` | |
+| `role_list` | | `roles`, `team` |
+| `role_set` | `role`, `model`?, `effort`? | `roles` |
+| `provider_add`, `provider_remove` | | local clients only: they handle API keys |
 | `remote_status` | | `open`, `port`, `bind`, `max_devices`, `fingerprint`, `pairing`, `devices` |
 | `remote_open`, `remote_close` | | local clients only |
 | `remote_pair` | `name`? | `token`, `minutes`, `port`, `fingerprint`; local clients only |
 | `remote_revoke` | `device` (name or fingerprint) | `revoked`; local clients only |
 | `shutdown` | | local clients only |
 
-A session description: `id`, `title`, `cwd`, `mode`, `working`, `queued`,
-`last_seq`, `updated`.
+A session description: `id`, `title`, `cwd`, `mode`, `working`, `asking` (a
+question waits for the user), `queued`, `last_seq`, `updated`.
 
 `send` with `go: true` starts the work at once; with `go: false` it only
 queues the message; without `go` the host's `[console] send` setting decides.
 `go` starts the work on everything queued.
+
+### Attachments
+
+A message may carry files: images, PDF, text, anything.
+
+```json
+{"id":7,"op":"send","session":"46dae286","text":"Why is this page broken?","go":true,
+ "attachments":[{"name":"screen.png","media_type":"image/png","data":"iVBORw0KGgo..."}]}
+```
+
+`data` is the content in base64. `media_type` is optional: it is guessed from
+the name. There is no size limit in the protocol: on the remote channel a long
+message is cut into frames (part 1). The service keeps the file with the
+session. An image goes to the model as an image when the model reads images;
+a PDF as a document when the provider takes them; a text file is put into the
+message; any other file is left on disk, where the model can reach it with
+its tools. The `queued` event lists what was joined, without the content.
+
+### Questions
+
+The service can put a question to the user while it works. A question goes to
+every screen of the session as a `question` event; the work waits; the first
+`answer` wins and the others get `answered: false`. Every screen then receives
+an `answered` event. A client should show a waiting question prominently: the
+session does nothing until it is answered or stopped. `asking` in a session
+description tells that a question is waiting, for lists and notifications.
+
+There are two kinds, told apart by `path`:
+
+| Kind | `question` event | How to answer |
+| --- | --- | --- |
+| The model needs something from the user | `text`, maybe `options` (suggested answers); no `path` | `answer` with `text`: free text, or one of the options |
+| A tool wants to write outside the authorized folders | `text` and `path`, the folder to authorize | `answer` with `allow`: true authorizes the folder for good |
+
+```json
+{"type":"event","session":"46dae286","seq":12,"time":1798640000000,"kind":"question","id":3,"text":"Keep the old API as an alias?","options":["yes","no"]}
+{"id":9,"op":"answer","session":"46dae286","question":3,"text":"yes"}
+{"type":"event","session":"46dae286","seq":13,"time":1798640004000,"kind":"answered","id":3,"text":"yes"}
+```
+
+A model can also simply end its turn with a question in its text: the turn
+ends (`turn_ended`), and the user's next `send` is the answer. Stopping a turn
+(`stop`) drops its waiting question.
+
+### Modes
+
+A session works in one of two modes, changed at any time with `set_mode`; the
+change takes effect at the next turn and is recorded as a `mode_changed` event.
+
+| `mode` | What the models may do |
+| --- | --- |
+| `auto` | Read, edit and run commands in the authorized folders, without asking |
+| `plan` | Read and propose a plan; nothing is written, nothing is run |
+
+`new_session` takes an optional `mode`; without it the session starts in `auto`.
 
 ### Events
 
@@ -268,15 +334,20 @@ rebuilds the whole display, which is how several screens show the same thing.
 | --- | --- | --- |
 | `session_created` | `cwd`, `title` | First event of a session |
 | `title_changed` | `title` | |
-| `queued` | `id`, `text` | A user message waits for the work to start |
+| `queued` | `id`, `text`, `attachments`? | A user message waits for the work to start; `attachments`: `name`, `media_type`, `size` |
+| `question` | `id`, `text`, `path`?, `options`? | The work waits for an answer: see Questions |
+| `answered` | `id`, `allow`? or `text`? | A question was answered |
+| `compacted` | `tokens` | The conversation was too long and was replaced by its summary |
+| `folder_changed` | `cwd` | The session now works in another folder (a worktree) |
+| `captures` | `path`, `pages` | Before/after screenshots are ready on the follow-up site, at this path |
 | `unqueued` | `id` | A waiting message was removed |
 | `turn_started` | `messages`, `model`, `mode` | Work starts on these queued message ids |
 | `assistant_text` | `text` | Text for the user, complete |
 | `tool_call` | `call_id`, `name`, `summary` | A model uses a tool |
 | `tool_result` | `call_id`, `ok`, `summary` | |
-| `stage` | `role`, `title`, `model`, `effort`? | A member of the team starts: `developer`, `reviewer` |
+| `stage` | `role`, `title`, `model`, `effort`? | A member of the team starts: `developer`, `reviewer`, `integrator` |
 | `agent_text` | `role`, `text` | Text of a team member other than the lead: detail |
-| `review` | `approved`, `remarks` | The reviewer's verdict |
+| `review` | `approved`, `remarks` | The verdict of the reviewer, or of the integrator on the screenshots |
 | `check` | `command`, `ok`, `summary` | A project command run to check the work |
 | `turn_ended` | `reason`, `usage`, `cost_usd`?, `by_role`? | `reason`: `done`, `stopped`, `error`, `step_limit` |
 | `mode_changed` | `mode` | |
@@ -308,7 +379,8 @@ must not show that text a second time.
 2. `status`, to know the folders and whether the model is ready.
 3. `list_sessions`, then `attach` to one with `after_seq: 0`; or `new_session`
    with a `cwd` inside an authorized folder, then `attach`.
-4. `send` the user's text. Show `delta` text as it arrives, and events as they
-   come. The turn is over at `turn_ended`.
+4. `send` the user's text, with its `attachments` if any. Show `delta` text as
+   it arrives, and events as they come. On a `question` event, ask the user
+   and send `answer`. The turn is over at `turn_ended`.
 5. Remember the last `seq`. After a disconnection, reconnect and `attach` with
    `after_seq` set to it.

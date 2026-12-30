@@ -9,9 +9,10 @@ own checks.
 travailler une équipe de modèles payés au jeton. L'interface est en français
 et en anglais.*
 
-**Status: early.** The service, the sessions, the tools, the team of models,
-skills, the browser and encrypted remote access work, with Mistral as the
-first provider. The follow-up site and other providers are being built.
+**Status: early, and moving fast.** Everything listed below works and is
+tested; Mistral is the provider it has been tried with for real. Anthropic,
+OpenAI and the other providers are written from their documentation and have
+not been tried with a real key yet.
 
 ## What works
 
@@ -22,11 +23,36 @@ first provider. The follow-up site and other providers are being built.
   by the lead (the project's tests, linter, build) are run, and remarks or
   failures go back to the developer, three rounds by default. The lead verifies
   the result and reports, with the cost of each role.
+- **Questions.** A model that needs something from you asks, in the middle of
+  its work, and goes on when you answer; the question reaches every screen
+  of the session. A tool that wants to write outside the authorized folders
+  asks too, instead of being refused.
+- **Attachments.** `@path` in a message joins a file: images go to models
+  that see, PDFs to providers that take them, text is put in the message,
+  anything else is kept where the tools can reach it.
+- **Follow-up site.** A small read-only site (plain HTTP, local by default)
+  shows what a console cannot: screenshots of your pages before and after
+  each change, side by side, the project's documents and its mock-ups. An
+  integrator, a model that sees, looks at the screenshots and reports what
+  is off. Declare how to show your project in `.serge-code/project.toml`.
+- **Long sessions.** When a conversation passes a share of the model's
+  context window it is replaced by its summary; the work goes on.
+- **Memory.** Models keep what you ask them to remember, for a project
+  (`.serge-code/memory.md`) or for you, and read it back in later sessions.
+- **Several providers.** Mistral, Anthropic, OpenAI, OpenRouter, Z.ai,
+  Ollama, or any OpenAI-compatible service; `serge-code provider add` asks
+  where the key comes from, the key, then which models to keep.
+- **Git.** `/diff`, `/commit`, `/mr` (GitHub or GitLab), and `/worktree` to
+  give a session its own worktree. Tasks on different files are given to
+  developers at the same time.
+- **Confined commands**, when asked for: with `isolation = "landlock"`, a
+  command run by a model reads everything but writes only in the authorized
+  folders.
 - **Skills in Claude's format** (the open Agent Skills format): a folder with
   a `SKILL.md`. Serge Code reads `.claude/skills/` and `~/.claude/skills/` as
   they are, plus `.serge-code/skills/` and `~/.config/serge-code/skills/`, and
   ships a few of its own (`review-diff`, `write-tests`, `fix-failing-tests`,
-  `commit`, `explain-code`, `browser-check`). Models see names and descriptions and load a
+  `commit`, `merge-request`, `explain-code`, `browser-check`). Models see names and descriptions and load a
   skill when a task calls for it; the lead names the skills a developer must
   follow; `/skill-name` starts one by hand.
 - **A real browser.** The built-in skill `browser-check` drives
@@ -77,12 +103,14 @@ cd your/project
 
 Console commands: `/new`, `/sessions`, `/load N`, `/remove`, `/go`,
 `/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`, `/skills`, `/projects`,
-`/cd`, `/remote`, `/connect`, `/help`, `/quit` (French names work too:
-`/aide`, `/cout`, `/retire`, `/projets`).
+`/cd`, `/diff`, `/worktree`, `/commit`, `/mr`, `/providers`, `/models`,
+`/model`, `/site`, `/captures`, `/remote`, `/connect`, `/help`, `/quit`
+(French names work too: `/aide`, `/cout`, `/retire`, `/projets`,
+`/fournisseur`, `/modeles`).
 
 Other commands: `serge-code sessions`, `status`, `stop`, `folder add [PATH]`,
-`folder list`, `remote [open|close|pair|revoke]`, `connect ADDRESS`,
-`service [install|uninstall|restart]`, `daemon`.
+`folder list`, `provider [add|list|remove]`, `remote [open|close|pair|revoke]`,
+`connect ADDRESS`, `service [install|uninstall|restart]`, `daemon`.
 
 ## Configuration
 
@@ -120,6 +148,34 @@ send = "queue"                  # "direct": Enter starts the work; "queue": /go 
 port = 4780
 bind = "127.0.0.1"              # for a tunnel on the same machine; "0.0.0.0" opens it to the network
 max_devices = 3                 # different devices connected at the same time
+
+[site]
+port = 4781                     # the follow-up site, plain HTTP
+public_url = "https://code.example.org"   # optional: the address remote screens are given
+
+[context]
+compact_at = 0.7                # share of the context window at which a conversation is summarized
+
+[commands]
+isolation = "landlock"          # default "none": a command can do what your account can
+```
+
+A project says how to show itself in `.serge-code/project.toml`:
+
+```toml
+[preview]
+start = "npm run dev"           # optional: how to start the application
+url = "http://127.0.0.1:3000"
+pages = ["/", "/contact"]       # pages to screenshot before and after a change
+widths = [390, 768, 1440]
+
+[site]
+docs = ["README.md", "docs"]    # shown as documents (the default)
+mockups = "maquettes"           # folder of mock-ups (default: maquettes/ or mockups/)
+
+[[site.links]]
+title = "Guide"
+url = "https://example.org/guide"
 ```
 
 Data lives in `~/.local/share/serge-code/`. `SERGE_CODE_HOME=/some/dir` moves
@@ -136,9 +192,12 @@ model: each must fail as given and pass with its reference solution.
 
 ## Safety
 
-Commands run by the model are **not sandboxed yet**: a command can touch
-anything your account can. File tools are confined to the authorized folders.
-Run it on code you can restore.
+File tools are confined to the authorized folders, and a write outside them
+is put to you. Commands are another matter: by default a command run by a
+model can touch anything your account can. Set `isolation = "landlock"` in
+`[commands]` to confine their writes to the authorized folders (reading stays
+open, the network too). The follow-up site has no password: it listens on the
+machine only, and never shows a conversation.
 
 ## Layout
 

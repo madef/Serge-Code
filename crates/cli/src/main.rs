@@ -51,6 +51,14 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Runs a program that can read everything but write only in the given folders
+    #[command(hide = true)]
+    SandboxExec {
+        #[arg(long)]
+        write: Vec<PathBuf>,
+        #[arg(last = true, required = true)]
+        program: Vec<String>,
+    },
     /// Model providers: add one with its key, list, remove
     Provider {
         #[command(subcommand)]
@@ -87,6 +95,25 @@ enum ProviderAction {
     List,
     /// Remove a provider
     Remove { name: String },
+}
+
+/// Confines this process with Landlock, then becomes the program: reading
+/// stays open everywhere, writing is kept to the folders given.
+fn sandbox_exec(write: Vec<PathBuf>, program: Vec<String>) -> Result<()> {
+    use landlock::{path_beneath_rules, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI};
+    use std::os::unix::process::CommandExt;
+    let abi = ABI::V3;
+    let existing: Vec<PathBuf> = write.into_iter().filter(|folder| folder.exists()).collect();
+    let status = Ruleset::default()
+        .handle_access(AccessFs::from_all(abi))?
+        .create()?
+        .add_rules(path_beneath_rules(["/"], AccessFs::from_read(abi)))?
+        .add_rules(path_beneath_rules(&existing, AccessFs::from_all(abi)))?
+        .restrict_self()?;
+    // Running unconfined while saying otherwise would be worse than not running.
+    anyhow::ensure!(status.ruleset != RulesetStatus::NotEnforced, "this kernel does not support Landlock: set isolation = \"none\" in [commands]");
+    let error = std::process::Command::new(&program[0]).args(&program[1..]).exec();
+    Err(error).with_context(|| format!("cannot run {}", program[0]))
 }
 
 fn ask(prompt: &str) -> Result<String> {
@@ -279,7 +306,9 @@ async fn daemon(paths: Paths) -> Result<()> {
 }
 
 fn session_line(lang: Lang, index: usize, info: &SessionInfo) -> String {
-    let state = if info.working {
+    let state = if info.asking {
+        format!("[{}] ", t(lang, Msg::Asking))
+    } else if info.working {
         format!("[{}] ", t(lang, Msg::Working))
     } else if info.queued > 0 {
         format!("[{} : {}] ", t(lang, Msg::Waiting), info.queued)
@@ -341,6 +370,7 @@ async fn main() -> Result<()> {
             println!("{}", t(Lang::detect(status["language"].as_str()), Msg::ServiceStopped));
             Ok(())
         }
+        Some(Command::SandboxExec { write, program }) => sandbox_exec(write, program),
         Some(Command::Service { action }) => service(action, &paths).await,
         Some(Command::Provider { action }) => provider(action, &paths).await,
         Some(Command::Connect { address, token, name }) => console::run_remote(paths, address, token, name, cli.plan).await,

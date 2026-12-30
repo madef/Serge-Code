@@ -22,8 +22,9 @@ pub struct Renderer {
     pub total: Usage,
     pub cost: f64,
     pub cost_unknown: bool,
-    /// A question of the service waiting for an answer on this screen.
-    pub question: Option<u64>,
+    /// A question waiting for an answer on this screen, and its suggested
+    /// answers. No suggestion list at all: it asks for a yes or a no.
+    pub question: Option<(u64, Option<Vec<String>>)>,
     /// Address of the follow-up site, as this screen must show it.
     pub site: Option<String>,
 }
@@ -82,6 +83,7 @@ impl Renderer {
             "lead" => t(self.lang, Msg::RoleLead).to_string(),
             "developer" => t(self.lang, Msg::RoleDeveloper).to_string(),
             "reviewer" => t(self.lang, Msg::RoleReviewer).to_string(),
+            "integrator" => t(self.lang, Msg::RoleIntegrator).to_string(),
             other => other.to_string(),
         }
     }
@@ -127,18 +129,31 @@ impl Renderer {
         let replay = event.seq <= self.replay_until;
         match &event.kind {
             EventKind::SessionCreated { .. } | EventKind::TitleChanged { .. } => {}
-            EventKind::Question { id, path, .. } => {
+            EventKind::Question { id, text, path, options } => {
                 self.flush(&mut out);
-                if !replay {
-                    self.question = Some(*id);
+                if replay {
+                    out.push(self.dim(&format!("? {text}")));
+                } else if let Some(path) = path {
+                    self.question = Some((*id, None));
                     out.push(format!("{}\n  {}\n{}", t(self.lang, Msg::AskWrite), path.display(), t(self.lang, Msg::AskWriteHow)));
+                } else {
+                    self.question = Some((*id, Some(options.clone())));
+                    out.push(format!("❓ {text}"));
+                    for (index, option) in options.iter().enumerate() {
+                        out.push(format!("  {}. {option}", index + 1));
+                    }
+                    out.push(self.dim(t(self.lang, Msg::AskAnswerHow)));
                 }
             }
-            EventKind::Answered { id, allow } => {
-                if self.question == Some(*id) {
+            EventKind::Answered { id, allow, text } => {
+                if self.question.as_ref().map(|(waiting, _)| waiting == id).unwrap_or(false) {
                     self.question = None;
                 }
-                out.push(self.dim(t(self.lang, if *allow { Msg::Answered } else { Msg::Refused })));
+                match (allow, text) {
+                    (Some(allow), _) => out.push(self.dim(t(self.lang, if *allow { Msg::Answered } else { Msg::Refused }))),
+                    (None, Some(text)) => out.push(self.dim(&format!("→ {text}"))),
+                    _ => {}
+                }
             }
             EventKind::Compacted { tokens } => out.push(self.dim(&format!("⇣ {} {}", t(self.lang, Msg::Compacted), number(self.lang, *tokens)))),
             EventKind::FolderChanged { cwd } => out.push(self.dim(&format!("{} {}", t(self.lang, Msg::FolderNow), cwd.display()))),
@@ -333,6 +348,19 @@ mod tests {
         let review = r.handle(&event(4, EventKind::Review { approved: false, remarks: vec!["a.py: off by one".into()] }));
         assert_eq!(review, ["  ✗ relecture : à reprendre", "    - a.py: off by one"]);
         assert_eq!(r.handle(&event(5, EventKind::Review { approved: true, remarks: vec![] })), ["  ✓ relecture : accord"]);
+    }
+
+    #[test]
+    fn a_question_of_the_model_waits_for_an_answer() {
+        let mut r = Renderer::new(Lang::Fr, false);
+        let asked = r.handle(&event(1, EventKind::Question { id: 4, text: "Bleu ou rouge ?".into(), path: None, options: vec!["bleu".into(), "rouge".into()] }));
+        assert_eq!(asked[..3], ["❓ Bleu ou rouge ?", "  1. bleu", "  2. rouge"]);
+        assert_eq!(r.question, Some((4, Some(vec!["bleu".to_string(), "rouge".to_string()]))));
+        assert_eq!(r.handle(&event(2, EventKind::Answered { id: 4, allow: None, text: Some("rouge".into()) })), ["→ rouge"]);
+        assert!(r.question.is_none());
+        // An authorization asks for a yes or a no.
+        r.handle(&event(3, EventKind::Question { id: 5, text: "x".into(), path: Some("/srv/app".into()), options: vec![] }));
+        assert_eq!(r.question, Some((5, None)));
     }
 
     #[test]

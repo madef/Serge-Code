@@ -277,3 +277,40 @@ async fn a_device_finds_its_session_again_after_the_host_restarts() {
     assert!(more.iter().any(|k| matches!(k, EventKind::AssistantText { text } if text == "After.")));
     assert!(!more.iter().any(|k| matches!(k, EventKind::AssistantText { text } if text == "Before.")), "nothing already seen is sent again");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_file_joined_to_a_message_crosses_the_encrypted_channel() {
+    use serge_code_core::protocol::Upload;
+    use serge_code_core::provider::Message;
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let mut config = Config::default();
+    config.roles.lead.model = "test/model".into();
+    config.chain.team = false;
+    config.remote.port = free_port();
+    config.authorize(&project.path().canonicalize().unwrap());
+    let address = format!("127.0.0.1:{}", config.remote.port);
+    let answer = ChatResponse { content: "Got it.".into(), usage: Usage { input_tokens: 1, output_tokens: 1, requests: 1, ..Usage::default() }, ..ChatResponse::default() };
+    let provider = Arc::new(Scripted::new(vec![answer]));
+    let service = Service::new(paths.clone(), config, Providers::single("test", provider.clone())).unwrap();
+    tokio::spawn(service.serve(bind(&paths).unwrap()));
+    let (local, _events) = Client::connect(&paths.socket).await.unwrap();
+    let shown = local.request(RequestBody::RemotePair { name: None }).await.unwrap()["token"].as_str().unwrap().to_string();
+
+    let device_home = tempfile::tempdir().unwrap();
+    let mut connected = connect(&Paths::under(device_home.path()), &address, Some(&shown), "phone").await.unwrap();
+    let reply = connected.client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap();
+    let session = reply["session"]["id"].as_str().unwrap().to_string();
+    connected.client.request(RequestBody::Attach { session: session.clone(), after_seq: 0 }).await.unwrap();
+    // 300 000 bytes: several encrypted frames.
+    use base64::Engine;
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let photo = Upload { name: "photo.jpg".into(), media_type: Some("image/jpeg".into()), data: base64::engine::general_purpose::STANDARD.encode(&bytes) };
+    connected.client.request(RequestBody::Send { session, text: "what is on this photo?".into(), go: Some(true), attachments: vec![photo] }).await.unwrap();
+    until_turn_end(&mut connected.events).await;
+    let requests = provider.requests.lock().unwrap();
+    let Message::User { attachments, .. } = &requests[0].messages[1] else { panic!("no user message") };
+    assert_eq!(attachments[0].media_type, "image/jpeg");
+    assert_eq!(std::fs::read(&attachments[0].path).unwrap(), bytes, "the file arrived whole on the host");
+}

@@ -201,15 +201,15 @@ async fn writing_outside_the_authorized_folders_is_put_to_the_screens() {
         let message = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap();
         if let ServerMessage::Event { event, .. } = message {
             if let EventKind::Question { id, path, .. } = event.kind {
-                assert_eq!(path, elsewhere.path().canonicalize().unwrap());
+                assert_eq!(path, Some(elsewhere.path().canonicalize().unwrap()));
                 break id;
             }
         }
     };
     assert!(!target.exists());
-    client.request(RequestBody::Answer { session: id.clone(), question, allow: true }).await.unwrap();
+    client.request(RequestBody::Answer { session: id.clone(), question, allow: Some(true), text: None }).await.unwrap();
     let seen = until_turn_end(&mut events).await;
-    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Answered { allow: true, .. })));
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Answered { allow: Some(true), .. })));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
     // The folder is now authorized for good.
     assert!(Config::load(&paths).unwrap().is_allowed(&target));
@@ -240,4 +240,65 @@ async fn a_session_moves_into_its_own_worktree_and_shows_its_diff() {
     let diff = client.request(RequestBody::Diff { session: id }).await.unwrap();
     assert!(diff["diff"].as_str().unwrap().contains("-one") && diff["diff"].as_str().unwrap().contains("+two"));
     assert!(diff["status"].as_str().unwrap().contains("a.txt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_asks_the_user_and_goes_on_with_the_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![call("ask_user", r#"{"question":"Blue or red?","options":["blue","red"]}"#), say("Red it is.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (first, mut first_events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&first.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    first.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    first.request(RequestBody::Send { session: id.clone(), text: "paint it".into(), go: None, attachments: vec![] }).await.unwrap();
+    let question = loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), first_events.recv()).await.unwrap().unwrap();
+        if let ServerMessage::Event { event, .. } = message {
+            if let EventKind::Question { id, text, path, options } = event.kind {
+                assert_eq!((text.as_str(), path, options.len()), ("Blue or red?", None, 2));
+                break id;
+            }
+        }
+    };
+    // The session says it waits; any screen may answer, here a second one.
+    let listed = first.request(RequestBody::ListSessions).await.unwrap();
+    assert_eq!(listed["sessions"][0]["asking"], true);
+    let (second, _second_events) = Client::connect(&paths.socket).await.unwrap();
+    assert_eq!(second.request(RequestBody::Answer { session: id.clone(), question, allow: None, text: Some("red".into()) }).await.unwrap()["answered"], true);
+    // A second answer comes too late.
+    assert_eq!(first.request(RequestBody::Answer { session: id.clone(), question, allow: None, text: Some("blue".into()) }).await.unwrap()["answered"], false);
+    let seen = until_turn_end(&mut first_events).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Answered { text: Some(text), .. } if text == "red")));
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text == "Red it is.")));
+    let requests = provider.requests.lock().unwrap();
+    assert!(matches!(requests[1].messages.last().unwrap(), Message::Tool { content, .. } if content == "The user answered: red"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mode_of_a_session_changes_between_plan_and_automatic() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![say("Here is the plan."), say("Done.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::SetMode { session: id.clone(), mode: serge_code_core::protocol::Mode::Plan }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "plan it".into(), go: None, attachments: vec![] }).await.unwrap();
+    let planned = until_turn_end(&mut events).await;
+    assert!(planned.iter().any(|(_, kind)| matches!(kind, EventKind::ModeChanged { mode: serge_code_core::protocol::Mode::Plan })));
+    client.request(RequestBody::SetMode { session: id.clone(), mode: serge_code_core::protocol::Mode::Auto }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "do it".into(), go: None, attachments: vec![] }).await.unwrap();
+    until_turn_end(&mut events).await;
+    assert_eq!(client.request(RequestBody::ListSessions).await.unwrap()["sessions"][0]["mode"], "auto");
+    let requests = provider.requests.lock().unwrap();
+    let tools = |i: usize| requests[i].tools.iter().map(|t| t.name).collect::<Vec<_>>();
+    // In plan mode the model has no tool that writes or runs; in automatic mode it has them back.
+    assert!(!tools(0).contains(&"edit_file") && !tools(0).contains(&"run_command") && tools(0).contains(&"read_file"));
+    assert!(tools(1).contains(&"edit_file") && tools(1).contains(&"run_command"));
+    assert!(matches!(&requests[0].messages[0], Message::System { content } if content.contains("plan mode")));
+    assert!(matches!(&requests[1].messages[0], Message::System { content } if !content.contains("plan mode")));
 }

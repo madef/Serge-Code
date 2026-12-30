@@ -254,7 +254,7 @@ impl Delegation<'_> {
             provider,
             model: name,
             effort,
-            tools: ToolContext { access: Access::Full, sees: catalog::lookup(model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
+            tools: ToolContext { access: Access::Full, asks: false, sees: catalog::lookup(model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
             cancel: self.chain.cancel.clone(),
             compaction: crate::session::Session::compaction(&self.chain.config, &self.chain.providers, model),
@@ -324,7 +324,7 @@ impl Delegation<'_> {
             provider,
             model,
             effort,
-            tools: ToolContext { access: Access::Read, asker: None, sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
+            tools: ToolContext { access: Access::Read, asker: None, asks: false, sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
             cancel: self.chain.cancel.clone(),
             compaction: None,
@@ -354,6 +354,69 @@ impl Delegation<'_> {
         None
     }
 
+    /// The integrator looks at the screenshots taken after the change. Returns
+    /// what the lead is told: the files, and the verdict on how the pages look.
+    async fn look(&mut self, plan: &Plan, preview: &crate::project::Preview, set: &Path) -> String {
+        let mut files = String::new();
+        for page in &preview.pages {
+            for width in &preview.widths {
+                let (before, after) = (set.join(crate::captures::file_of("before", page, *width)), set.join(crate::captures::file_of("after", page, *width)));
+                files.push_str(&format!("- page {page} at {width}px: after {}, before {}\n", after.display(), before.display()));
+            }
+        }
+        let mut told = format!("\nScreenshots were taken before and after the change; the user sees them on the follow-up site. Files:\n{files}");
+        let config = &self.chain.config;
+        // The integrator is the role set for it, else the lead when it reads images.
+        let role = config.roles.integrator.clone().filter(|r| !r.model.is_empty()).unwrap_or_else(|| config.roles.lead.clone());
+        let sees = catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true);
+        let Ok((provider, model)) = self.chain.providers.resolve(&role.model) else {
+            return told;
+        };
+        if !sees {
+            told.push_str("Nobody looked at them: no model that reads images is set for the integrator role.\n");
+            return told;
+        }
+        let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
+        self.sink.event(EventKind::Stage { role: "integrator".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
+        let mut tools = ToolContext { access: Access::Read, asker: None, asks: false, sees: true, ..self.chain.tools.clone() };
+        tools.readable.push(set.to_path_buf());
+        let turn = Turn {
+            provider,
+            model,
+            effort,
+            tools,
+            max_steps: config.chain.max_steps,
+            cancel: self.chain.cancel.clone(),
+            compaction: None,
+            start_tokens: 0,
+            handoff_tools: vec![review_spec()],
+        };
+        let mut input = format!("The user's request:\n{}\n\nThe lead's plan:\n", self.request);
+        for (index, task) in plan.tasks.iter().enumerate() {
+            input.push_str(&format!("{}. {}: {}\n", index + 1, task.title, task.brief));
+        }
+        input.push_str(&format!("\nThe screenshots:\n{files}"));
+        let mut history = vec![Message::System { content: prompt::integrator_prompt(&self.chain.tools.cwd, &self.chain.tools.roots) }, Message::user(input)];
+        for _ in 0..2 {
+            let outcome = run_turn(&turn, &mut history, &RoleSink { inner: self.sink, role: "integrator" }).await;
+            self.ledger.add("integrator", &role.model, &outcome.usage);
+            if let Some((calls, index)) = outcome.handoff {
+                let verdict: Value = serde_json::from_str(&calls[index].arguments).unwrap_or(Value::Null);
+                let remarks: Vec<String> = verdict["remarks"].as_array().map(|l| l.iter().filter_map(|r| r.as_str().map(str::to_string)).filter(|r| !r.trim().is_empty()).collect()).unwrap_or_default();
+                let approved = verdict["approved"].as_bool().unwrap_or(false) && remarks.is_empty();
+                self.sink.event(EventKind::Review { approved, remarks: remarks.clone() });
+                told.push_str(&if approved { "Visual review by the integrator: the pages look right.\n".to_string() } else { format!("Visual review by the integrator: NOT approved. Remarks:\n{}\n", bullet(&remarks)) });
+                return told;
+            }
+            if outcome.reason != EndReason::Done {
+                break;
+            }
+            history.push(Message::user("Finish by calling submit_review with your verdict."));
+        }
+        told.push_str("The integrator gave no verdict on the screenshots.\n");
+        told
+    }
+
     async fn run(&mut self, arguments: &str) -> String {
         let plan: Plan = match serde_json::from_str(arguments) {
             Ok(plan) => plan,
@@ -369,6 +432,16 @@ impl Delegation<'_> {
         let roots = self.chain.tools.roots.clone();
         let listing = skills::listing(&self.chain.tools.skills);
         let base = baseline(&cwd).await;
+        // A project that says how to show itself gets screenshots before the change, and after.
+        let preview = crate::project::Project::load(&cwd).preview;
+        let mut shots: Option<std::path::PathBuf> = None;
+        if let (Some(preview), Some(session_dir)) = (&preview, &self.chain.session_dir) {
+            let set = crate::captures::next_set(session_dir);
+            match crate::captures::take(&cwd, preview, &set, "before").await {
+                Ok(_) => shots = Some(set),
+                Err(error) => self.sink.event(EventKind::Notice { text: format!("no before/after screenshots: {error:#}") }),
+            }
+        }
         let total = plan.tasks.len();
         let outline: Vec<String> = plan.tasks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t.title)).collect();
 
@@ -512,6 +585,22 @@ impl Delegation<'_> {
             }
         }
 
+        let mut visual = String::new();
+        if let (Some(preview), Some(set)) = (&preview, &shots) {
+            match crate::captures::take(&cwd, preview, set, "after").await {
+                Ok(pages) => {
+                    let session = self.chain.session_dir.as_ref().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+                    let number = set.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    self.sink.event(EventKind::Captures { path: format!("/s/{session}#set-{number}"), pages });
+                    visual = self.look(&plan, preview, set).await;
+                }
+                Err(error) => self.sink.event(EventKind::Notice { text: format!("no screenshots after the change: {error:#}") }),
+            }
+            if self.stopped() {
+                return "Stopped by the user.".into();
+            }
+        }
+
         let mut report = String::from("Report of the delegation.\n\nDevelopers:\n");
         for (index, worker) in workers.iter().enumerate() {
             let title = plan.tasks.get(index).map(|t| t.title.as_str()).unwrap_or("fix");
@@ -540,6 +629,7 @@ impl Delegation<'_> {
         } else {
             report.push_str("\nThis folder is not a Git repository: there is no diff. Read the files to verify.\n");
         }
+        report.push_str(&visual);
         report.push_str("\nNow verify each criterion yourself, then answer the user, or call delegate again with a precise fix.");
         report
     }

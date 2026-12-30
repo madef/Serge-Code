@@ -1,0 +1,10 @@
+title = "An asynchronous cache with several rules at once (harder)"
+prompt = """cache.js contient une classe Cache dont get(key, loader) appelle le chargeur à chaque fois. Fais-en un vrai cache asynchrone, sans dépendance, en gardant le constructeur new Cache({ ttlMs, staleMs, maxEntries, now }) où now est une fonction qui rend l'heure en millisecondes (Date.now par défaut) :
+1. get(key, loader) rend une promesse de la valeur. Tant que la valeur est fraîche (âge < ttlMs), le chargeur n'est pas rappelé.
+2. Plusieurs get simultanés sur la même clé n'appellent le chargeur qu'une fois et reçoivent tous la même valeur.
+3. Si le chargeur échoue, tous les appels en attente échouent avec la même erreur, rien n'est mis en cache, et le get suivant réessaie.
+4. Après ttlMs, si staleMs est donné et que l'âge est < ttlMs + staleMs, get rend tout de suite l'ancienne valeur et lance un seul rechargement en arrière-plan ; si ce rechargement échoue, l'ancienne valeur reste servie jusqu'à la fin de la période staleMs. Au-delà de ttlMs + staleMs (ou sans staleMs), get attend un nouveau chargement.
+5. maxEntries limite le nombre de valeurs gardées : à l'ajout d'une valeur de trop, la moins récemment utilisée est retirée (un get qui sert une valeur du cache la rend récente).
+6. invalidate(key) oublie une clé, clear() oublie tout ; un chargement en cours pour une clé invalidée ne doit pas remettre sa valeur dans le cache.
+7. stats() rend { hits, misses, loads, evictions } : hits = get servis depuis le cache (valeur fraîche ou ancienne), misses = get qui ont dû attendre un chargement, loads = appels au chargeur, evictions = valeurs retirées par maxEntries."""
+check = "node --test"

@@ -502,6 +502,12 @@ impl Console {
                 }
                 None => self.say(Msg::NoSession),
             },
+            "captures" | "capture" => match self.session.clone() {
+                Some(session) => {
+                    self.client.request(RequestBody::Capture { session }).await?;
+                }
+                None => self.say(Msg::NoSession),
+            },
             "site" => {
                 let line = format!("{} {}", t(self.lang, Msg::SiteAt), self.renderer.site.clone().unwrap_or_else(|| "—".into()));
                 self.out.line(&line);
@@ -631,15 +637,27 @@ impl Console {
             }
             return Ok(false);
         }
-        if let (Some(question), Some(session)) = (self.renderer.question, self.session.clone()) {
-            let allow = match text.to_lowercase().as_str() {
-                "o" | "oui" | "y" | "yes" => Some(true),
-                "n" | "non" | "no" => Some(false),
-                _ => None,
-            };
-            if let Some(allow) = allow {
-                self.client.request(RequestBody::Answer { session, question, allow }).await?;
-                return Ok(false);
+        if let (Some((question, options)), Some(session)) = (self.renderer.question.clone(), self.session.clone()) {
+            match options {
+                // An authorization: yes or no; anything else is an ordinary line.
+                None => {
+                    let allow = match text.to_lowercase().as_str() {
+                        "o" | "oui" | "y" | "yes" => Some(true),
+                        "n" | "non" | "no" => Some(false),
+                        _ => None,
+                    };
+                    if allow.is_some() {
+                        self.client.request(RequestBody::Answer { session, question, allow, text: None }).await?;
+                        return Ok(false);
+                    }
+                }
+                // A question of the model: the line is the answer, a number picks a suggestion.
+                Some(options) if !text.starts_with('/') => {
+                    let answer = text.parse::<usize>().ok().and_then(|n| options.get(n.wrapping_sub(1))).cloned().unwrap_or_else(|| text.to_string());
+                    self.client.request(RequestBody::Answer { session, question, allow: None, text: Some(answer) }).await?;
+                    return Ok(false);
+                }
+                Some(_) => {}
             }
         }
         if let Some(command) = text.strip_prefix('/') {

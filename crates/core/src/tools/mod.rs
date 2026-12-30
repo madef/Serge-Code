@@ -30,8 +30,20 @@ pub struct ToolContext {
     pub asker: Option<Arc<dyn Asker>>,
     /// Whether the model reads images: only then is `view_image` offered.
     pub sees: bool,
+    /// Whether this role may put questions to the user: the lead, or a model
+    /// working alone. Developers report to the lead instead.
+    pub asks: bool,
     /// Where what the model is asked to remember across sessions is kept.
     pub memory_dir: Option<PathBuf>,
+    /// When set, commands are run through this program, which confines their writes.
+    pub sandbox: Option<Sandbox>,
+}
+
+/// The confinement of commands: the program that applies it, and where writing stays allowed.
+#[derive(Debug, Clone)]
+pub struct Sandbox {
+    pub program: PathBuf,
+    pub writable: Vec<PathBuf>,
 }
 
 /// Puts a question to the user's screens and waits for the answer.
@@ -39,6 +51,9 @@ pub struct ToolContext {
 pub trait Asker: Send + Sync {
     /// Asks to authorize `folder`, wanted to reach `path`. True: authorized.
     async fn authorize(&self, folder: &Path, path: &Path) -> bool;
+    /// Puts a question of the model to the user. None: nobody answered
+    /// before the work was stopped.
+    async fn ask(&self, question: &str, options: &[String]) -> Option<String>;
 }
 
 impl std::fmt::Debug for dyn Asker {
@@ -251,6 +266,16 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
             parameters: json!({"type": "object", "properties": {"name": {"type": "string", "enum": names}}, "required": ["name"]}),
         });
     }
+    if ctx.asks && ctx.asker.is_some() {
+        specs.push(ToolSpec {
+            name: "ask_user",
+            description: "Ask the user a question and wait for the answer. Use it when you cannot go on without the answer and a wrong guess would cost real work: a choice only the user can make, a missing piece of information. One short question at a time; give options when the choice is closed. Do not ask what you can find out with your tools.",
+            parameters: json!({"type": "object", "properties": {
+                "question": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "string"}, "description": "Suggested answers, when the choice is closed"}
+            }, "required": ["question"]}),
+        });
+    }
     if ctx.sees {
         specs.push(ToolSpec {
             name: "view_image",
@@ -310,6 +335,7 @@ pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
         "run_command" => format!("$ {}", first_line(args["command"].as_str().unwrap_or(""), 100)),
         "skill" => format!("skill {}", args["name"].as_str().unwrap_or("")),
         "view_image" => format!("view {path}"),
+        "ask_user" => format!("question: {}", first_line(args["question"].as_str().unwrap_or(""), 100)),
         "remember" => format!("remember: {}", first_line(args["text"].as_str().unwrap_or(""), 80)),
         other => other.to_string(),
     }
@@ -338,6 +364,16 @@ pub async fn run(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cancel
                 return ToolOutput::error(format!("the user did not authorize writing in {}", folder.display()));
             }
         }
+    }
+    if name == "ask_user" {
+        let (Some(asker), Some(question)) = (&ctx.asker, text_arg(&args, &["question"])) else {
+            return ToolOutput::error("missing \"question\"");
+        };
+        let options: Vec<String> = args["options"].as_array().map(|list| list.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        return match asker.ask(question, &options).await {
+            Some(answer) => ToolOutput::ok(format!("The user answered: {answer}"), format!("answer: {}", first_line(&answer, 100))),
+            None => ToolOutput::error("the user did not answer: the work was stopped"),
+        };
     }
     match name {
         "view_image" => fs::view_image(ctx, &args).await,
@@ -391,7 +427,7 @@ fn folder_to_ask(path: &Path) -> PathBuf {
 impl ToolContext {
     /// A context with nothing but a folder: the starting point of every other.
     pub fn new(cwd: PathBuf, roots: Vec<PathBuf>, access: Access) -> Self {
-        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, memory_dir: None }
+        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None }
     }
 }
 
@@ -489,6 +525,25 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.1
         }
+
+        async fn ask(&self, question: &str, options: &[String]) -> Option<String> {
+            self.1.then(|| format!("{question} -> {}", options.first().cloned().unwrap_or_default()))
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_role_that_may_ask_gets_the_question_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_context(dir.path());
+        ctx.asker = Some(Arc::new(Yes(Default::default(), true)));
+        assert!(!specs(&ctx).iter().any(|s| s.name == "ask_user"), "a developer does not ask the user");
+        ctx.asks = true;
+        assert!(specs(&ctx).iter().any(|s| s.name == "ask_user"));
+        let cancel = CancellationToken::new();
+        let out = run(&ctx, "ask_user", "{\"question\":\"Blue or red?\",\"options\":[\"blue\",\"red\"]}", &cancel).await;
+        assert_eq!(out.content, "The user answered: Blue or red? -> blue");
+        ctx.asker = Some(Arc::new(Yes(Default::default(), false)));
+        assert!(!run(&ctx, "ask_user", "{\"question\":\"?\"}", &cancel).await.ok);
     }
 
     #[tokio::test]

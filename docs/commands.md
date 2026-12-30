@@ -23,6 +23,7 @@ In brackets: optional. In capitals: a value to give.
 | `serge-code service uninstall` | | Removes the permanent service |
 | `serge-code folder add [PATH]` | | Authorizes a folder and its sub-folders (default: the current folder) |
 | `serge-code folder list` | | Lists the authorized folders |
+| `serge-code site` | `[--bind IP]` `[--port N]` `[--public-url ADDRESS]` | Without an option: where the follow-up site is. `--bind`: `127.0.0.1` by default (this machine only), `0.0.0.0` for all its networks. `--port`: 4781 by default. `--public-url`: the address a tunnel or a proxy publishes it at; `""` forgets it. See "Publishing the follow-up site" |
 | `serge-code provider add` | | Adds a model provider. Asks one question at a time: where the key comes from, the name, the key (hidden input), then the models to keep |
 | `serge-code provider list` | | Lists the providers and says whether each has its key |
 | `serge-code provider remove NAME` | | Removes a provider |
@@ -53,6 +54,8 @@ They are typed in place of a message. French and English names both work.
 | `/remove` | | Deletes the current session |
 | `/projects` (`/projets`) | | Lists the Git repositories of the authorized folders, numbered |
 | `/cd PATH` or `/cd N` | a path, or a number from `/projects` | Changes the folder where the next session will work |
+| `/folders` (`/dossiers`) | | Lists the authorized folders |
+| `/authorize [PATH]` (`/autoriser`) | a path; the current folder by default | Authorizes a folder and its sub-folders |
 
 ### Work
 
@@ -101,7 +104,7 @@ then the project, then the general configuration.
 
 | Command | Argument | What it does |
 | --- | --- | --- |
-| `/site` | | Gives the address of the follow-up site |
+| `/site [--bind IP] [--port N] [--public-url ADDRESS]` | as `serge-code site` | Without an option: where the follow-up site is; with one: moves or publishes it |
 | `/captures` | | Takes screenshots of the project's pages now, shown on the site |
 
 ### Remote access
@@ -144,6 +147,14 @@ Settings are in `~/.config/serge-code/config.toml`, and what a project
 declares in `.serge-code/project.toml` at its root. Both are described in the
 [README](../README.md#configuration).
 
+## The Tab key
+
+In the console, Tab completes a command (`/rem` then Tab proposes `/remove`
+and `/remote`), then what it takes: `/remote ` then Tab lists `open`,
+`close`, `pair`, `revoke`, `status`; `/remote open --` lists its options.
+Skills complete like commands. After `/remote` and `/site`, the screen
+recalls what can be typed next.
+
 ## Opening remote access, step by step
 
 By default the port listens on the machine itself only: nothing is exposed
@@ -179,3 +190,21 @@ Then: `serge-code remote` lists the devices and shows who is connected,
 `serge-code remote revoke NAME` forgets one, `serge-code remote close` closes
 everything. A device remembers a host by its address: when the address
 changes, it pairs again with a new token.
+
+## Publishing the follow-up site
+
+The site shows the before/after screenshots, the documents and the mock-ups
+of the projects, never a conversation. It has **no password** and by default
+listens on the machine itself only.
+
+```
+serge-code site
+serge-code site --bind 0.0.0.0 --public-url https://follow.example.org
+```
+
+The first command says where it is. The second makes it listen on the
+networks of the machine and records the address a tunnel or a proxy
+publishes it at: that is the one remote screens are given. Protecting it is
+up to you: put the login page of your tunnel or proxy in front of that name.
+The site only answers when it is asked for by an IP address, by `localhost`
+or by the name given to `--public-url`; under another name it answers 403.

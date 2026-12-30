@@ -14,6 +14,7 @@ use axum::Router;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 type Site = State<Arc<Service>>;
 
@@ -334,23 +335,81 @@ async fn own_address(State(service): Site, request: axum::extract::Request, next
     (StatusCode::FORBIDDEN, "This site answers at its own address only. To publish it under a name, set [site] public_url to that address.").into_response()
 }
 
+/// The site while it listens: cancelling stops it, the task ends once the port is free.
+pub struct Listening {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn listen(service: &Arc<Service>, config: &crate::config::Site) -> anyhow::Result<Listening> {
+    let ip: std::net::IpAddr = config.bind.parse().map_err(|_| anyhow::anyhow!("not an IP address to listen on: {}", config.bind))?;
+    let address = std::net::SocketAddr::new(ip, config.port);
+    let listener = std::net::TcpListener::bind(address).and_then(|l| l.set_nonblocking(true).map(|_| l)).and_then(tokio::net::TcpListener::from_std).map_err(|error| anyhow::anyhow!("cannot listen on {address}: {error}"))?;
+    let stop = CancellationToken::new();
+    let (app, stopped, shutdown) = (router(service.clone()), stop.clone(), service.shutdown.clone());
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = stopped.cancelled() => {}
+                    _ = shutdown.cancelled() => {}
+                }
+            })
+            .await;
+    });
+    Ok(Listening { stop, task })
+}
+
 /// Starts the site when the configuration enables it. A port already taken
 /// is logged and leaves the rest of the service running.
-pub fn start(service: &Arc<Service>) {
+pub async fn start(service: &Arc<Service>) {
     let config = service.shared().config.read().unwrap().site.clone();
     if !config.enabled {
         return;
     }
-    let address = format!("{}:{}", config.bind, config.port);
-    let listener = match std::net::TcpListener::bind(&address).and_then(|l| l.set_nonblocking(true).map(|_| l)).and_then(tokio::net::TcpListener::from_std) {
-        Ok(listener) => listener,
-        Err(error) => {
-            tracing::warn!("the follow-up site could not listen on {address}: {error}");
-            return;
+    match listen(service, &config) {
+        Ok(listening) => *service.site.lock().await = Some(listening),
+        Err(error) => tracing::warn!("the follow-up site is not started: {error:#}"),
+    }
+}
+
+/// Changes where the site listens and the address it is published at, keeps
+/// that in the configuration, and tells where the site is. An address that
+/// cannot be listened on changes nothing.
+pub async fn set(service: &Arc<Service>, bind: Option<String>, port: Option<u16>, public_url: Option<String>) -> anyhow::Result<serde_json::Value> {
+    let mut running = service.site.lock().await;
+    let current = service.shared().config.read().unwrap().site.clone();
+    let mut wanted = current.clone();
+    if let Some(bind) = bind {
+        wanted.bind = bind.trim().to_string();
+    }
+    if let Some(port) = port {
+        wanted.port = port;
+    }
+    if let Some(public_url) = public_url {
+        let public_url = public_url.trim().trim_end_matches('/').to_string();
+        wanted.public_url = (!public_url.is_empty()).then_some(public_url);
+    }
+    let moved = wanted.bind != current.bind || wanted.port != current.port;
+    if moved && wanted.enabled {
+        // The former port is released first: the new address may overlap it.
+        if let Some(former) = running.take() {
+            former.stop.cancel();
+            let _ = former.task.await;
         }
-    };
-    let (app, stop) = (router(service.clone()), service.shutdown.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).await;
-    });
+        match listen(service, &wanted) {
+            Ok(listening) => *running = Some(listening),
+            Err(error) => {
+                *running = listen(service, &current).ok();
+                return Err(error);
+            }
+        }
+    }
+    if moved || wanted.public_url != current.public_url {
+        let mut config = service.shared().config.write().unwrap();
+        config.site = wanted.clone();
+        config.save(&service.shared().paths)?;
+    }
+    let networks = wanted.bind.parse::<std::net::IpAddr>().map(|ip| !ip.is_loopback()).unwrap_or(false);
+    Ok(serde_json::json!({"enabled": wanted.enabled, "listening": running.is_some(), "bind": wanted.bind, "port": wanted.port, "public_url": wanted.public_url, "local_only": !networks}))
 }

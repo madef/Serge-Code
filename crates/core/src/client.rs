@@ -21,6 +21,8 @@ pub struct Client {
     out: UnboundedSender<String>,
     pending: Pending,
     next: AtomicU64,
+    /// Set once the connection is gone: nothing asked afterwards can be answered.
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Events and text sent by the service outside of replies.
@@ -57,6 +59,8 @@ impl Client {
         let pending: Pending = Arc::default();
         let (events_tx, events) = mpsc::unbounded_channel();
         let waiting = pending.clone();
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone = closed.clone();
         tokio::spawn(async move {
             while let Some(line) = incoming.recv().await {
                 match serde_json::from_str::<ServerMessage>(&line) {
@@ -73,16 +77,27 @@ impl Client {
                     Err(error) => tracing::warn!("unreadable message from the service: {error}"),
                 }
             }
-            // The service is gone: nobody will answer what is still waiting.
-            waiting.lock().unwrap().clear();
+            // The service is gone: nobody will answer what is still waiting,
+            // nor what would be asked from now on.
+            let mut waiting = waiting.lock().unwrap();
+            gone.store(true, Ordering::SeqCst);
+            waiting.clear();
         });
-        (Self { out, pending, next: AtomicU64::new(1) }, events)
+        (Self { out, pending, next: AtomicU64::new(1), closed }, events)
     }
 
     pub async fn request(&self, body: RequestBody) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        {
+            // Under the same lock as the reader's last word: a request made
+            // after the connection died fails at once instead of waiting for ever.
+            let mut pending = self.pending.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) {
+                bail!("the service closed the connection");
+            }
+            pending.insert(id, tx);
+        }
         let line = serde_json::to_string(&Request { id, body })?;
         self.out.send(line).map_err(|_| anyhow!("the service closed the connection"))?;
         match rx.await {

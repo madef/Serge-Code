@@ -206,7 +206,7 @@ beyond, new connections are closed at once and the client retries.
 - Nothing received for 75 seconds, not even a ping or a pong, means the other
   end is gone: close and reconnect.
 - A remote client can do everything a local one can, except `shutdown`, the
-  `remote_*` requests that change remote access, and `provider_add` /
+  `remote_*` requests that change remote access, `site_set`, and `provider_add` /
   `provider_remove`, which handle API keys: those answer
   `not_allowed_remotely`.
 
@@ -273,7 +273,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `attach` | `session`, `after_seq`? | `session`. Then the journal after `after_seq`, then live events |
 | `detach` | `session` | |
 | `send` | `session`, `text`, `go`?, `attachments`? | `id` of the queued message, `started` |
-| `answer` | `session`, `question`, `allow`? or `text`? | `answered`: false when the question was already answered |
+| `answer` | `session`, `question`, `allow`? or `text`? | `answered`: false when the question no longer waits (already answered, or withdrawn), or when an authorization was answered with `text` instead of `allow` |
 | `go` | `session` | `started` |
 | `unqueue` | `session`, `message` | `removed` |
 | `stop` | `session` | `stopped` |
@@ -289,6 +289,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `role_list` | `session`? | `roles`, `team`; with a session, the roles that session uses and `origin`: for each role, `session`, `project` or `global` |
 | `role_set` | `role`, `model`?, `effort`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without) |
 | `provider_add`, `provider_remove` | | local clients only: they handle API keys |
+| `site_set` | `bind`?, `port`?, `public_url`? | `enabled`, `listening`, `bind`, `port`, `public_url`, `local_only`; local clients only. Without a field, the state of the follow-up site; with one, moves it or records its public address (`""` forgets it) |
 | `remote_status` | | `open`, `port`, `bind`, `addresses` (what a device can be given: the recorded public address first, then the ones the port listens on), `local_only` (true when only the host itself can reach the port), `max_devices`, `fingerprint`, `pairing`, `devices` |
 | `remote_open` | `bind`?, `port`?, `address`? | `open`, `port`, `bind`, `addresses`, `local_only`; local clients only. The three fields move the port or record the public address (`""` forgets it) and are kept |
 | `remote_close` | | local clients only |
@@ -343,8 +344,14 @@ There are two kinds, told apart by `path`:
 ```
 
 A model can also simply end its turn with a question in its text: the turn
-ends (`turn_ended`), and the user's next `send` is the answer. Stopping a turn
-(`stop`) drops its waiting question.
+ends (`turn_ended`), and the user's next `send` is the answer.
+
+A question that nobody will answer is **withdrawn**: when its turn is stopped
+or ends, every screen receives an `answered` event for it with neither `allow`
+nor `text`. A client must then stop treating what the user types as an answer.
+In the same way, a `turn_ended` event means that no question of that turn
+waits any more. Several questions may wait at the same time (two developers
+asking for two folders): keep them all, and answer each by its `id`.
 
 ### Modes
 
@@ -386,7 +393,7 @@ rebuilds the whole display, which is how several screens show the same thing.
 | `title_changed` | `title` | |
 | `queued` | `id`, `text`, `attachments`? | A user message waits for the work to start; `attachments`: `name`, `media_type`, `size` |
 | `question` | `id`, `text`, `path`?, `options`? | The work waits for an answer: see Questions |
-| `answered` | `id`, `allow`? or `text`? | A question was answered |
+| `answered` | `id`, `allow`? or `text`? | A question was answered; with neither `allow` nor `text`, it was withdrawn |
 | `compacted` | `tokens` | The conversation was too long and was replaced by its summary |
 | `folder_changed` | `cwd` | The session now works in another folder (a worktree) |
 | `captures` | `path`, `pages` | Before/after screenshots are ready on the follow-up site, at this path |

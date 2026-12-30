@@ -25,19 +25,36 @@ impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
         let mut events = Vec::new();
         if path.exists() {
-            let text = std::fs::read_to_string(path)?;
-            let mut valid = 0usize;
-            for line in text.split_inclusive('\n') {
-                if !line.trim().is_empty() {
-                    match serde_json::from_str::<Event>(line) {
-                        Ok(event) if line.ends_with('\n') => events.push(event),
-                        _ => break,
-                    }
+            // Read as bytes: a crash may have cut the last line in the middle
+            // of a character, and that must not make the whole journal unreadable.
+            let bytes = std::fs::read(path)?;
+            let mut kept = 0usize;
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() {
+                let (line, complete) = match rest.iter().position(|b| *b == b'\n') {
+                    Some(end) => (&rest[..=end], true),
+                    None => (rest, false),
+                };
+                rest = &rest[line.len()..];
+                // What was not finished by a new line was being written when
+                // the service stopped: it is dropped, and only it.
+                if !complete {
+                    break;
                 }
-                valid += line.len();
+                kept += line.len();
+                if line.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                match serde_json::from_slice::<Event>(line) {
+                    Ok(event) => events.push(event),
+                    // A whole line that cannot be read (a kind of event from
+                    // a newer version, a damaged line) is passed over; what
+                    // follows it is kept.
+                    Err(error) => tracing::warn!("{}: a line of the journal is passed over: {error}", path.display()),
+                }
             }
-            if valid < text.len() {
-                OpenOptions::new().write(true).open(path)?.set_len(valid as u64)?;
+            if kept < bytes.len() {
+                OpenOptions::new().write(true).open(path)?.set_len(kept as u64)?;
             }
         }
         let file = OpenOptions::new()
@@ -52,7 +69,19 @@ impl Journal {
         let event = Event { seq: self.last_seq() + 1, time: now_ms(), kind };
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
-        self.file.write_all(line.as_bytes())?;
+        let before = self.file.metadata().map(|m| m.len()).ok();
+        if let Err(error) = self.file.write_all(line.as_bytes()) {
+            // Half a line left behind would be glued to the next one: the
+            // file goes back to where it was.
+            if let Some(before) = before {
+                let _ = self.file.set_len(before);
+            }
+            return Err(error.into());
+        }
+        // The end of a turn is the moment that must survive a power cut.
+        if matches!(event.kind, EventKind::TurnEnded { .. }) {
+            let _ = self.file.sync_data();
+        }
         self.events.push(event.clone());
         Ok(event)
     }

@@ -338,3 +338,93 @@ async fn a_model_chosen_for_a_session_holds_for_that_session_only() {
     assert_eq!(models, ["special", "model", "for-project"]);
     assert_eq!(requests[0].effort.as_deref(), Some("low"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_cut_by_a_restart_keeps_what_it_had_done() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("notes.txt"), "the colour is teal\n").unwrap();
+    let paths = Paths::under(home.path());
+    // The model reads a file, then asks a question nobody answers: the turn is under way.
+    let provider = Arc::new(Scripted::new(vec![call("read_file", r#"{"path":"notes.txt"}"#), call("ask_user", r#"{"question":"Blue or red?"}"#), say("Teal, as the notes say.")]));
+    let service = start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "what colour?".into(), go: None, attachments: Vec::new() }).await.unwrap();
+    let question = loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), events.recv()).await.expect("a question").expect("connection open");
+        if let ServerMessage::Event { event, .. } = message {
+            if let EventKind::Question { id, .. } = event.kind {
+                break id;
+            }
+        }
+    };
+    // Had the service been killed here, the conversation on the disk already
+    // holds the request and what the first step found.
+    let kept = std::fs::read_to_string(paths.sessions_dir().join(&id).join("history.json")).unwrap();
+    assert!(kept.contains("what colour?") && kept.contains("the colour is teal"), "{kept}");
+
+    // It is stopped properly instead: the turn ends, the question is withdrawn for every screen.
+    service.shutdown.cancel();
+    let mut withdrawn = false;
+    while let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+        if let ServerMessage::Event { event, .. } = message {
+            if let EventKind::Answered { id, allow: None, text: None } = event.kind {
+                withdrawn |= id == question;
+            }
+        }
+    }
+    assert!(withdrawn, "the question should be withdrawn");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // After the restart the next message is answered by a model that has the whole story.
+    let after = Arc::new(Scripted::new(vec![say("Teal.")]));
+    start(&paths, config(project.path(), SendMode::Direct), after.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    // Only what comes next is followed: the journal already holds the end of the turn that was cut.
+    let listed = client.request(RequestBody::ListSessions).await.unwrap();
+    let last = listed["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id.as_str()).unwrap()["last_seq"].as_u64().unwrap();
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: last }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "so?".into(), go: None, attachments: Vec::new() }).await.unwrap();
+    until_turn_end(&mut events).await;
+    let requests = after.requests.lock().unwrap();
+    let told = serde_json::to_string(&requests[0].messages).unwrap();
+    assert!(told.contains("what colour?") && told.contains("the colour is teal") && told.contains("so?"), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_cut_in_the_middle_of_a_line_loses_that_line_only() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![say("Voilà : été.")]));
+    let service = start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "bonjour".into(), go: None, attachments: Vec::new() }).await.unwrap();
+    let before = until_turn_end(&mut events).await.len();
+    service.shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // A crash in the middle of a write: half a line, cut inside a character,
+    // after a line that an older version cannot read.
+    let journal = paths.sessions_dir().join(&id).join("journal.jsonl");
+    let mut bytes = std::fs::read(&journal).unwrap();
+    let whole = bytes.len();
+    bytes.extend_from_slice(b"{\"seq\":900,\"time\":1,\"kind\":\"from_the_future\"}\n");
+    bytes.extend_from_slice("{\"seq\":901,\"time\":1,\"kind\":\"assistant_text\",\"text\":\"ét".as_bytes());
+    bytes.truncate(bytes.len() - 1);
+    std::fs::write(&journal, &bytes).unwrap();
+
+    start(&paths, config(project.path(), SendMode::Direct), Arc::new(Scripted::new(vec![say("Encore là.")]))).await;
+    let (client, _events) = Client::connect(&paths.socket).await.unwrap();
+    let sessions = client.request(RequestBody::ListSessions).await.unwrap();
+    assert!(sessions["sessions"].as_array().unwrap().iter().any(|s| s["id"] == id.as_str()), "the session should still be there: {sessions}");
+    let kept = sessions["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id.as_str()).unwrap()["last_seq"].as_u64().unwrap();
+    assert!(kept as usize >= before, "{kept} events kept, {before} written");
+    // The half line is gone; the unreadable one was passed over, not everything after it.
+    assert!(std::fs::metadata(&journal).unwrap().len() as usize >= whole);
+    assert!(!std::fs::read(&journal).unwrap().ends_with(b"\xc3"));
+}

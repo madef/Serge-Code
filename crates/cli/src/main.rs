@@ -1,5 +1,6 @@
 //! serge-code: the terminal screen, the headless runner and the service.
 
+mod complete;
 mod console;
 mod render;
 
@@ -76,6 +77,20 @@ enum Command {
         /// Name this device shows on the host (default: this machine's name)
         #[arg(long)]
         name: Option<String>,
+    },
+    /// The follow-up site: where it is; with options, move it or publish it
+    Site {
+        /// IP address to listen on: 127.0.0.1 (this machine only, the default)
+        /// or 0.0.0.0 (every network of this machine)
+        #[arg(long)]
+        bind: Option<String>,
+        /// Port to listen on (4781 by default)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Address the site is published at by a tunnel or a proxy, for
+        /// example https://suivi.example.org; "" forgets it
+        #[arg(long = "public-url")]
+        public_url: Option<String>,
     },
     /// Manage the authorized folders
     Folder {
@@ -406,7 +421,16 @@ async fn main() -> Result<()> {
                 }
                 Some(RemoteAction::Status) | None => {}
             }
-            for line in console::remote_lines(lang, &client.request(RequestBody::RemoteStatus).await?) {
+            for line in console::remote_lines(lang, &client.request(RequestBody::RemoteStatus).await?, "serge-code remote") {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        Some(Command::Site { bind, port, public_url }) => {
+            let (client, _events) = connect_or_start(&paths).await?;
+            let lang = Lang::detect(client.request(RequestBody::Status).await?["language"].as_str());
+            let site = client.request(RequestBody::SiteSet { bind, port, public_url }).await?;
+            for line in console::site_lines(lang, &site, "serge-code site") {
                 println!("{line}");
             }
             Ok(())

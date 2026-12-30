@@ -54,7 +54,8 @@ struct Inner {
     /// A start was asked while a turn was running: start again when it ends.
     go_again: bool,
     /// Questions put to the screens and not answered yet.
-    questions: HashMap<u64, oneshot::Sender<Reply>>,
+    /// The questions waiting for an answer; the flag marks an authorization, answered by yes or no.
+    questions: HashMap<u64, (oneshot::Sender<Reply>, bool)>,
     next_question: u64,
     /// Size of the conversation at the end of the last turn, as the provider counted it.
     context_tokens: u64,
@@ -149,7 +150,19 @@ impl Session {
             journal.append(EventKind::Error { message: "the service stopped during this turn".into() })?;
             journal.append(EventKind::TurnEnded { reason: EndReason::Error, usage: Usage::default(), cost_usd: None, by_role: Vec::new() })?;
         }
-        let history = std::fs::read_to_string(dir.join("history.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let mut history: Vec<Message> = match std::fs::read_to_string(dir.join("history.json")) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+                tracing::error!("session {id}: its conversation cannot be read and starts empty: {error}");
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        };
+        // The conversation was kept up to the last finished step of the turn
+        // that was cut: it is closed by a word of the assistant, so that the
+        // next message of the user follows an answer, as providers expect.
+        if open_turn && matches!(history.last(), Some(Message::User { .. } | Message::Tool { .. })) {
+            history.push(Message::Assistant { content: "[The service stopped while I was working on this. What appears above was done; what was still to do was not. I will check where things stand before going on.]".into(), tool_calls: Vec::new(), raw: None });
+        }
         let roles = std::fs::read_to_string(dir.join("roles.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0, roles };
         Ok(Self::build(shared, id, dir.to_path_buf(), inner))
@@ -260,13 +273,23 @@ impl Session {
         let mut inner = self.inner.lock().unwrap();
         inner.go_again = false;
         // A question nobody will answer any more counts as a refusal.
-        inner.questions.clear();
+        self.withdraw_questions(&mut inner);
         match &inner.running {
             Some(cancel) => {
                 cancel.cancel();
                 true
             }
             None => false,
+        }
+    }
+
+    /// Drops the questions nobody will answer, and tells the screens: an
+    /// answer with neither yes, no nor text means the question is withdrawn.
+    fn withdraw_questions(&self, inner: &mut Inner) {
+        let mut dropped: Vec<u64> = inner.questions.drain().map(|(id, _)| id).collect();
+        dropped.sort_unstable();
+        for id in dropped {
+            self.emit_locked(inner, EventKind::Answered { id, allow: None, text: None });
         }
     }
 
@@ -279,7 +302,11 @@ impl Session {
             (Some(allow), None) => Reply::Allow(allow),
             (None, None) => return false,
         };
-        let Some(waiting) = inner.questions.remove(&question) else {
+        // An authorization is answered by yes or no: a text leaves it waiting.
+        if matches!((inner.questions.get(&question), &reply), (Some((_, true)), Reply::Text(_))) {
+            return false;
+        }
+        let Some((waiting, _)) = inner.questions.remove(&question) else {
             return false;
         };
         let (allow, text) = match &reply {
@@ -297,7 +324,7 @@ impl Session {
         let id = inner.next_question;
         inner.next_question += 1;
         let (answer, waiting) = oneshot::channel();
-        inner.questions.insert(id, answer);
+        inner.questions.insert(id, (answer, path.is_some()));
         self.emit_locked(&mut inner, EventKind::Question { id, text, path, options });
         waiting
     }
@@ -308,6 +335,14 @@ impl Session {
         let status = git(&cwd, &["status", "--short"])?;
         let diff = git(&cwd, &["diff", "HEAD"]).or_else(|_| git(&cwd, &["diff"]))?;
         Ok(json!({"status": status, "diff": crate::tools::clip(&diff)}))
+    }
+
+    /// Writes the conversation whole, beside the journal.
+    fn save_history(&self, history: &[Message]) {
+        let saved = serde_json::to_vec(history).map_err(anyhow::Error::from).and_then(|text| crate::config::write_whole(&self.dir.join("history.json"), &text, true));
+        if let Err(error) = saved {
+            tracing::error!("session {}: cannot save the conversation: {error:#}", self.id);
+        }
     }
 
     /// How commands are confined, when the configuration asks for it.
@@ -352,7 +387,7 @@ impl Session {
         let mut inner = self.inner.lock().unwrap();
         let slot = inner.roles.slot(role).with_context(|| format!("unknown_role: {role}"))?;
         crate::config::set_role(slot.get_or_insert_with(Default::default), role, model, effort);
-        std::fs::write(self.dir.join("roles.json"), serde_json::to_string(&inner.roles)?)?;
+        crate::config::write_whole(&self.dir.join("roles.json"), serde_json::to_string(&inner.roles)?.as_bytes(), true)?;
         Ok(())
     }
 
@@ -511,16 +546,9 @@ impl Session {
         let again = {
             let mut inner = self.inner.lock().unwrap();
             inner.history = history;
-            match serde_json::to_string(&inner.history) {
-                Ok(text) => {
-                    if let Err(error) = std::fs::write(self.dir.join("history.json"), text) {
-                        tracing::error!("session {}: cannot save the conversation: {error}", self.id);
-                    }
-                }
-                Err(error) => tracing::error!("session {}: {error}", self.id),
-            }
+            self.save_history(&inner.history);
             inner.running = None;
-            inner.questions.clear();
+            self.withdraw_questions(&mut inner);
             let mut usage = Usage::default();
             let mut cost_usd = Some(0.0);
             for role in &by_role {
@@ -583,5 +611,11 @@ impl Sink for Session {
 
     fn delta(&self, text: &str) {
         let _ = self.live.send(ServerMessage::Delta { session: self.id.clone(), text: text.to_string() });
+    }
+
+    /// Kept at every step: a service that stops in the middle of a long turn
+    /// finds the conversation where it was, not where the turn began.
+    fn checkpoint(&self, history: &[Message]) {
+        self.save_history(history);
     }
 }

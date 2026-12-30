@@ -4,7 +4,7 @@ use crate::render::Renderer;
 use crate::{session_line, sessions};
 use anyhow::Result;
 use rustyline::error::ReadlineError;
-use rustyline::{DefaultEditor, ExternalPrinter};
+use rustyline::ExternalPrinter;
 use serge_code_core::client::{connect_or_start, Client, Events};
 use serge_code_core::config::Paths;
 use serge_code_core::i18n::{t, Lang, Msg};
@@ -36,10 +36,13 @@ impl Out {
     }
 }
 
-fn start_input() -> Result<(UnboundedReceiver<Input>, Out)> {
+fn start_input(lang: Lang, skills: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<(UnboundedReceiver<Input>, Out)> {
     let (tx, rx) = mpsc::unbounded_channel();
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        let mut editor = DefaultEditor::new()?;
+        // Tab lists what can be typed: the commands, then what each one takes.
+        let config = rustyline::Config::builder().completion_type(rustyline::CompletionType::List).build();
+        let mut editor: rustyline::Editor<crate::complete::Complete, rustyline::history::DefaultHistory> = rustyline::Editor::with_config(config)?;
+        editor.set_helper(Some(crate::complete::Complete { lang, skills }));
         let printer = editor.create_external_printer()?;
         std::thread::spawn(move || loop {
             let input = match editor.readline("› ") {
@@ -110,7 +113,36 @@ fn host_name() -> String {
 }
 
 /// The lines that describe remote access on a host, for `/remote` and `serge-code remote`.
-pub fn remote_lines(lang: Lang, status: &serde_json::Value) -> Vec<String> {
+/// The state of remote access, then what can be typed next: `command` is
+/// how it is typed here, `serge-code remote` in a shell or `/remote` in the console.
+pub fn remote_lines(lang: Lang, status: &serde_json::Value, command: &str) -> Vec<String> {
+    let mut lines = remote_state(lang, status);
+    let next = if status["open"].as_bool().unwrap_or(false) { Msg::RemoteNext } else { Msg::RemoteNextOpen };
+    lines.push(format!("{command} …  {}", t(lang, next)));
+    lines
+}
+
+/// The state of the follow-up site and how to change it.
+pub fn site_lines(lang: Lang, site: &serde_json::Value, command: &str) -> Vec<String> {
+    if !site["enabled"].as_bool().unwrap_or(false) {
+        return vec![t(lang, Msg::SiteOff).to_string()];
+    }
+    let bind = site["bind"].as_str().unwrap_or("");
+    let mut lines = vec![format!("{} http://{}:{}", t(lang, Msg::SiteAt), if bind == "0.0.0.0" { "127.0.0.1" } else { bind }, site["port"])];
+    if let Some(public) = site["public_url"].as_str() {
+        lines.push(format!("  {} {public}", t(lang, Msg::SitePublic)));
+    }
+    lines.push(t(lang, if site["local_only"].as_bool().unwrap_or(true) { Msg::SiteLocalOnly } else { Msg::SiteOpenNetworks }).to_string());
+    lines.push(format!("{command} …  {}", t(lang, Msg::SiteUsage)));
+    lines
+}
+
+/// The value that follows an option in a line of words.
+pub fn option_of(words: &[&str], name: &str) -> Option<String> {
+    words.iter().position(|w| *w == name).and_then(|at| words.get(at + 1)).map(|v| v.to_string())
+}
+
+fn remote_state(lang: Lang, status: &serde_json::Value) -> Vec<String> {
     let mut lines = Vec::new();
     if status["open"].as_bool().unwrap_or(false) {
         lines.push(format!("{} {}:{}", t(lang, Msg::RemoteOpen), status["bind"].as_str().unwrap_or(""), status["port"]));
@@ -134,6 +166,9 @@ pub fn remote_lines(lang: Lang, status: &serde_json::Value) -> Vec<String> {
 /// The files named in a message as `@path`: they are read on this machine
 /// and sent with the message, wherever the service runs. Also returns the
 /// names that look like paths and are not files.
+/// Largest file joined to a message: what a model can take, with room to spare.
+const MAX_UPLOAD: u64 = 30 * 1024 * 1024;
+
 pub fn uploads_in(text: &str) -> (Vec<Upload>, Vec<String>) {
     use base64::Engine;
     let (mut uploads, mut missing) = (Vec::new(), Vec::new());
@@ -143,14 +178,17 @@ pub fn uploads_in(text: &str) -> (Vec<Upload>, Vec<String>) {
             Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
             None => PathBuf::from(raw),
         };
-        match std::fs::read(&path) {
-            Ok(bytes) if path.is_file() => {
+        // A regular file of a size that can be sent; anything else (a device, a
+        // pipe, a file of gigabytes) is never opened.
+        let sendable = std::fs::metadata(&path).map(|m| m.is_file() && m.len() <= MAX_UPLOAD).unwrap_or(false);
+        match std::fs::read(&path).ok().filter(|_| sendable) {
+            Some(bytes) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| raw.to_string());
                 uploads.push(Upload { name, media_type: None, data: base64::engine::general_purpose::STANDARD.encode(bytes) });
             }
             // `@word` that is not a file is just text, unless it looks like a path.
-            _ if raw.contains('/') || raw.contains('.') => missing.push(raw.to_string()),
-            _ => {}
+            None if raw.contains('/') || raw.contains('.') => missing.push(raw.to_string()),
+            None => {}
         }
     }
     (uploads, missing)
@@ -433,11 +471,11 @@ impl Console {
             }
             "remote" => {
                 let reply = match (argument, parts.next()) {
-                    (None, _) | (Some("status"), _) => None,
+                    (None, _) | (Some("status" | "etat" | "état"), _) => None,
                     (Some("open"), first) => {
                         // /remote open [--bind IP] [--port N] [--address ADDRESS]
                         let words: Vec<&str> = first.into_iter().chain(parts.by_ref()).collect();
-                        let option = |name: &str| words.iter().position(|w| *w == name).and_then(|at| words.get(at + 1)).map(|v| v.to_string());
+                        let option = |name: &str| option_of(&words, name);
                         let port = match option("--port").map(|p| p.parse::<u16>()) {
                             Some(Ok(port)) => Some(port),
                             Some(Err(_)) => {
@@ -468,7 +506,7 @@ impl Console {
                 };
                 let _ = reply;
                 let status = self.client.request(RequestBody::RemoteStatus).await?;
-                for line in remote_lines(self.lang, &status) {
+                for line in remote_lines(self.lang, &status, "/remote") {
                     self.out.line(&line);
                 }
             }
@@ -551,8 +589,57 @@ impl Console {
                 None => self.say(Msg::NoSession),
             },
             "site" => {
-                let line = format!("{} {}", t(self.lang, Msg::SiteAt), self.renderer.site.clone().unwrap_or_else(|| "—".into()));
-                self.out.line(&line);
+                // /site [--bind IP] [--port N] [--public-url ADDRESS]
+                let words: Vec<&str> = argument.into_iter().chain(parts.by_ref()).collect();
+                let port = match option_of(&words, "--port").map(|p| p.parse::<u16>()) {
+                    Some(Ok(port)) => Some(port),
+                    Some(Err(_)) => {
+                        self.say(Msg::SiteUsage);
+                        return Ok(false);
+                    }
+                    None => None,
+                };
+                let (bind, public_url) = (option_of(&words, "--bind"), option_of(&words, "--public-url"));
+                if self.remote.is_some() && (bind.is_some() || port.is_some() || public_url.is_some()) {
+                    // Changing where the host listens is for the host's own screens.
+                    let line = format!("{} {}", t(self.lang, Msg::SiteAt), self.renderer.site.clone().unwrap_or_else(|| "—".into()));
+                    self.out.line(&line);
+                    return Ok(false);
+                }
+                if self.remote.is_some() {
+                    let line = format!("{} {}", t(self.lang, Msg::SiteAt), self.renderer.site.clone().unwrap_or_else(|| "—".into()));
+                    self.out.line(&line);
+                } else {
+                    let site = self.client.request(RequestBody::SiteSet { bind, port, public_url }).await?;
+                    for line in site_lines(self.lang, &site, "/site") {
+                        self.out.line(&line);
+                    }
+                }
+            }
+            "dossiers" | "folders" => {
+                let status = self.client.request(RequestBody::Status).await?;
+                let folders: Vec<String> = status["folders"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect();
+                if folders.is_empty() {
+                    self.say(Msg::NoFolder);
+                } else {
+                    self.say(Msg::Folders);
+                    for folder in folders {
+                        self.out.line(&format!("  {folder}"));
+                    }
+                }
+            }
+            "autoriser" | "authorize" => {
+                // The folder is on the machine of the service: a path typed here names it there.
+                let path = match argument {
+                    Some(path) => match path.strip_prefix("~/") {
+                        Some(rest) if self.remote.is_none() => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+                        _ => PathBuf::from(path),
+                    },
+                    None => self.cwd.clone(),
+                };
+                let path = if path.is_absolute() { path } else { self.cwd.join(path) };
+                let reply = self.client.request(RequestBody::AuthorizeFolder { path }).await?;
+                self.out.line(&format!("{} {}", t(self.lang, Msg::Authorized), reply["path"].as_str().unwrap_or("")));
             }
             "fournisseur" | "fournisseurs" | "provider" | "providers" => match (argument, parts.next()) {
                 (Some("retirer" | "remove"), Some(name)) => {
@@ -711,15 +798,24 @@ impl Console {
                         _ => None,
                     };
                     if allow.is_some() {
-                        self.client.request(RequestBody::Answer { session, question, allow, text: None }).await?;
+                        let reply = self.client.request(RequestBody::Answer { session, question, allow, text: None }).await?;
+                        if reply["answered"] == false {
+                            // Someone else answered, or the work stopped: nothing waits any more.
+                            self.renderer.forget_question(question);
+                            self.say(Msg::QuestionGone);
+                        }
                         return Ok(false);
                     }
                 }
                 // A question of the model: the line is the answer, a number picks a suggestion.
                 Some(options) if !text.starts_with('/') => {
                     let answer = text.parse::<usize>().ok().and_then(|n| options.get(n.wrapping_sub(1))).cloned().unwrap_or_else(|| text.to_string());
-                    self.client.request(RequestBody::Answer { session, question, allow: None, text: Some(answer) }).await?;
-                    return Ok(false);
+                    let reply = self.client.request(RequestBody::Answer { session, question, allow: None, text: Some(answer) }).await?;
+                    if reply["answered"] != false {
+                        return Ok(false);
+                    }
+                    // The question no longer waits: the line is an ordinary message.
+                    self.renderer.forget_question(question);
                 }
                 Some(_) => {}
             }
@@ -779,7 +875,14 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
     let status = client.request(RequestBody::Status).await?;
     let lang = Lang::detect(status["language"].as_str());
     let color = std::io::stdout().is_terminal();
-    let (mut input, out) = start_input()?;
+    // The skills of this folder complete with Tab like the commands.
+    let known: Vec<String> = client
+        .request(RequestBody::ListSkills { cwd: std::env::current_dir().unwrap_or_default() })
+        .await
+        .ok()
+        .and_then(|reply| reply["skills"].as_array().map(|list| list.iter().filter_map(|s| s["name"].as_str().map(str::to_string)).collect()))
+        .unwrap_or_default();
+    let (mut input, out) = start_input(lang, std::sync::Arc::new(std::sync::Mutex::new(known)))?;
     let mut console = Console {
         client,
         out,

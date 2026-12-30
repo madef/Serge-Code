@@ -104,6 +104,16 @@ pub enum RequestBody {
     AuthorizeFolder { path: PathBuf },
     /// The Git repositories found under the authorized folders.
     ListProjects,
+    /// Where the follow-up site listens and the address it is published at
+    /// (`""` forgets it). Local screens only. Without a field: its state.
+    SiteSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_url: Option<String>,
+    },
     RemoteStatus,
     /// Opens the remote port. Local screens only, like the three below.
     /// `bind` and `port` move it; `address` records the address devices are

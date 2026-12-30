@@ -41,17 +41,15 @@ fn register_variable(name: &str) {
 /// the keys written in it, and the keys file.
 pub fn learn(paths: &Paths, config: &Config) {
     for provider in config.providers.values() {
-        match provider.key.as_deref() {
-            Some(key) => match key.strip_prefix("env:") {
-                Some(variable) => {
-                    register_variable(variable);
-                    if let Ok(value) = std::env::var(variable) {
-                        register(&value);
-                    }
+        let Some(key) = provider.key.as_deref() else { continue };
+        match key.strip_prefix("env:") {
+            Some(variable) => {
+                register_variable(variable);
+                if let Ok(value) = std::env::var(variable) {
+                    register(&value);
                 }
-                None => register(key),
-            },
-            None => {}
+            }
+            None => register(key),
         }
     }
     let stored = std::fs::read_to_string(paths.keys_file()).ok().and_then(|text| toml::from_str::<toml::Table>(&text).ok());
@@ -81,7 +79,7 @@ pub fn variables() -> Vec<String> {
     let known = KNOWN.lock().unwrap();
     let mut names = known.variables.clone();
     for (name, value) in std::env::vars() {
-        if known.values.iter().any(|v| *v == value) && !names.contains(&name) {
+        if known.values.contains(&value) && !names.contains(&name) {
             names.push(name);
         }
     }

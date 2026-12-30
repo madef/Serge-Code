@@ -12,6 +12,10 @@ use tokio_util::sync::CancellationToken;
 pub trait Sink: Send + Sync {
     fn event(&self, kind: EventKind);
     fn delta(&self, text: &str);
+    /// The conversation as it stands, at a moment where it could be resumed
+    /// from: every tool call has its result. Only the sink that owns the
+    /// conversation of a session keeps it.
+    fn checkpoint(&self, _history: &[Message]) {}
 }
 
 pub struct Turn {
@@ -59,7 +63,8 @@ pub fn estimate_tokens(history: &[Message]) -> u64 {
 /// Summarizes the conversation and starts it again from the summary alone.
 /// Nothing else is carried over: it is the shape providers recommend, and the
 /// only one that never replays a message out of the context it was written in.
-async fn compact(compaction: &Compaction, history: &mut Vec<Message>, tokens: u64, sink: &dyn Sink) -> Option<Usage> {
+/// Returns what the summary cost, and whether the conversation was replaced.
+async fn compact(compaction: &Compaction, history: &mut Vec<Message>, tokens: u64, sink: &dyn Sink, cancel: &CancellationToken) -> (Usage, bool) {
     // A message of the user that is still waiting for its answer is not
     // summarized away: it comes back whole after the summary.
     let waiting = match history.last() {
@@ -69,14 +74,25 @@ async fn compact(compaction: &Compaction, history: &mut Vec<Message>, tokens: u6
     let mut messages: Vec<Message> = history.clone();
     messages.push(Message::user(SUMMARIZE));
     let request = ChatRequest { model: compaction.model.clone(), effort: None, messages, tools: Vec::new() };
-    let answer = match compaction.provider.chat(request, None).await {
-        Ok(answer) if !answer.content.trim().is_empty() => answer,
+    // Stopping the work stops the summary too: it may take minutes.
+    let asked = tokio::select! {
+        answer = compaction.provider.chat(request, None) => Some(answer),
+        _ = cancel.cancelled() => None,
+    };
+    let answer = match asked {
+        Some(Ok(answer)) if !answer.content.trim().is_empty() => answer,
         failed => {
-            if let Err(error) = failed {
-                sink.event(EventKind::Notice { text: format!("the conversation could not be summarized: {error}") });
-            }
+            let spent = match failed {
+                Some(Err(error)) => {
+                    sink.event(EventKind::Notice { text: format!("the conversation could not be summarized: {error}") });
+                    Usage::default()
+                }
+                // An empty summary was paid for all the same.
+                Some(Ok(empty)) => empty.usage,
+                None => Usage::default(),
+            };
             history.extend(waiting);
-            return None;
+            return (spent, false);
         }
     };
     let summary = match (answer.content.find("<summary>"), answer.content.rfind("</summary>")) {
@@ -92,7 +108,7 @@ async fn compact(compaction: &Compaction, history: &mut Vec<Message>, tokens: u6
         _ => Message::user(format!("{recap}\n\nGo on from where things stand, without asking the user to repeat anything.")),
     });
     sink.event(EventKind::Compacted { tokens });
-    Some(answer.usage)
+    (answer.usage, true)
 }
 
 #[derive(Debug, Clone)]
@@ -133,15 +149,24 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
     specs.extend(turn.handoff_tools.iter().cloned());
     // Size of the conversation at the last request, as the provider counted it.
     let mut measured = turn.start_tokens;
+    // A summary that failed is not asked for again at every step of the turn.
+    let mut summarize = true;
     for _ in 0..turn.max_steps.max(1) {
-        if let Some(compaction) = &turn.compaction {
+        if let Some(compaction) = turn.compaction.as_ref().filter(|_| summarize) {
             let size = measured.max(estimate_tokens(history));
             // Never in the middle of a tool round: here every call has its result.
             // And only when there is a real conversation to summarize, not a long system prompt alone.
             if size > compaction.limit && history.len() > 2 && estimate_tokens(&history[1..]) > compaction.limit / 4 {
-                if let Some(spent) = compact(compaction, history, size, sink).await {
-                    summary_usage.add(&spent);
+                let (spent, replaced) = compact(compaction, history, size, sink, &turn.cancel).await;
+                summary_usage.add(&spent);
+                if replaced {
                     measured = 0;
+                    sink.checkpoint(history);
+                } else {
+                    summarize = false;
+                }
+                if turn.cancel.is_cancelled() {
+                    return Outcome { summary_usage, context_tokens: measured, ..Outcome::ended(EndReason::Stopped, usage) };
                 }
             }
         }
@@ -178,12 +203,15 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
         if !answer.content.trim().is_empty() {
             sink.event(EventKind::AssistantText { text: answer.content.clone() });
         }
+        // An answer with neither text nor tool call is not kept: providers
+        // refuse a conversation that holds one, and every later turn would fail.
+        if answer.tool_calls.is_empty() && answer.content.trim().is_empty() {
+            sink.event(EventKind::Error { message: "the model returned an empty answer".into() });
+            return Outcome { summary_usage, context_tokens: measured, ..Outcome::ended(EndReason::Error, usage) };
+        }
         history.push(Message::Assistant { content: answer.content.clone(), tool_calls: answer.tool_calls.clone(), raw: answer.raw.clone() });
         if answer.tool_calls.is_empty() {
-            if answer.content.trim().is_empty() {
-                sink.event(EventKind::Error { message: "the model returned an empty answer".into() });
-                return Outcome { summary_usage, context_tokens: measured, ..Outcome::ended(EndReason::Error, usage) };
-            }
+            sink.checkpoint(history);
             return Outcome { summary_usage, context_tokens: measured, ..Outcome::ended(EndReason::Done, usage) };
         }
         if let Some(index) = answer.tool_calls.iter().position(|c| turn.handoff_tools.iter().any(|t| t.name == c.name)) {
@@ -218,6 +246,8 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
             let names: Vec<String> = images.iter().map(|i| i.name.clone()).collect();
             history.push(Message::User { content: format!("The images you asked to view: {}.", names.join(", ")), attachments: images });
         }
+        // Every call has its result: from here the work could be taken up again.
+        sink.checkpoint(history);
         if stopped || turn.cancel.is_cancelled() {
             return Outcome { summary_usage, context_tokens: measured, ..Outcome::ended(EndReason::Stopped, usage) };
         }

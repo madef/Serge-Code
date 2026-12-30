@@ -209,8 +209,24 @@ File tools are confined to the authorized folders, and a write outside them
 is put to you. Commands are another matter: by default a command run by a
 model can touch anything your account can. Set `isolation = "landlock"` in
 `[commands]` to confine their writes to the authorized folders (reading stays
-open, the network too). The follow-up site has no password: it listens on the
-machine only, and never shows a conversation.
+open, the network too).
+
+The API keys stay with the service: they are taken out of the environment of
+every command it starts, and out of whatever a tool returns before it reaches
+a model, the journal or a screen.
+
+A paired device has the power of the user of the machine: it asks models to
+run commands there. Pair only devices you would let type in your terminal,
+and revoke one that is lost (`serge-code remote revoke NAME`).
+
+The follow-up site has no password: it listens on the machine only until you
+say otherwise (`serge-code site --bind … --public-url …`), only serves files
+that are really inside the project, and never shows a word of a conversation.
+Protecting it once published is up to you.
+
+The service and the remote channel were read by an independent reviewer; what
+was found is fixed and covered by tests that replay each case. The
+cryptographic design itself has not been reviewed by an outside cryptographer.
 
 ## Layout
 

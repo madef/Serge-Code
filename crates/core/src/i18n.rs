@@ -43,6 +43,7 @@ pub enum Msg {
     ModeIs,
     NoSessions,
     NoSession,
+    QuestionGone,
     WorktreeForNext,
     SessionOpened,
     SessionRemoved,
@@ -120,13 +121,22 @@ pub enum Msg {
     Attached,
     NoFile,
     SiteAt,
+    SitePublic,
+    SiteLocalOnly,
+    SiteOpenNetworks,
+    SiteOff,
+    SiteUsage,
+    RemoteNext,
+    RemoteNextOpen,
+    Folders,
+    NoFolder,
 }
 
 pub fn t(lang: Lang, msg: Msg) -> &'static str {
     let (fr, en) = match msg {
         Msg::Help => (
-            "Commandes :\n  /new          nouvelle session\n  /sessions     liste des sessions\n  /load N       ouvre la session numéro N de la liste\n  /remove       supprime la session courante\n  /go           lance le travail sur les messages en attente\n  /retire N     retire le message en attente numéro N\n  /mode [plan|auto]  change de mode de travail\n  /stop         interrompt le travail en cours\n  /cout         coût de la session\n  /skills       liste des skills ; /nom-du-skill en lance un\n  /projets      projets des dossiers autorisés ; /cd N ou /cd CHEMIN en choisit un\n  /diff         changements de la session ; /worktree la passe dans un worktree à elle\n  /commit, /mr  commit, demande de fusion (ce sont des skills)\n  /fournisseur, /modeles, /model   fournisseurs, modèles gardés, modèle de chaque rôle\n  /site         adresse du site de suivi ; /captures prend des captures maintenant\n  @chemin       dans un message : joint ce fichier (image, PDF, texte…)\n  /remote       accès distant : open, close, pair, revoke\n  /connect ADRESSE [JETON]  relie cet écran à un Serge Code distant\n  /aide         cette liste\n  /quit         quitte l'écran (le service continue)",
-            "Commands:\n  /new          new session\n  /sessions     list sessions\n  /load N       open session number N of the list\n  /remove       delete the current session\n  /go           start the work on the queued messages\n  /unqueue N    remove queued message number N\n  /mode [plan|auto]  change the working mode\n  /stop         interrupt the work in progress\n  /cost         cost of the session\n  /skills       list the skills; /skill-name starts one\n  /projects     projects of the authorized folders; /cd N or /cd PATH picks one\n  /diff         changes of the session; /worktree moves it into a worktree of its own\n  /commit, /mr  commit, merge request (they are skills)\n  /providers, /models, /model   providers, models kept, model of each role\n  /site         address of the follow-up site; /captures takes screenshots now\n  @path         in a message: attaches that file (image, PDF, text…)\n  /remote       remote access: open, close, pair, revoke\n  /connect ADDRESS [TOKEN]  attach this screen to a remote Serge Code\n  /help         this list\n  /quit         leave this screen (the service keeps running)",
+            "Commandes :\n  /new          nouvelle session\n  /sessions     liste des sessions\n  /load N       ouvre la session numéro N de la liste\n  /remove       supprime la session courante\n  /go           lance le travail sur les messages en attente\n  /retire N     retire le message en attente numéro N\n  /mode [plan|auto]  change de mode de travail\n  /stop         interrompt le travail en cours\n  /cout         coût de la session\n  /skills       liste des skills ; /nom-du-skill en lance un\n  /projets      projets des dossiers autorisés ; /cd N ou /cd CHEMIN en choisit un\n  /dossiers     dossiers autorisés ; /autoriser [CHEMIN] en ajoute un\n  /diff         changements de la session ; /worktree la passe dans un worktree à elle\n  /commit, /mr  commit, demande de fusion (ce sont des skills)\n  /fournisseur, /modeles, /model   fournisseurs, modèles gardés, modèle de chaque rôle\n  /site [--bind IP] [--port N] [--public-url ADRESSE]  site de suivi : où il est, le déplacer, le publier\n  /captures     prend des captures maintenant\n  @chemin       dans un message : joint ce fichier (image, PDF, texte…)\n  /remote       accès distant : état ; open, close, pair [NOM], revoke NOM\n  Tab           complète une commande et ses options\n  /connect ADRESSE [JETON]  relie cet écran à un Serge Code distant\n  /aide         cette liste\n  /quit         quitte l'écran (le service continue)",
+            "Commands:\n  /new          new session\n  /sessions     list sessions\n  /load N       open session number N of the list\n  /remove       delete the current session\n  /go           start the work on the queued messages\n  /unqueue N    remove queued message number N\n  /mode [plan|auto]  change the working mode\n  /stop         interrupt the work in progress\n  /cost         cost of the session\n  /skills       list the skills; /skill-name starts one\n  /projects     projects of the authorized folders; /cd N or /cd PATH picks one\n  /folders      authorized folders; /authorize [PATH] adds one\n  /diff         changes of the session; /worktree moves it into a worktree of its own\n  /commit, /mr  commit, merge request (they are skills)\n  /providers, /models, /model   providers, models kept, model of each role\n  /site [--bind IP] [--port N] [--public-url ADDRESS]  follow-up site: where it is, move it, publish it\n  /captures     takes screenshots now\n  @path         in a message: attaches that file (image, PDF, text…)\n  /remote       remote access: state; open, close, pair [NAME], revoke NAME\n  Tab           completes a command and its options\n  /connect ADDRESS [TOKEN]  attach this screen to a remote Serge Code\n  /help         this list\n  /quit         leave this screen (the service keeps running)",
         ),
         Msg::QueuedHint => ("en attente — /go pour lancer", "queued — /go to start"),
         Msg::FromAnotherScreen => ("depuis un autre écran", "from another screen"),
@@ -150,6 +160,7 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::ModeIs => ("mode :", "mode:"),
         Msg::NoSessions => ("Aucune session.", "No session."),
         Msg::WorktreeForNext => ("La session qui commencera au prochain message travaillera dans son propre worktree.", "The session that starts with the next message will work in a worktree of its own."),
+        Msg::QuestionGone => ("Cette question n'attend plus de réponse.", "This question is no longer waiting for an answer."),
         Msg::NoSession => ("Pas de session ouverte : écris un message pour en commencer une.", "No open session: write a message to start one."),
         Msg::SessionOpened => ("session", "session"),
         Msg::SessionRemoved => ("Session supprimée.", "Session deleted."),
@@ -229,6 +240,15 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::Attached => ("joint :", "attached:"),
         Msg::NoFile => ("fichier introuvable :", "file not found:"),
         Msg::SiteAt => ("Site de suivi :", "Follow-up site:"),
+        Msg::SitePublic => ("adresse publique :", "public address:"),
+        Msg::SiteLocalOnly => ("Il n'écoute que sur cette machine.", "It listens on this machine only."),
+        Msg::SiteOpenNetworks => ("Il écoute sur les réseaux de cette machine, sans mot de passe : à vous de le protéger s'il est publié.", "It listens on the networks of this machine, without a password: protecting it is up to you if it is published."),
+        Msg::SiteOff => ("Le site de suivi est désactivé dans la configuration ([site] enabled).", "The follow-up site is disabled in the configuration ([site] enabled)."),
+        Msg::SiteUsage => ("Pour le déplacer ou le publier : site [--bind IP] [--port N] [--public-url ADRESSE]", "To move or publish it: site [--bind IP] [--port N] [--public-url ADDRESS]"),
+        Msg::RemoteNext => ("Ensuite : pair [NOM] donne un jeton pour un appareil · revoke NOM en oublie un · close ferme tout", "Next: pair [NAME] gives a token for one device · revoke NAME forgets one · close closes everything"),
+        Msg::RemoteNextOpen => ("Pour ouvrir : open [--bind IP] [--port N] [--address ADRESSE], ou directement pair [NOM] qui ouvre et donne un jeton", "To open: open [--bind IP] [--port N] [--address ADDRESS], or pair [NAME] straight away, which opens and gives a token"),
+        Msg::Folders => ("Dossiers autorisés :", "Authorized folders:"),
+        Msg::NoFolder => ("Aucun dossier autorisé. /autoriser [CHEMIN] en autorise un (par défaut : le dossier courant).", "No authorized folder. /authorize [PATH] authorizes one (default: the current folder)."),
         Msg::LoadUsage => ("Donne le numéro d'une session de /sessions.", "Give the number of a session from /sessions."),
     };
     match lang {

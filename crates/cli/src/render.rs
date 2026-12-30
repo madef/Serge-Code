@@ -25,6 +25,10 @@ pub struct Renderer {
     /// A question waiting for an answer on this screen, and its suggested
     /// answers. No suggestion list at all: it asks for a yes or a no.
     pub question: Option<(u64, Option<Vec<String>>)>,
+    /// Every question still waiting, oldest first, with what was shown for
+    /// it: two developers may ask at the same time, and a session may be
+    /// loaded while it waits for an answer.
+    waiting: Vec<(u64, Option<Vec<String>>, Vec<String>)>,
     /// Address of the follow-up site, as this screen must show it.
     pub site: Option<String>,
 }
@@ -46,6 +50,7 @@ impl Renderer {
             cost: 0.0,
             cost_unknown: false,
             question: None,
+            waiting: Vec::new(),
             site: None,
         }
     }
@@ -110,7 +115,31 @@ impl Renderer {
     }
 
     /// The lines to print for one message of the service.
+    /// A question that no longer waits: answered, withdrawn, or refused by the service.
+    pub fn forget_question(&mut self, id: u64) {
+        self.waiting.retain(|(waiting, _, _)| *waiting != id);
+        self.question = self.waiting.first().map(|(id, choices, _)| (*id, choices.clone()));
+    }
+
+    /// The questions that were waiting when a session was loaded, shown
+    /// again as they would have been live: they can be answered from here.
+    pub fn questions_again(&self) -> Vec<String> {
+        self.waiting.iter().flat_map(|(_, _, shown)| shown.clone()).collect()
+    }
+
     pub fn handle(&mut self, message: &ServerMessage) -> Vec<String> {
+        let mut out = self.handle_one(message);
+        // The last line of what a loaded session had already lived: what it
+        // still asks is put again, as a question one can answer.
+        if let ServerMessage::Event { event, .. } = message {
+            if self.replay_until > 0 && event.seq == self.replay_until {
+                out.extend(self.questions_again());
+            }
+        }
+        out
+    }
+
+    fn handle_one(&mut self, message: &ServerMessage) -> Vec<String> {
         let mut out = Vec::new();
         let event = match message {
             ServerMessage::Reply { .. } => return out,
@@ -131,27 +160,29 @@ impl Renderer {
             EventKind::SessionCreated { .. } | EventKind::TitleChanged { .. } => {}
             EventKind::Question { id, text, path, options } => {
                 self.flush(&mut out);
+                let (choices, shown) = match path {
+                    Some(path) => (None, vec![format!("{}\n  {}\n{}", t(self.lang, Msg::AskWrite), path.display(), t(self.lang, Msg::AskWriteHow))]),
+                    None => {
+                        let mut shown = vec![format!("❓ {text}")];
+                        shown.extend(options.iter().enumerate().map(|(index, option)| format!("  {}. {option}", index + 1)));
+                        shown.push(self.dim(t(self.lang, Msg::AskAnswerHow)));
+                        (Some(options.clone()), shown)
+                    }
+                };
                 if replay {
                     out.push(self.dim(&format!("? {text}")));
-                } else if let Some(path) = path {
-                    self.question = Some((*id, None));
-                    out.push(format!("{}\n  {}\n{}", t(self.lang, Msg::AskWrite), path.display(), t(self.lang, Msg::AskWriteHow)));
                 } else {
-                    self.question = Some((*id, Some(options.clone())));
-                    out.push(format!("❓ {text}"));
-                    for (index, option) in options.iter().enumerate() {
-                        out.push(format!("  {}. {option}", index + 1));
-                    }
-                    out.push(self.dim(t(self.lang, Msg::AskAnswerHow)));
+                    out.extend(shown.clone());
                 }
+                self.waiting.push((*id, choices, shown));
+                self.question = self.waiting.first().map(|(id, choices, _)| (*id, choices.clone()));
             }
             EventKind::Answered { id, allow, text } => {
-                if self.question.as_ref().map(|(waiting, _)| waiting == id).unwrap_or(false) {
-                    self.question = None;
-                }
+                self.forget_question(*id);
                 match (allow, text) {
                     (Some(allow), _) => out.push(self.dim(t(self.lang, if *allow { Msg::Answered } else { Msg::Refused }))),
                     (None, Some(text)) => out.push(self.dim(&format!("→ {text}"))),
+                    // Withdrawn: the work stopped before anyone answered.
                     _ => {}
                 }
             }
@@ -240,6 +271,9 @@ impl Renderer {
                 out.push(self.dim(&line));
             }
             EventKind::TurnEnded { reason, usage, cost_usd, by_role } => {
+                // Whatever the journal says, a turn that ended waits for nothing.
+                self.waiting.clear();
+                self.question = None;
                 self.flush(&mut out);
                 self.streamed = false;
                 self.working = false;
@@ -348,6 +382,31 @@ mod tests {
         let review = r.handle(&event(4, EventKind::Review { approved: false, remarks: vec!["a.py: off by one".into()] }));
         assert_eq!(review, ["  ✗ relecture : à reprendre", "    - a.py: off by one"]);
         assert_eq!(r.handle(&event(5, EventKind::Review { approved: true, remarks: vec![] })), ["  ✓ relecture : accord"]);
+    }
+
+    #[test]
+    fn questions_survive_a_load_and_do_not_outlive_their_turn() {
+        let mut r = Renderer::new(Lang::En, false);
+        // Two developers ask at the same time: both stay answerable, oldest first.
+        r.handle(&event(1, EventKind::Question { id: 1, text: "x".into(), path: Some("/srv/a".into()), options: vec![] }));
+        r.handle(&event(2, EventKind::Question { id: 2, text: "x".into(), path: Some("/srv/b".into()), options: vec![] }));
+        assert_eq!(r.question, Some((1, None)));
+        r.handle(&event(3, EventKind::Answered { id: 1, allow: Some(true), text: None }));
+        assert_eq!(r.question, Some((2, None)));
+        // Withdrawn by the service when the work stops.
+        r.handle(&event(4, EventKind::Answered { id: 2, allow: None, text: None }));
+        assert!(r.question.is_none());
+
+        // A session loaded while it asks: the question is shown again at the end of the replay.
+        let mut r = Renderer::new(Lang::En, false);
+        r.replay_until = 6;
+        r.handle(&event(5, EventKind::Question { id: 3, text: "Blue or red?".into(), path: None, options: vec![] }));
+        let last = r.handle(&event(6, EventKind::ToolCall { call_id: "c".into(), name: "x".into(), summary: "y".into() }));
+        assert!(last.iter().any(|line| line.contains("Blue or red?")), "{last:?}");
+        assert_eq!(r.question, Some((3, Some(vec![]))));
+        // A turn that ended waits for nothing, whatever was left.
+        r.handle(&event(7, EventKind::TurnEnded { reason: EndReason::Stopped, usage: Usage::default(), cost_usd: None, by_role: Vec::new() }));
+        assert!(r.question.is_none());
     }
 
     #[test]

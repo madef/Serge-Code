@@ -31,6 +31,8 @@ pub struct Service {
     shared: Arc<Shared>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     pub shutdown: CancellationToken,
+    /// The follow-up site while it listens.
+    pub(crate) site: tokio::sync::Mutex<Option<crate::site::Listening>>,
 }
 
 /// Opens the local socket. A socket left by a dead service is replaced; a
@@ -82,7 +84,7 @@ impl Service {
                 Err(error) => tracing::warn!("session {} left aside: {error:#}", entry.path().display()),
             }
         }
-        Ok(Arc::new(Self { remote: Default::default(), shared, sessions: Mutex::new(sessions), shutdown: CancellationToken::new() }))
+        Ok(Arc::new(Self { remote: Default::default(), shared, sessions: Mutex::new(sessions), shutdown: CancellationToken::new(), site: Default::default() }))
     }
 
     /// Reads the configuration and the keys, then builds the service.
@@ -98,7 +100,7 @@ impl Service {
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
-        crate::site::start(&self);
+        crate::site::start(&self).await;
         if self.shared.config.read().unwrap().remote.open {
             if let Err(error) = crate::remote::host::open(&self, false, Default::default()).await {
                 tracing::error!("remote access could not be opened: {error:#}");
@@ -110,12 +112,26 @@ impl Service {
                     Ok((stream, _)) => {
                         tokio::spawn(self.clone().connection(stream));
                     }
-                    Err(error) => tracing::warn!("connection refused: {error}"),
+                    Err(error) => {
+                        // Out of file descriptors, most likely: wait instead of spinning.
+                        tracing::warn!("connection refused: {error}");
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
                 },
                 _ = self.shutdown.cancelled() => break,
             }
         }
         let _ = crate::remote::host::close_listener(&self);
+        // The turns under way are stopped and given the time to write where
+        // they are: the conversation they leave can be taken up again.
+        let sessions = self.sessions();
+        for session in &sessions {
+            session.stop();
+        }
+        let patience = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sessions.iter().any(|s| s.info().working) && tokio::time::Instant::now() < patience {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let _ = std::fs::remove_file(&self.shared.paths.socket);
     }
 
@@ -209,6 +225,7 @@ impl Service {
         let local_only = matches!(
             body,
             RequestBody::Shutdown
+                | RequestBody::SiteSet { .. }
                 | RequestBody::RemoteOpen { .. }
                 | RequestBody::RemoteClose
                 | RequestBody::RemotePair { .. }
@@ -438,6 +455,12 @@ impl Service {
                 if let Some(follow) = follows.remove(&session) {
                     follow.abort();
                 }
+                // The turn under way is given the time to stop: it would
+                // otherwise write into the folder while it is being deleted.
+                let patience = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                while removed.info().working && tokio::time::Instant::now() < patience {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
                 std::fs::remove_dir_all(removed.dir())?;
                 Ok(Value::Null)
             }
@@ -457,6 +480,7 @@ impl Service {
                 let roots = self.shared.config.read().unwrap().allowed_roots();
                 Ok(json!({"projects": crate::remote::projects(&roots)}))
             }
+            RequestBody::SiteSet { bind, port, public_url } => crate::site::set(self, bind, port, public_url).await,
             RequestBody::RemoteStatus => crate::remote::host::status(self),
             RequestBody::RemoteOpen { bind, port, address } => crate::remote::host::open(self, true, crate::remote::host::Listen { bind, port, address }).await,
             RequestBody::RemoteClose => crate::remote::host::close(self),

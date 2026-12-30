@@ -183,6 +183,17 @@ async fn baseline(cwd: &Path) -> Option<Baseline> {
     Some(Baseline { commit, untracked })
 }
 
+/// The first bytes of a regular file, at most `limit` of them.
+async fn read_start(path: &std::path::Path, limit: u64) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    if !tokio::fs::symlink_metadata(path).await.ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path).await.ok()?.take(limit).read_to_end(&mut bytes).await.ok()?;
+    Some(bytes)
+}
+
 /// Folders and files that tools leave behind and that are nobody's work: a
 /// reviewer shown them wastes its time on them, or refuses good work for them.
 fn is_artefact(path: &str) -> bool {
@@ -206,8 +217,9 @@ async fn changes(cwd: &Path, base: &Baseline) -> (String, String) {
             continue;
         }
         stat.push_str(&format!(" {file} (new file)\n"));
-        let content = match tokio::fs::read(cwd.join(&file)).await {
-            Ok(bytes) if !bytes.iter().take(8192).any(|b| *b == 0) => String::from_utf8_lossy(&bytes).chars().take(20_000).collect(),
+        // Only the beginning is read: a command may have left a file of several gigabytes.
+        let content = match read_start(&cwd.join(&file), 80_000).await {
+            Some(bytes) if !bytes.iter().take(8192).any(|b| *b == 0) => String::from_utf8_lossy(&bytes).chars().take(20_000).collect(),
             _ => "[binary or unreadable]".to_string(),
         };
         diff.push_str(&format!("\n--- new file: {file} ---\n{content}\n"));

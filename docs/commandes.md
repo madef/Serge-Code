@@ -23,6 +23,7 @@ Entre crochets : facultatif. En majuscules : une valeur à donner.
 | `serge-code service uninstall` | | Retire le service permanent |
 | `serge-code folder add [CHEMIN]` | | Autorise un dossier et ses sous-dossiers (par défaut le dossier courant) |
 | `serge-code folder list` | | Liste les dossiers autorisés |
+| `serge-code site` | `[--bind IP]` `[--port N]` `[--public-url ADRESSE]` | Sans option : où est le site de suivi. `--bind` : `127.0.0.1` par défaut (cette machine seulement), `0.0.0.0` pour tous ses réseaux. `--port` : 4781 par défaut. `--public-url` : l'adresse sous laquelle un tunnel ou un proxy le publie ; `""` l'oublie. Voir « Publier le site de suivi » |
 | `serge-code provider add` | | Ajoute un fournisseur de modèles. Pose les questions une à une : d'où vient la clé, le nom, la clé (saisie masquée), puis les modèles à garder |
 | `serge-code provider list` | | Liste les fournisseurs et dit si chacun a sa clé |
 | `serge-code provider remove NOM` | | Retire un fournisseur |
@@ -54,6 +55,8 @@ marchent tous les deux.
 | `/remove` | | Supprime la session courante |
 | `/projets` (`/projects`) | | Liste les dépôts Git des dossiers autorisés, numérotés |
 | `/cd CHEMIN` ou `/cd N` | un chemin, ou un numéro de `/projets` | Change le dossier où la prochaine session travaillera |
+| `/dossiers` (`/folders`) | | Liste les dossiers autorisés |
+| `/autoriser [CHEMIN]` (`/authorize`) | un chemin ; par défaut le dossier courant | Autorise un dossier et ses sous-dossiers |
 
 ### Travail
 
@@ -102,7 +105,7 @@ session, puis le projet, puis la configuration générale.
 
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
-| `/site` | | Donne l'adresse du site de suivi |
+| `/site [--bind IP] [--port N] [--public-url ADRESSE]` | comme `serge-code site` | Sans option : où est le site de suivi ; avec : le déplace ou le publie |
 | `/captures` | | Prend maintenant des captures des pages du projet, visibles sur le site |
 
 ### Accès distant
@@ -145,6 +148,14 @@ Les réglages sont dans `~/.config/serge-code/config.toml`, et ce qu'un projet
 déclare dans `.serge-code/project.toml` à sa racine. Les deux sont décrits
 dans le [README](../README.md#configuration).
 
+## La touche Tab
+
+Dans la console, Tab complète une commande (`/rem` puis Tab propose `/remove`
+et `/remote`), puis ce qu'elle accepte : `/remote ` puis Tab liste `open`,
+`close`, `pair`, `revoke`, `status` ; `/remote open --` liste ses options.
+Les skills se complètent comme les commandes. Après `/remote` et `/site`,
+l'écran rappelle ce qu'on peut taper ensuite.
+
 ## Ouvrir l'accès distant, pas à pas
 
 Par défaut, le port n'écoute que sur la machine elle-même : rien n'est exposé
@@ -181,3 +192,22 @@ Ensuite : `serge-code remote` liste les appareils et montre qui est connecté,
 `serge-code remote revoke NOM` en oublie un, `serge-code remote close` ferme
 tout. Un appareil retient un hôte par son adresse : si l'adresse change, il
 s'associe de nouveau avec un nouveau jeton.
+
+## Publier le site de suivi
+
+Le site montre les avant-après, les documents et les maquettes des projets,
+jamais une conversation. Il n'a **aucun mot de passe** et n'écoute par défaut
+que sur la machine elle-même.
+
+```
+serge-code site
+serge-code site --bind 0.0.0.0 --public-url https://suivi.example.org
+```
+
+La première commande dit où il est. La seconde le fait écouter sur les
+réseaux de la machine et note l'adresse sous laquelle un tunnel ou un proxy le
+publie : c'est celle que reçoivent les écrans distants. Le protéger est à
+votre charge : placez devant ce nom la page de connexion de votre tunnel ou de
+votre proxy. Le site ne répond que s'il est demandé par une adresse IP, par
+`localhost` ou par le nom donné à `--public-url` ; sous un autre nom, il
+répond 403.

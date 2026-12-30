@@ -226,7 +226,13 @@ pub enum EventKind {
     /// The session now works in another folder (a worktree).
     FolderChanged { cwd: PathBuf },
     /// Before/after screenshots are ready on the follow-up site, at this path.
-    Captures { path: String, pages: usize },
+    Captures {
+        path: String,
+        pages: usize,
+        /// The version of the session these screenshots are: 0 is the project as it was found.
+        #[serde(default)]
+        version: u32,
+    },
     Unqueued { id: u64 },
     TurnStarted { messages: Vec<u64>, model: String, mode: Mode },
     AssistantText { text: String },

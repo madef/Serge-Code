@@ -107,7 +107,7 @@ session, puis le projet, puis la configuration générale.
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
 | `/site [--bind IP] [--port N] [--public-url ADRESSE]` | comme `serge-code site` | Sans option : où est le site de suivi ; avec : le déplace ou le publie |
-| `/captures` | | Prend maintenant des captures des pages du projet, visibles sur le site |
+| `/captures` | | Prend maintenant une version des captures des pages du projet, visible sur le site |
 
 ### Accès distant
 
@@ -234,12 +234,22 @@ s'associe de nouveau avec un nouveau jeton.
 
 ## Publier le site de suivi
 
-Le site montre les avant-après, les documents et les maquettes des projets,
-jamais une conversation. Chaque page garde la liste des projets sur le côté.
-Les captures se comparent dans une visionneuse : on choisit la page, la
-largeur (téléphone, tablette, bureau) et les versions, puis on les voit côte
-à côte, ou deux à la fois sous une réglette qui se déplace à la souris, au
-doigt ou aux flèches. Les documents s'ouvrent dans un lecteur avec leur
+Le site montre les captures des pages, les documents et les maquettes des
+projets, jamais une conversation. Chaque page garde la liste des projets sur
+le côté.
+
+Les captures sont prises par Serge Code lui-même, sous forme de versions
+d'une session : V0 est le projet avant le premier changement de la session,
+V1 ses pages après le premier changement, V2 après le suivant. Un changement
+qui ne modifie aucune page n'ajoute pas de version. Rien n'est ajouté au
+projet pour cela : des pages HTML simples sont trouvées et servies par Serge
+Code, et un projet qu'il faut lancer est décrit une fois par le modèle
+(gardé dans les données de Serge Code). `/captures` prend une version à la
+demande. Dans la visionneuse, on choisit les versions (autant qu'on veut),
+les écrans (autant de pages qu'on veut), la largeur (téléphone, tablette,
+bureau), puis on les voit côte à côte, ou deux versions sous une réglette
+qui se déplace à la souris, au doigt ou aux flèches. Ouvrir une version la
+montre à côté de la précédente, sur les écrans qu'elle a changés. Les documents s'ouvrent dans un lecteur avec leur
 sommaire. Il n'a **aucun mot de passe** et n'écoute par défaut
 que sur la machine elle-même.
 

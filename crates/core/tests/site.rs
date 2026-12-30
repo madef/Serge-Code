@@ -243,31 +243,34 @@ async fn screenshots_are_compared_across_the_sessions_of_a_project() {
     shot(&first, 2, "after", "contact-1440.png");
     shot(&second, 1, "after", "home-390.png");
 
-    // The page of a session: its sets, each at the place the console's link points at.
+    // The page of a session: its versions. Sets kept by earlier releases
+    // became versions: the first before is V0, each after the next one.
     let (status, page) = get(&format!("{}/s/{first}", site.address)).await;
     assert_eq!(status, 200);
-    assert!(page.contains("data-viewer=") && page.contains("id=\"set-1\"") && page.contains("id=\"set-2\""), "{page}");
-    assert!(page.contains(&format!("/s/{first}/captures/1/before/home-390.png")) && page.contains(&format!("/s/{first}/captures/2/after/contact-1440.png")), "{page}");
+    assert!(page.contains("data-viewer=") && page.contains("id=\"v0\"") && page.contains("id=\"v2\"") && !page.contains("id=\"v3\""), "{page}");
+    assert!(page.contains(&format!("/s/{first}/captures/v0/home-390.png")) && page.contains(&format!("/s/{first}/captures/v2/contact-1440.png")), "{page}");
     assert!(!page.contains(&second), "{page}");
 
-    // The page of the project: every set of its sessions, the one in a worktree included.
+    // The page of the project: the versions of each of its sessions, the one in a worktree included.
     let (status, page) = get(&format!("{}/p/compare?dir={dir}", site.address)).await;
     assert_eq!(status, 200);
-    for set in [format!("id=\"set-{first}-1\""), format!("id=\"set-{first}-2\""), format!("id=\"set-{second}-1\"")] {
-        assert!(page.contains(&set), "{set}: {page}");
+    for version in [format!("id=\"v0-{first}\""), format!("id=\"v2-{first}\""), format!("id=\"v0-{second}\"")] {
+        assert!(page.contains(&version), "{version}: {page}");
     }
     let (_, page) = get(&format!("{}/p?dir={dir}", site.address)).await;
     assert!(page.contains(&first) && page.contains(&second), "{page}");
 
-    // A screenshot is an image of a set, and nothing else in the session's folder.
-    let answer = reqwest::get(format!("{}/s/{first}/captures/1/before/home-390.png", site.address)).await.unwrap();
+    // A screenshot is an image of a version, and nothing else in the session's folder.
+    let answer = reqwest::get(format!("{}/s/{first}/captures/v0/home-390.png", site.address)).await.unwrap();
     assert_eq!((answer.status().as_u16(), answer.headers().get("content-type").unwrap().to_str().unwrap()), (200, "image/png"));
     for path in [
-        format!("/s/{first}/captures/1/other/home-390.png"),
-        format!("/s/{first}/captures/1/before/..%2F..%2F..%2Fjournal.jsonl"),
-        format!("/s/{first}/captures/1/before/..%2F..%2F2%2Fafter%2Fcontact-1440.png"),
-        format!("/s/{first}/captures/3/after/home-390.png"),
-        "/s/nobody/captures/1/before/home-390.png".to_string(),
+        format!("/s/{first}/captures/0/home-390.png"),
+        format!("/s/{first}/captures/v0/index.json"),
+        format!("/s/{first}/captures/v0/..%2F..%2Fjournal.jsonl"),
+        format!("/s/{first}/captures/v0/..%2Fv2%2Fcontact-1440.png"),
+        format!("/s/{first}/captures/..%2Fcaptures%2Fv0/home-390.png"),
+        format!("/s/{first}/captures/v3/home-390.png"),
+        "/s/nobody/captures/v0/home-390.png".to_string(),
     ] {
         let (status, _) = get(&format!("{}{path}", site.address)).await;
         assert_eq!(status, 404, "{path}");

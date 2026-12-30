@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 (2026-12-30)
+
+- Screenshots are versions of a session, no longer before/after pairs: V0
+  is the project before the session's first change, V1 its pages after the
+  first change, V2 after the next. A change that alters no page adds no
+  version. Sets kept by earlier releases become versions.
+- They are taken without anything added to the project, by a model working
+  alone as well as by a team. Plain HTML pages are found and served by Serge
+  Code itself; for a project that must be started, the model says how once
+  with its new `set_preview` tool, kept in Serge Code's data. A `[preview]`
+  section in `.serge-code/project.toml` still wins.
+- The viewer of the site compares any number of versions on any number of
+  screens, side by side or two versions under the divider; on a project it
+  first lets you choose the session. Opening a version shows it next to the
+  one before, on the screens it changed.
+- Protocol: the `captures` event and the answer to `capture` carry
+  `version`; screenshots are at `/s/<session>/captures/v<n>/<file>`.
+
 ## 0.3.2 (2026-12-30)
 
 - The models know the follow-up site: its address as the user reaches it

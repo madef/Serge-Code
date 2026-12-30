@@ -240,9 +240,9 @@ impl Renderer {
             }
             EventKind::Compacted { tokens } => out.push(self.dim(&format!("⇣ {} {}", t(self.lang, Msg::Compacted), number(self.lang, *tokens)))),
             EventKind::FolderChanged { cwd } => out.push(self.dim(&format!("{} {}", t(self.lang, Msg::FolderNow), cwd.display()))),
-            EventKind::Captures { path, pages } => {
+            EventKind::Captures { path, pages, version } => {
                 let base = self.site.clone().unwrap_or_default();
-                out.push(format!("{} {pages} · {base}{path}", t(self.lang, Msg::CapturesReady)));
+                out.push(format!("{} V{version} · {pages} · {base}{path}", t(self.lang, Msg::CapturesReady)));
             }
             EventKind::Queued { id, text, attachments } => {
                 for joined in attachments {

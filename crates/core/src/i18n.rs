@@ -266,7 +266,7 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::Refused => ("Refusé.", "Refused."),
         Msg::Compacted => ("conversation résumée pour faire de la place, jetons avant :", "conversation summarized to make room, tokens before:"),
         Msg::FolderNow => ("la session travaille maintenant dans", "the session now works in"),
-        Msg::CapturesReady => ("captures avant-après :", "before/after screenshots:"),
+        Msg::CapturesReady => ("captures :", "screenshots:"),
         Msg::NoDiff => ("Aucun changement.", "No change."),
         Msg::ProviderAddHow => ("Pour ajouter un fournisseur avec sa clé (saisie masquée), lance dans un terminal : serge-code provider add", "To add a provider with its key (hidden input), run in a terminal: serge-code provider add"),
         Msg::ProviderKey => ("clé présente", "key present"),

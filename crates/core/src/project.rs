@@ -1,7 +1,7 @@
 //! What a project declares about itself, in `.serge-code/project.toml`: how to
 //! show it running, and what its follow-up page offers.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -14,13 +14,20 @@ pub struct Project {
 }
 
 /// How to see the application: where it answers, and which pages to follow.
-#[derive(Debug, Clone, Deserialize)]
+/// Written here by hand, it wins over what Serge Code finds or was told
+/// (see `preview`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Preview {
     /// Command that starts the application, when Serge Code must start it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
     /// Address where the application answers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// A folder of plain pages, relative to the project ("." for the project
+    /// itself): Serge Code serves it itself, nothing has to be started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<String>,
     /// Pages to screenshot, as paths after the address.
     #[serde(default = "root_page")]
     pub pages: Vec<String>,
@@ -29,11 +36,11 @@ pub struct Preview {
     pub widths: Vec<u32>,
 }
 
-fn root_page() -> Vec<String> {
+pub(crate) fn root_page() -> Vec<String> {
     vec!["/".into()]
 }
 
-fn usual_widths() -> Vec<u32> {
+pub(crate) fn usual_widths() -> Vec<u32> {
     vec![390, 768, 1440]
 }
 
@@ -133,7 +140,7 @@ fn has_kind(path: &Path, extensions: &[&str]) -> bool {
     path.extension().and_then(|e| e.to_str()).map(|e| extensions.contains(&e.to_lowercase().as_str())).unwrap_or(false)
 }
 
-fn collect(folder: &Path, base: &Path, extensions: &[&str], depth: usize, found: &mut Vec<PathBuf>) {
+pub(crate) fn collect(folder: &Path, base: &Path, extensions: &[&str], depth: usize, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };

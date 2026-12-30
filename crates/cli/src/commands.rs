@@ -94,7 +94,7 @@ pub const COMMANDS: &[Command] = &[
             Sub { name: "--public-url", usage: "URL", about: ("adresse sous laquelle un tunnel le publie", "address a tunnel publishes it at") },
         ],
     },
-    Command { name: "captures", usage: "", about: ("prend maintenant des captures des pages du projet", "takes screenshots of the project's pages now"), subs: &[] },
+    Command { name: "captures", usage: "", about: ("prend maintenant une version des captures des pages du projet", "takes a version of the screenshots of the project's pages now"), subs: &[] },
     Command {
         name: "remote",
         usage: "[open|pair|revoke|close]",

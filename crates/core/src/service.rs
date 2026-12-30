@@ -106,6 +106,7 @@ impl Service {
     pub fn from_disk(paths: Paths) -> Result<Arc<Self>> {
         let config = Config::load(&paths)?;
         crate::prompt::set_memory_dir(paths.config_dir.join("memory"));
+        crate::prompt::set_previews_dir(paths.previews_dir());
         crate::prompt::set_language(match crate::i18n::Lang::detect(config.language.as_deref()) {
             crate::i18n::Lang::Fr => "French",
             crate::i18n::Lang::En => "English",

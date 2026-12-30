@@ -443,19 +443,29 @@ impl Session {
         (roles, Value::Object(origin))
     }
 
-    /// Takes screenshots of the project's pages now, as a new set on the follow-up site.
-    pub async fn capture(&self) -> Result<Value> {
+    /// What keeps the versions of this session's screenshots.
+    fn watch(self: &Arc<Self>) -> crate::captures::Watch {
+        let session = self.clone();
+        crate::captures::Watch::new(self.dir.clone(), self.shared.paths.previews_dir(), Arc::new(move |kind| session.emit(kind)))
+    }
+
+    /// Takes screenshots of the project's pages now, as the next version of
+    /// the session on the follow-up site.
+    pub async fn capture(self: &Arc<Self>) -> Result<Value> {
         let cwd = self.cwd();
-        let preview = crate::project::Project::load(&cwd).preview.context("no_preview: the project does not say how to show itself (.serge-code/project.toml, [preview] url = …)")?;
-        let set = crate::captures::next_set(&self.dir);
+        let preview = crate::preview::of(&self.shared.paths.previews_dir(), &cwd).context("no_preview: Serge Code does not know how to show this project. Ask the model to set it: it only has to be said once.")?;
         let tools = {
             let config = self.shared.config.read().unwrap();
             ToolContext { sandbox: self.sandbox(&config), ..ToolContext::new(cwd.clone(), config.allowed_roots(), Access::Full) }
         };
-        let pages = crate::captures::take(&tools, &preview, &set, "after", &CancellationToken::new()).await?;
-        let path = format!("/s/{}#set-{}", self.id, set.file_name().and_then(|n| n.to_str()).unwrap_or(""));
-        self.emit(EventKind::Captures { path: path.clone(), pages });
-        Ok(json!({"path": path, "pages": pages}))
+        let taken = crate::captures::record(&tools, &preview, &self.dir, &CancellationToken::new()).await?;
+        let path = format!("/s/{}#v{}", self.id, taken.version);
+        if taken.new {
+            self.emit(EventKind::Captures { path: path.clone(), pages: taken.shots, version: taken.version });
+        } else {
+            self.emit(EventKind::Notice { text: format!("the pages look exactly as in version {}: no new version", taken.version) });
+        }
+        Ok(json!({"path": path, "pages": taken.shots, "version": taken.version, "new": taken.new}))
     }
 
     /// The summarizer of conversations for a model: the `summary` role when it
@@ -522,6 +532,7 @@ impl Session {
                 sandbox: self.sandbox(&config),
                 frozen: self.frozen.clone(),
                 memory_dir: Some(self.shared.paths.config_dir.join("memory")),
+                watch: Some(self.watch()),
                 ..ToolContext::new(inner.cwd.clone(), roots.clone(), Access::of(inner.mode))
             };
             let queued: Vec<Waiting> = std::mem::take(&mut inner.queue);
@@ -540,7 +551,7 @@ impl Session {
             inner.running = Some(cancel.clone());
             inner.go_again = false;
             let work = if team {
-                Work::Team(Box::new(Chain { providers, config, tools, cancel, session_dir: Some(self.dir.clone()), start_tokens: inner.context_tokens }))
+                Work::Team(Box::new(Chain { providers, config, tools, cancel, start_tokens: inner.context_tokens }))
             } else {
                 let system = Message::System { content: system_prompt(&inner.cwd, &roots, inner.mode, &skills::listing(&found)) };
                 match inner.history.first_mut() {
@@ -560,10 +571,12 @@ impl Session {
             let (reason, roles, context_tokens) = match work {
                 Work::Team(chain) => {
                     let outcome = run_chain(&chain, &mut history, &*session).await;
+                    shots_at_the_end(&chain.tools, &chain.cancel).await;
                     (outcome.reason, outcome.roles, outcome.context_tokens)
                 }
                 Work::Solo(turn, model) => {
                     let outcome = run_turn(&turn, &mut history, &*session).await;
+                    shots_at_the_end(&turn.tools, &turn.cancel).await;
                     let mut roles = vec![RoleUsage { role: "solo".into(), cost_usd: catalog::cost_usd(&model, &outcome.usage), model, usage: outcome.usage }];
                     if let (Some(compaction), true) = (&turn.compaction, outcome.summary_usage.requests > 0) {
                         let cost_usd = catalog::cost_usd(&compaction.reference, &outcome.summary_usage);
@@ -613,6 +626,14 @@ impl Session {
         if again {
             self.go();
         }
+    }
+}
+
+/// What the turn changed without the pages having been photographed since
+/// becomes the next version, unless the user stopped the work.
+async fn shots_at_the_end(tools: &ToolContext, cancel: &CancellationToken) {
+    if let (Some(watch), false) = (&tools.watch, cancel.is_cancelled()) {
+        watch.after_change(tools, cancel).await;
     }
 }
 

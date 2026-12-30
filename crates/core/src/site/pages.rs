@@ -40,7 +40,7 @@ impl World {
     }
 
     fn sets(&self, number: usize) -> String {
-        self.count(number, ("série de captures", "séries de captures"), ("set of screenshots", "sets of screenshots"))
+        self.count(number, ("version des captures", "versions des captures"), ("version of the screenshots", "versions of the screenshots"))
     }
 
     /// What a session is doing, as a dot and a word. Nothing of what is said in it.
@@ -66,7 +66,7 @@ impl World {
             let (dot, word) = self.state(seen);
             let badge = word.map(|word| format!("<span class=\"badge is-accent\">{word}</span>")).unwrap_or_default();
             let project = if with_project { format!("<span class=\"row-project\">{}</span>", esc(&name_of(&seen.home))) } else { String::new() };
-            let sets = shots::sets(&shots::of_session(&seen.session));
+            let sets = shots::of_session(&seen.session).len();
             let shots = if sets > 0 { format!("{}{sets}", icon("compare")) } else { String::new() };
             rows.push_str(&format!(
                 "<li><a class=\"row\" href=\"/s/{id}\"><span class=\"row-id\"><span class=\"{dot}\"></span><code>{id}</code>{badge}</span>{project}<span class=\"row-path\" title=\"{full}\">{moved}{folder}</span><span class=\"row-count\" title=\"{sets_title}\">{shots}</span><span class=\"row-time\">{time}</span>{chevron}</a></li>",
@@ -89,7 +89,7 @@ pub(super) async fn home(State(service): Site) -> Response {
     let mut body = format!(
         "<header class=\"page-head\"><h1>{}</h1><p class=\"lead\">{}</p></header>",
         world.say("Projets", "Projects"),
-        world.say("Ce que la console ne montre pas : les captures avant et après chaque changement, les documents, les maquettes.", "What a console cannot show: screenshots before and after each change, documents, mock-ups.")
+        world.say("Ce que la console ne montre pas : les captures des pages, version après version, les documents, les maquettes.", "What a console cannot show: the screenshots of the pages, version after version, documents, mock-ups.")
     );
     // Projects that have screenshots come first, with what they last looked like.
     let mut cards = String::new();
@@ -103,7 +103,7 @@ pub(super) async fn home(State(service): Site) -> Response {
         let working = sessions.iter().any(|seen| seen.info.working);
         let dot = if working { format!("<span class=\"dot is-working\" title=\"{}\"></span>", world.say("au travail", "working")) } else { String::new() };
         let sessions_title = world.count(sessions.len(), ("session", "sessions"), ("session", "sessions"));
-        let cover = versions.last().and_then(|version| shots::cover(version, &shots::pages_of(&Project::load(project))).map(|file| version.address(file)));
+        let cover = versions.last().and_then(|version| shots::cover(version).map(|file| version.address(file)));
         let Some(cover) = cover else {
             let sessions = if sessions.is_empty() { String::new() } else { format!("<span class=\"tile-meta\" title=\"{sessions_title}\">{dot}{}{}</span>", icon("terminal"), sessions.len()) };
             tiles.push((
@@ -129,9 +129,9 @@ pub(super) async fn home(State(service): Site) -> Response {
             path = esc(&short(project)),
             terminal = icon("terminal"),
             sessions = sessions.len(),
-            sets_title = world.sets(shots::sets(&versions)),
+            sets_title = world.sets(versions.len()),
             compare = icon("compare"),
-            sets = shots::sets(&versions),
+            sets = versions.len(),
             time = moment(active, world.lang),
         ));
     }
@@ -171,7 +171,6 @@ struct Shown {
     mockups: Vec<PathBuf>,
     /// Every screenshot of its sessions, in the order of time.
     versions: Vec<Version>,
-    pages: Vec<(String, String)>,
 }
 
 impl Shown {
@@ -180,7 +179,7 @@ impl Shown {
         let declared = Project::load(&dir);
         let mut versions: Vec<Version> = world.sessions_of(&dir).flat_map(|seen| shots::of_session(&seen.session)).collect();
         shots::in_order(&mut versions);
-        Some(Self { documents: declared.documents(&dir), mockups: declared.mockups(&dir), pages: shots::pages_of(&declared), versions, declared, dir })
+        Some(Self { documents: declared.documents(&dir), mockups: declared.mockups(&dir), versions, declared, dir })
     }
 
     fn query(&self) -> String {
@@ -222,7 +221,7 @@ impl Shown {
         crumbs.push_str("</nav>");
         let tabs = [
             ("overview", project_address(&self.dir), "grid", world.say("Aperçu", "Overview"), None),
-            ("compare", format!("/p/compare?{}", self.query()), "compare", world.say("Avant-après", "Before/after"), Some(shots::sets(&self.versions))),
+            ("compare", format!("/p/compare?{}", self.query()), "compare", world.say("Versions", "Versions"), Some(self.versions.len())),
             ("documents", format!("/doc?{}", self.query()), "file", world.say("Documents", "Documents"), Some(self.documents.len())),
             ("mockups", format!("/p/mockups?{}", self.query()), "layout", world.say("Maquettes", "Mock-ups"), Some(self.mockups.len())),
         ];
@@ -290,23 +289,24 @@ pub(super) async fn project(State(service): Site, Query(query): Query<HashMap<St
             body.push_str(&format!("<a class=\"more\" href=\"{compare}\">{}{}</a></div>", world.say("Comparer les versions", "Compare the versions"), icon("right")));
             let anchor = last.anchor(true);
             body.push_str(&format!("<a class=\"latest\" href=\"{compare}#{}\">", esc(&anchor)));
-            for version in shown.versions.iter().filter(|v| v.session == last.session && v.set == last.set) {
-                let Some(file) = shots::cover(version, &shown.pages) else {
+            // The last version, next to the one it changed.
+            for (version, newest) in shots::earlier(&shown.versions, last).into_iter().map(|v| (v, false)).chain([(last, true)]) {
+                let Some(file) = shots::cover(version) else {
                     continue;
                 };
-                let label = if version.label == "before" { world.say("Avant", "Before") } else { world.say("Après", "After") };
-                body.push_str(&format!("<figure class=\"latest-shot\"><figcaption><span class=\"badge{}\">{label}</span></figcaption><img src=\"{}\" alt=\"{label}\" loading=\"lazy\"></figure>", if version.label == "after" { " is-accent" } else { "" }, esc(&version.address(file))));
+                let label = format!("V{}", version.number);
+                body.push_str(&format!("<figure class=\"latest-shot\"><figcaption><span class=\"badge{}\">{label}</span></figcaption><img src=\"{}\" alt=\"{label}\" loading=\"lazy\"></figure>", if newest { " is-accent" } else { "" }, esc(&version.address(file))));
             }
             body.push_str(&format!(
-                "</a><p class=\"block-note\">{} {} · <code>{}</code> · {} · {}</p>",
-                world.say("Série", "Set"),
-                last.set,
+                "</a><p class=\"block-note\">V{} · {} <code>{}</code> · {} · {}</p>",
+                last.number,
+                world.say("session", "session"),
                 esc(&last.session),
                 moment(last.time, world.lang),
-                world.sets(shots::sets(&shown.versions))
+                world.sets(shown.versions.len())
             ));
         }
-        None => body.push_str(&format!("</div>{}", shots::viewer(world.lang, &[], &shown.pages, true))),
+        None => body.push_str(&format!("</div>{}", shots::viewer(world.lang, &[], true))),
     }
     body.push_str("</section>");
 
@@ -363,8 +363,8 @@ pub(super) async fn compare(State(service): Site, Query(query): Query<HashMap<St
     let Some(shown) = Shown::of(&service, &world, &query) else {
         return not_found();
     };
-    let body = format!("{}{}", shown.head(&world, "compare", &[]), shots::viewer(world.lang, &shown.versions, &shown.pages, true));
-    let title = format!("{} · {}", world.say("Avant-après", "Before/after"), name_of(&shown.dir));
+    let body = format!("{}{}", shown.head(&world, "compare", &[]), shots::viewer(world.lang, &shown.versions, true));
+    let title = format!("{} · {}", world.say("Versions", "Versions"), name_of(&shown.dir));
     world.page(Frame { title: &title, project: Some(&shown.dir), script: true, ..Frame::default() }, &body)
 }
 
@@ -403,21 +403,24 @@ pub(super) async fn session(State(service): Site, UrlPath(id): UrlPath<String>) 
         );
     }
     fact(world.say("Dernière activité", "Last activity"), moment(seen.info.updated, world.lang));
-    fact(world.say("Captures", "Screenshots"), world.sets(shots::sets(&versions)));
+    fact(world.say("Captures", "Screenshots"), world.sets(versions.len()));
     body.push_str("</dl></header>");
-    body.push_str(&format!("<div class=\"block-head\"><h2>{}</h2></div>{}", world.say("Avant-après", "Before/after"), shots::viewer(world.lang, &versions, &shots::pages_of(&Project::load(&seen.info.cwd)), false)));
+    body.push_str(&format!("<div class=\"block-head\"><h2>{}</h2></div>{}", world.say("Versions", "Versions"), shots::viewer(world.lang, &versions, false)));
     let title = format!("{} {}", world.say("Session", "Session"), seen.info.id);
     world.page(Frame { title: &title, project: Some(&seen.home), script: true, ..Frame::default() }, &body)
 }
 
-pub(super) async fn capture(State(service): Site, UrlPath((id, set, label, file)): UrlPath<(String, u32, String, String)>) -> Response {
+pub(super) async fn capture(State(service): Site, UrlPath((id, version, file)): UrlPath<(String, String, String)>) -> Response {
     let Some(session) = service.sessions().into_iter().find(|s| s.id == id) else {
         return not_found();
     };
-    if !matches!(label.as_str(), "before" | "after") || !file.ends_with(".png") || file.contains('/') || file.contains("..") {
+    let Some(number) = version.strip_prefix('v').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<u32>().ok()) else {
+        return not_found();
+    };
+    if !file.ends_with(".png") || file.contains('/') || file.contains("..") {
         return not_found();
     }
-    match tokio::fs::read(session.dir().join("captures").join(set.to_string()).join(label).join(file)).await {
+    match tokio::fs::read(crate::captures::folder_of(session.dir(), number).join(file)).await {
         // A screenshot is written once: the viewer may go back to it without asking again.
         Ok(bytes) => ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=600")], bytes).into_response(),
         Err(_) => not_found(),

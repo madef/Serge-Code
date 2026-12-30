@@ -1,5 +1,5 @@
-//! The follow-up site: what a console cannot show. Before/after screenshots
-//! compared version by version, the documents of a project in a reader, its
+//! The follow-up site: what a console cannot show. The screenshots of the
+//! pages, compared version by version, the documents of a project in a reader, its
 //! mock-ups. Read-only, plain HTTP, local by default; whoever wants it
 //! elsewhere puts what they want in front of it. It never shows a conversation.
 //!
@@ -337,7 +337,7 @@ pub fn router(service: Arc<Service>) -> Router {
     Router::new()
         .route("/", get(pages::home))
         .route("/s/{id}", get(pages::session))
-        .route("/s/{id}/captures/{set}/{label}/{file}", get(pages::capture))
+        .route("/s/{id}/captures/{version}/{file}", get(pages::capture))
         .route("/p", get(pages::project))
         .route("/p/compare", get(pages::compare))
         .route("/p/mockups", get(pages::mockups))

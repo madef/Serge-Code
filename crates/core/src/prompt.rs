@@ -165,8 +165,8 @@ pub fn set_language(name: &'static str) {
 }
 
 const INTEGRATOR: &str = "You are the integrator in a team of coding agents: the one who looks at the pages. \
-Developers changed a web page; screenshots of it were taken before and after, at several window widths. \
-Look at every 'after' screenshot with view_image, and at the 'before' one when you need to compare. \
+Developers changed a web page; screenshots of its pages are given to you as they are now, with the ones of the version before, at several window widths. \
+Look at every 'now' screenshot with view_image, and at the 'before' one when you need to compare. \
 Judge what a careful person would see: text that overlaps or is cut, elements out of line, uneven or missing margins, \
 content wider than the window, a layout that breaks at one width, contrast too weak to read, something that moved without being asked. \
 Compare with the mock-up when the request gives one. Do not judge the code, only what is on the screen. \
@@ -184,21 +184,43 @@ pub fn set_site(address: Option<String>) {
     *SITE.write().unwrap() = address;
 }
 
-/// What the models must know of the follow-up site: it exists, it is where
-/// the user looks at results, and how screenshots get there.
-fn site() -> String {
-    let Some(address) = SITE.read().unwrap().clone() else {
-        return String::new();
-    };
-    format!(
-        "\nFollow-up site: {address} (it is how the user looks at the project: before/after screenshots, documents, mock-ups; the user may be on another machine, a phone included).\n\
-- Screenshots get there by themselves: Serge Code takes them before and after each change, and when the user types /captures, as soon as the project says how to show itself in `.serge-code/project.toml`:\n\
-  [preview]\n  url = \"http://127.0.0.1:8000\"      # where the project answers once started\n  start = \"python3 -m http.server 8000 --bind 127.0.0.1\"   # how to start it, if it is not running\n  pages = [\"/\", \"/contact\"]\n  widths = [390, 768, 1440]\n\
-  When a project has pages to look at and no such section, write it (with the project's real start command and pages) and say so.\n\
-- Never build your own before/after page or gallery, and never keep screenshots in the project for that: the site does it.\n\
+static PREVIEWS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Where Serge Code keeps how projects are shown, so that every prompt can say what is known.
+pub fn set_previews_dir(dir: std::path::PathBuf) {
+    let _ = PREVIEWS.set(dir);
+}
+
+/// What the models must know of screenshots and of the follow-up site: the
+/// versions are taken by Serge Code itself, the site is where the user
+/// looks at them, and how this project is shown, or that nobody said it yet.
+fn showing(cwd: &Path) -> String {
+    let address = SITE.read().unwrap().clone();
+    let mut text = String::from(
+        "\nScreenshots: Serge Code photographs the pages of the project by itself, as the versions of this session. Version 0 (V0) is the project as it was before the first change; V1 is what the pages look like after the first change, V2 after the next, and so on. The user picks versions and pages and compares them on the follow-up site.\n",
+    );
+    match PREVIEWS.get().and_then(|store| crate::preview::known(store, cwd)) {
+        Some((preview, source)) => {
+            let from = match source {
+                crate::preview::Source::Project => "written in .serge-code/project.toml",
+                crate::preview::Source::Told => "as a model said it earlier",
+                crate::preview::Source::Found => "found by Serge Code",
+            };
+            text.push_str(&format!("- How this project is shown ({from}): {}. If that is wrong or pages are missing, correct it with the `set_preview` tool.\n", crate::preview::describe(&preview)));
+        }
+        None => text.push_str(
+            "- Serge Code does not know how to show this project yet. If it has pages to look at, call the `set_preview` tool once, BEFORE changing anything, with the project's real start command, address and pages: version 0 is taken at that moment. Nothing is written in the project. If the project has nothing to look at in a browser, do nothing.\n",
+        ),
+    }
+    text.push_str("- Never build your own before/after page or gallery, and never keep screenshots in the project for that.\n");
+    if let Some(address) = address {
+        text.push_str(&format!(
+            "Follow-up site: {address} (it is how the user looks at the project: the versions of its screenshots, its documents, its mock-ups; the user may be on another machine, a phone included).\n\
 - Documents (README.md, docs/*.md) and mock-ups (a `maquettes/` or `mockups/` folder) of the project show there too.\n\
 - Never give the user an address on 127.0.0.1 or localhost to look at a result: they may not be on this machine. Point them to the follow-up site, {address}.\n"
-    )
+        ));
+    }
+    text
 }
 
 fn place(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
@@ -212,7 +234,7 @@ fn place(cwd: &Path, roots: &[std::path::PathBuf]) -> String {
         cwd.display(),
         if folders.is_empty() { "none".to_string() } else { folders.join(", ") },
         environment(),
-        site()
+        showing(cwd)
     )
 }
 

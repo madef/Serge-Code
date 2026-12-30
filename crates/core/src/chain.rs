@@ -23,8 +23,6 @@ pub struct Chain {
     /// What the developers may touch. The lead and the reviewer only read.
     pub tools: ToolContext,
     pub cancel: CancellationToken,
-    /// The session's own folder, where before/after screenshots are kept.
-    pub session_dir: Option<std::path::PathBuf>,
     /// Size of the lead's conversation at the end of the previous turn.
     pub start_tokens: u64,
 }
@@ -377,17 +375,26 @@ impl Delegation<'_> {
         None
     }
 
-    /// The integrator looks at the screenshots taken after the change. Returns
-    /// what the lead is told: the files, and the verdict on how the pages look.
-    async fn look(&mut self, plan: &Plan, preview: &crate::project::Preview, set: &Path) -> String {
+    /// The integrator looks at the version taken after the change, next to
+    /// the one before it. Returns what the lead is told: the files, and the
+    /// verdict on how the pages look.
+    async fn look(&mut self, plan: &Plan, taken: &crate::captures::Taken, session_dir: &Path) -> String {
+        let after = crate::captures::folder_of(session_dir, taken.version);
+        let before = taken.version.checked_sub(1).map(|earlier| crate::captures::folder_of(session_dir, earlier));
+        let pages = crate::captures::index_of(&after).pages;
         let mut files = String::new();
-        for page in &preview.pages {
-            for width in &preview.widths {
-                let (before, after) = (set.join(crate::captures::file_of("before", page, *width)), set.join(crate::captures::file_of("after", page, *width)));
-                files.push_str(&format!("- page {page} at {width}px: after {}, before {}\n", after.display(), before.display()));
+        let mut shots: Vec<String> = std::fs::read_dir(&after).map(|entries| entries.flatten().filter_map(|e| e.file_name().to_str().filter(|n| n.ends_with(".png")).map(str::to_string)).collect()).unwrap_or_default();
+        shots.sort();
+        for shot in &shots {
+            let (name, width) = shot.trim_end_matches(".png").rsplit_once('-').unwrap_or((shot, ""));
+            let page = pages.iter().find(|(known, _)| known == name).map(|(_, page)| page.as_str()).unwrap_or(name);
+            files.push_str(&format!("- page {page} at {width}px: now {}", after.join(shot).display()));
+            match before.as_ref().map(|folder| folder.join(shot)).filter(|file| file.is_file()) {
+                Some(earlier) => files.push_str(&format!(", before {}\n", earlier.display())),
+                None => files.push('\n'),
             }
         }
-        let mut told = format!("\nScreenshots were taken before and after the change; the user sees them on the follow-up site. Files:\n{files}");
+        let mut told = format!("\nScreenshots of the pages were taken after the change: they are version {} of this session, which the user compares with the earlier ones on the follow-up site. Files:\n{files}", taken.version);
         let config = &self.chain.config;
         // The integrator is the role set for it, else the lead when it reads images.
         let role = config.roles.integrator.clone().filter(|r| !r.model.is_empty()).unwrap_or_else(|| config.roles.lead.clone());
@@ -402,7 +409,7 @@ impl Delegation<'_> {
         let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
         self.sink.event(EventKind::Stage { role: "integrator".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
         let mut tools = ToolContext { access: Access::Read, asker: None, asks: false, sees: true, ..self.chain.tools.clone() };
-        tools.readable.push(set.to_path_buf());
+        tools.readable.push(session_dir.join("captures"));
         let turn = Turn {
             provider,
             model,
@@ -465,16 +472,6 @@ impl Delegation<'_> {
         let roots = self.chain.tools.roots.clone();
         let listing = skills::listing(&self.chain.tools.skills);
         let base = baseline(&cwd).await;
-        // A project that says how to show itself gets screenshots before the change, and after.
-        let preview = crate::project::Project::load(&cwd).preview;
-        let mut shots: Option<std::path::PathBuf> = None;
-        if let (Some(preview), Some(session_dir)) = (&preview, &self.chain.session_dir) {
-            let set = crate::captures::next_set(session_dir);
-            match crate::captures::take(&self.chain.tools, preview, &set, "before", &self.chain.cancel).await {
-                Ok(_) => shots = Some(set),
-                Err(error) => self.sink.event(EventKind::Notice { text: format!("no before/after screenshots: {error:#}") }),
-            }
-        }
         let total = plan.tasks.len();
         let outline: Vec<String> = plan.tasks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t.title)).collect();
 
@@ -619,15 +616,11 @@ impl Delegation<'_> {
         }
 
         let mut visual = String::new();
-        if let (Some(preview), Some(set)) = (&preview, &shots) {
-            match crate::captures::take(&self.chain.tools, preview, set, "after", &self.chain.cancel).await {
-                Ok(pages) => {
-                    let session = self.chain.session_dir.as_ref().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("");
-                    let number = set.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    self.sink.event(EventKind::Captures { path: format!("/s/{session}#set-{number}"), pages });
-                    visual = self.look(&plan, preview, set).await;
-                }
-                Err(error) => self.sink.event(EventKind::Notice { text: format!("no screenshots after the change: {error:#}") }),
+        // The pages after the change are the next version of the session. The
+        // one before was taken by itself, ahead of the first change.
+        if let Some(watch) = self.chain.tools.watch.clone() {
+            if let Some(taken) = watch.after_change(&self.chain.tools, &self.chain.cancel).await {
+                visual = self.look(&plan, &taken, &watch.session_dir).await;
             }
             if self.stopped() {
                 return "Stopped by the user.".into();
@@ -793,7 +786,7 @@ mod tests {
         config.roles.reviewer = Some(crate::config::Role { model: "test/reviewer".into(), ..Default::default() });
         let mut tools = crate::tools::test_context(dir);
         tools.access = access;
-        Chain { providers: Providers::single("test", provider), config, tools, cancel: CancellationToken::new(), session_dir: None, start_tokens: 0 }
+        Chain { providers: Providers::single("test", provider), config, tools, cancel: CancellationToken::new(), start_tokens: 0 }
     }
 
     #[tokio::test]

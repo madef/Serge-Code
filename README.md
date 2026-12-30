@@ -31,10 +31,13 @@ not been tried with a real key yet.
   that see, PDFs to providers that take them, text is put in the message,
   anything else is kept where the tools can reach it.
 - **Follow-up site.** A small read-only site (plain HTTP, local by default)
-  shows what a console cannot: screenshots of your pages before and after
-  each change, side by side, the project's documents and its mock-ups. An
+  shows what a console cannot: the screenshots of your pages as versions
+  (V0 before the first change of a session, then V1, V2… after each change
+  that alters a page), the project's documents and its mock-ups. Pick the
+  versions and the screens to compare, side by side or under a divider. An
   integrator, a model that sees, looks at the screenshots and reports what
-  is off. Declare how to show your project in `.serge-code/project.toml`.
+  is off. Nothing has to be added to the project: Serge Code takes the
+  screenshots by itself.
 - **Long sessions.** When a conversation passes a share of the model's
   context window it is replaced by its summary; the work goes on.
 - **Memory.** Models keep what you ask them to remember, for a project
@@ -170,13 +173,19 @@ compact_at = 0.7                # share of the context window at which a convers
 isolation = "landlock"          # default "none": a command can do what your account can
 ```
 
-A project says how to show itself in `.serge-code/project.toml`:
+Serge Code finds out by itself how to show a project. Plain HTML pages (an
+`index.html` in the project, or in `public/`, `site/` or `www/`, and no
+`package.json`) are served by Serge Code for the time of the screenshots. A
+project that must be started is described once by the model, with its
+`set_preview` tool; that is kept with Serge Code's data, not in the project.
+A project may also say it itself in `.serge-code/project.toml`, which then
+wins, and set what its page on the site offers:
 
 ```toml
-[preview]
-start = "npm run dev"           # optional: how to start the application
-url = "http://127.0.0.1:3000"
-pages = ["/", "/contact"]       # pages to screenshot before and after a change
+[preview]                       # optional
+start = "npm run dev"           # how to start the application
+url = "http://127.0.0.1:3000"   # or: serve = "public", plain pages served by Serge Code
+pages = ["/", "/contact"]       # the screens to follow
 widths = [390, 768, 1440]
 
 [site]

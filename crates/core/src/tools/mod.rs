@@ -40,6 +40,8 @@ pub struct ToolContext {
     /// Set when the user switches to plan mode during a turn: writes and
     /// commands stop at once, for every role of that turn.
     pub frozen: Arc<std::sync::atomic::AtomicBool>,
+    /// Keeps the versions of the session's screenshots, when it has a session.
+    pub watch: Option<crate::captures::Watch>,
 }
 
 /// The confinement of commands: the program that applies it, and where writing stays allowed.
@@ -311,6 +313,19 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
             }, "required": ["text", "scope"]}),
         });
     }
+    if access != Access::Read && ctx.watch.is_some() {
+        specs.push(ToolSpec {
+            name: "set_preview",
+            description: "Tell Serge Code how this project is shown in a browser, so that it takes the screenshots of its pages by itself (version 0 before the first change, then a version after each change). Call it once, before changing anything, when the project has pages to look at and Serge Code does not know how to show it, or when what it knows is wrong. Nothing is written in the project. Give either `serve` (plain pages that need no build) or `url` with `start`.",
+            parameters: json!({"type": "object", "properties": {
+                "serve": {"type": "string", "description": "Folder of plain HTML pages, relative to the working directory (\".\" for the project itself): Serge Code serves it itself"},
+                "url": {"type": "string", "description": "Address where the started project answers, for example http://127.0.0.1:5173"},
+                "start": {"type": "string", "description": "Command that starts the project when nothing answers at url, for example \"npm run dev\". It must keep running."},
+                "pages": {"type": "array", "items": {"type": "string"}, "description": "Pages to follow, as paths: [\"/\", \"/contact\"]. The screens the user will want to compare."},
+                "widths": {"type": "array", "items": {"type": "integer"}, "description": "Window widths in pixels (default 390, 768, 1440)"}
+            }, "required": ["pages"]}),
+        });
+    }
     if access != Access::Read {
         specs.push(
             ToolSpec {
@@ -355,6 +370,7 @@ pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
         "view_image" => format!("view {path}"),
         "ask_user" => format!("question: {}", first_line(args["question"].as_str().unwrap_or(""), 100)),
         "remember" => format!("remember: {}", first_line(args["text"].as_str().unwrap_or(""), 80)),
+        "set_preview" => format!("preview: {}", first_line(args["serve"].as_str().or(args["url"].as_str()).unwrap_or(""), 80)),
         other => other.to_string(),
     }
 }
@@ -380,7 +396,7 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
     let allowed = match name {
         // Memory is a file like another: who may not write may not remember.
         "edit_file" | "write_file" | "remember" => ctx.access == Access::Full,
-        "run_command" => ctx.access != Access::Read,
+        "run_command" | "set_preview" => ctx.access != Access::Read,
         _ => true,
     };
     if !allowed {
@@ -388,7 +404,7 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
     }
     // The user switched to plan mode while this turn was working: from that
     // moment nothing is written and nothing is run.
-    if ctx.frozen.load(std::sync::atomic::Ordering::SeqCst) && matches!(name, "edit_file" | "write_file" | "remember" | "run_command") {
+    if ctx.frozen.load(std::sync::atomic::Ordering::SeqCst) && matches!(name, "edit_file" | "write_file" | "remember" | "run_command" | "set_preview") {
         return ToolOutput::error("the user just switched to plan mode: nothing more may be written or run. Say what is done and what remains to be done.");
     }
     // A write outside the authorized folders is put to the user rather than refused.
@@ -401,6 +417,15 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
                 return ToolOutput::error(format!("the user did not authorize writing in {}", folder.display()));
             }
         }
+    }
+    // The project as it was found is photographed before the first thing that may change it.
+    if matches!(name, "edit_file" | "write_file" | "run_command") {
+        if let Some(watch) = &ctx.watch {
+            watch.before_change(ctx, cancel).await;
+        }
+    }
+    if name == "set_preview" {
+        return set_preview(ctx, &args, cancel).await;
     }
     if name == "ask_user" {
         let (Some(asker), Some(question)) = (&ctx.asker, text_arg(&args, &["question"])) else {
@@ -431,6 +456,38 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
         }
         other => ToolOutput::error(format!("unknown tool \"{other}\"")),
     }
+}
+
+async fn set_preview(ctx: &ToolContext, args: &Value, cancel: &CancellationToken) -> ToolOutput {
+    let Some(watch) = &ctx.watch else {
+        return ToolOutput::error("there are no screenshots here");
+    };
+    let texts = |name: &str| args[name].as_array().map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).filter(|list| !list.is_empty());
+    let widths = args["widths"].as_array().map(|list| list.iter().filter_map(|v| v.as_u64().map(|w| w as u32)).filter(|w| *w > 0).collect::<Vec<_>>()).filter(|list| !list.is_empty());
+    let text = |name: &str| text_arg(args, &[name]).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let serve = text("serve");
+    let preview = crate::project::Preview {
+        // Plain pages are served, not started.
+        start: if serve.is_some() { None } else { text("start") },
+        url: if serve.is_some() { String::new() } else { text("url").unwrap_or_default() },
+        serve,
+        pages: texts("pages").unwrap_or_else(crate::project::root_page),
+        widths: widths.unwrap_or_else(crate::project::usual_widths),
+    };
+    if let Err(error) = crate::preview::tell(&watch.store, &ctx.cwd, &preview) {
+        return ToolOutput::error(format!("{error:#}"));
+    }
+    let mut said = format!("Kept: {}.", crate::preview::describe(&preview));
+    // What the project writes itself still wins.
+    if crate::project::Project::load(&ctx.cwd).preview.is_some() {
+        said.push_str(" But .serge-code/project.toml of the project has a [preview] section, and that one is used: change it there, or remove it.");
+    }
+    watch.declared(ctx, cancel).await;
+    match crate::captures::versions(&watch.session_dir).last() {
+        Some(last) => said.push_str(&format!(" The session has screenshots up to version {last}; the next version is taken by itself after your changes.")),
+        None => said.push_str(" No screenshot could be taken yet: check the command and the address."),
+    }
+    ToolOutput::ok(said, "preview kept")
 }
 
 /// The path a write aims at, when it is outside every authorized folder:
@@ -464,7 +521,7 @@ fn folder_to_ask(path: &Path) -> PathBuf {
 impl ToolContext {
     /// A context with nothing but a folder: the starting point of every other.
     pub fn new(cwd: PathBuf, roots: Vec<PathBuf>, access: Access) -> Self {
-        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default() }
+        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default(), watch: None }
     }
 }
 

@@ -52,6 +52,11 @@ impl Paths {
         self.data_dir.join("sessions")
     }
 
+    /// Where is kept how each project is shown, as the models said it.
+    pub fn previews_dir(&self) -> PathBuf {
+        self.data_dir.join("previews")
+    }
+
     /// Keys of remote access: this installation's identity, the devices it
     /// accepts, the hosts it knows.
     pub fn remote_dir(&self) -> PathBuf {

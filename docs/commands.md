@@ -106,7 +106,7 @@ then the project, then the general configuration.
 | Command | Argument | What it does |
 | --- | --- | --- |
 | `/site [--bind IP] [--port N] [--public-url ADDRESS]` | as `serge-code site` | Without an option: where the follow-up site is; with one: moves or publishes it |
-| `/captures` | | Takes screenshots of the project's pages now, shown on the site |
+| `/captures` | | Takes a version of the screenshots of the project's pages now, shown on the site |
 
 ### Remote access
 
@@ -231,11 +231,21 @@ changes, it pairs again with a new token.
 
 ## Publishing the follow-up site
 
-The site shows the before/after screenshots, the documents and the mock-ups
+The site shows the screenshots of the pages, the documents and the mock-ups
 of the projects, never a conversation. Every page keeps the list of projects
-on its side. Screenshots are compared in a viewer: pick the page, the width
-(phone, tablet, desktop) and the versions, then see them side by side, or two
-at a time under a divider moved with the mouse, a finger or the arrow keys.
+on its side.
+
+Screenshots are taken by Serge Code itself, as the versions of a session:
+V0 is the project before the session's first change, V1 its pages after the
+first change, V2 after the next. A change that alters no page adds no
+version. Nothing is added to the project for that: plain HTML pages are found
+and served by Serge Code, and a project that must be started is described
+once by the model (kept in Serge Code's data). `/captures` takes a version on
+request. In the viewer, pick the versions (any number), the screens (any
+number of pages), the width (phone, tablet, desktop), then see them side by
+side, or two versions under a divider moved with the mouse, a finger or the
+arrow keys. Opening a version shows it next to the one before, on the
+screens it changed.
 Documents open in a reader with their table of contents. It has **no password** and by default
 listens on the machine itself only.
 

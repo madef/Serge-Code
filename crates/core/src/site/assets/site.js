@@ -1,6 +1,7 @@
 // The one script of the follow-up site. It writes times in the reader's own
-// time, and runs the viewer that compares screenshots: versions side by
-// side, or two of them under a divider. No library, nothing loaded.
+// time, and runs the viewer that compares the versions of screenshots: the
+// chosen versions of the chosen screens side by side, or two versions under
+// a divider. No library, nothing loaded.
 (function () {
   'use strict';
 
@@ -57,7 +58,7 @@
 
   function viewer(root, data) {
     var t = data.t;
-    var versions = data.versions.map(function (version, index) {
+    var versions = data.versions.map(function (version) {
       var scenes = {};
       version.files.forEach(function (file) {
         var parts = /^(.+)-(\d+)\.png$/.exec(file);
@@ -65,134 +66,191 @@
         var width = parts ? Number(parts[2]) : 0;
         scenes[page + '@' + width] = file;
       });
-      return {
-        key: version.session + '-' + version.set + '-' + version.label.charAt(0),
-        number: index + 1,
-        session: version.session,
-        set: version.set,
-        label: version.label,
-        time: version.time,
-        anchor: version.anchor,
-        base: version.base,
-        scenes: scenes
-      };
+      return { session: version.session, number: version.number, time: version.time, base: version.base, scenes: scenes, pages: version.pages || [], prints: version.prints || {} };
     });
 
-    // Pages in the order the project follows them, then the others; the widths each was taken at.
-    var declared = {};
-    var order = [];
-    data.pages.forEach(function (page) {
-      declared[page[0]] = page[1];
-    });
-    var widthsOf = {};
+    // The sessions that have versions, the one that changed last first.
+    var sessions = [];
     versions.forEach(function (version) {
-      Object.keys(version.scenes).forEach(function (scene) {
-        var cut = scene.lastIndexOf('@');
-        var page = scene.slice(0, cut);
-        var width = Number(scene.slice(cut + 1));
-        if (!widthsOf[page]) widthsOf[page] = [];
-        if (widthsOf[page].indexOf(width) < 0) widthsOf[page].push(width);
-      });
+      var known = sessions.filter(function (s) { return s.id === version.session; })[0];
+      if (!known) sessions.push(known = { id: version.session, time: 0, versions: [] });
+      known.versions.push(version);
+      known.time = Math.max(known.time, version.time);
     });
-    data.pages.forEach(function (page) {
-      if (widthsOf[page[0]] && order.indexOf(page[0]) < 0) order.push(page[0]);
+    sessions.forEach(function (session) {
+      session.versions.sort(function (a, b) { return a.number - b.number; });
     });
-    Object.keys(widthsOf).sort().forEach(function (page) {
-      if (order.indexOf(page) < 0) order.push(page);
-      widthsOf[page].sort(function (a, b) { return a - b; });
-    });
+    sessions.sort(function (a, b) { return b.time - a.time; });
 
-    var groups = [];
-    versions.forEach(function (version) {
-      var last = groups[groups.length - 1];
-      if (last && last.anchor === version.anchor) last.versions.push(version);
-      else groups.push({ anchor: version.anchor, session: version.session, set: version.set, time: version.time, versions: [version] });
-    });
-
-    var state = { page: order[0], width: 0, mode: 'grid', picked: [], split: 50 };
+    var state = { session: sessions[0].id, picked: [], pages: [], width: 0, mode: 'grid', split: 50 };
     // What the last choice has to say, shown once under the versions.
     var message = '';
+    // What the chosen session has: its versions, its pages in the order they are followed, their widths.
+    var list = [];
+    var order = [];
+    var named = {};
+    var widthsOf = {};
 
-    function has(version) {
-      return Boolean(version.scenes[state.page + '@' + state.width]);
+    function enter(id) {
+      var session = sessions.filter(function (s) { return s.id === id; })[0] || sessions[0];
+      state.session = session.id;
+      list = session.versions;
+      order = [];
+      named = {};
+      widthsOf = {};
+      // The newest version says how pages are called and in which order they come.
+      list.slice().reverse().forEach(function (version) {
+        version.pages.forEach(function (page) {
+          if (!named[page[0]]) named[page[0]] = page[1];
+          if (order.indexOf(page[0]) < 0) order.push(page[0]);
+        });
+      });
+      var extra = [];
+      list.forEach(function (version) {
+        Object.keys(version.scenes).forEach(function (scene) {
+          var cut = scene.lastIndexOf('@');
+          var page = scene.slice(0, cut);
+          var width = Number(scene.slice(cut + 1));
+          if (!widthsOf[page]) widthsOf[page] = [];
+          if (widthsOf[page].indexOf(width) < 0) widthsOf[page].push(width);
+          if (order.indexOf(page) < 0 && extra.indexOf(page) < 0) extra.push(page);
+        });
+      });
+      order = order.filter(function (page) { return widthsOf[page]; }).concat(extra.sort());
+      order.forEach(function (page) {
+        widthsOf[page].sort(function (a, b) { return a - b; });
+      });
+      state.pages = state.pages.filter(function (page) { return order.indexOf(page) >= 0; });
+      if (!state.pages.length) state.pages = [order[0]];
+      state.picked = state.picked.filter(byNumber);
     }
-    function byKey(key) {
-      for (var i = 0; i < versions.length; i++) if (versions[i].key === key) return versions[i];
+
+    function byNumber(number) {
+      for (var i = 0; i < list.length; i++) if (list[i].number === number) return list[i];
       return null;
     }
-    function fitWidth(page, wanted) {
-      var widths = widthsOf[page] || [0];
+    // Every width the chosen pages were taken at.
+    function widthsShown() {
+      var all = [];
+      state.pages.forEach(function (page) {
+        (widthsOf[page] || []).forEach(function (width) {
+          if (all.indexOf(width) < 0) all.push(width);
+        });
+      });
+      return all.sort(function (a, b) { return a - b; });
+    }
+    function nearest(widths, wanted) {
+      if (!widths.length) return 0;
       if (widths.indexOf(wanted) >= 0) return wanted;
       // On a small screen the phone's screenshots, else the widest.
       if (!wanted) return window.innerWidth < 700 ? widths[0] : widths[widths.length - 1];
       return widths.reduce(function (best, width) { return Math.abs(width - wanted) < Math.abs(best - wanted) ? width : best; }, widths[0]);
     }
+    // The width a page is shown at: the chosen one, or the closest it has.
+    function widthFor(page) {
+      return nearest(widthsOf[page] || [], state.width);
+    }
+    function fileOf(version, page) {
+      return version.scenes[page + '@' + widthFor(page)];
+    }
+    function shown() {
+      return list.filter(function (version) { return state.picked.indexOf(version.number) >= 0; });
+    }
 
-    // What a set compares when it is opened: its before and its after, or,
-    // for a set that only has one, the version that came just before it.
-    function pickGroup(group) {
-      var picked = group.versions.map(function (version) { return version.key; });
-      if (picked.length === 1) {
-        var index = versions.indexOf(group.versions[0]);
-        for (var i = index - 1; i >= 0; i--) {
-          if (has(versions[i])) {
-            picked.unshift(versions[i].key);
-            break;
-          }
-        }
-      }
-      state.picked = picked;
-      state.mode = picked.length === 2 ? 'slider' : 'grid';
+    // Whether a page looks different in two versions, at any width.
+    function differs(page, one, other) {
+      return (widthsOf[page] || []).some(function (width) {
+        var a = one.scenes[page + '@' + width];
+        var b = other.scenes[page + '@' + width];
+        if (!a || !b) return a !== b;
+        return !one.prints[a] || one.prints[a] !== other.prints[b];
+      });
+    }
+
+    // A version is opened next to the one before it: that is what it
+    // changed. Unless screens were asked for, those it changed are shown.
+    function open(number, keepPages) {
+      var at = list.indexOf(byNumber(number));
+      if (at < 0) at = list.length - 1;
+      state.picked = (at > 0 ? [list[at - 1].number] : []).concat([list[at].number]);
+      state.mode = state.picked.length === 2 ? 'slider' : 'grid';
+      if (keepPages || at === 0) return;
+      var changed = order.filter(function (page) { return differs(page, list[at - 1], list[at]); });
+      if (changed.length) state.pages = changed;
     }
 
     function fromAddress() {
       var hash = decodeURIComponent(location.hash.slice(1));
-      state.width = fitWidth(state.page, state.width);
-      var group = null;
       var asked = {};
       if (hash.indexOf('=') > 0) {
         hash.split('&').forEach(function (part) {
           var cut = part.indexOf('=');
           asked[part.slice(0, cut)] = part.slice(cut + 1);
         });
-      } else if (hash) {
-        group = groups.filter(function (g) { return g.anchor === hash; })[0] || null;
+      } else if (/^v\d+$/.test(hash)) {
+        asked.v = hash.slice(1);
       }
-      if (asked.p && widthsOf[asked.p]) state.page = asked.p;
-      state.width = fitWidth(state.page, Number(asked.w) || state.width);
-      if (asked.v) {
-        state.picked = asked.v.split(',').filter(byKey);
-        state.mode = asked.m === 'slider' && state.picked.length === 2 ? 'slider' : 'grid';
+      enter(asked.s || state.session);
+      if (asked.p) {
+        var pages = asked.p.split(',').filter(function (page) { return order.indexOf(page) >= 0; });
+        if (pages.length) state.pages = pages;
       }
-      if (!asked.v || !state.picked.length) pickGroup(group || groups[groups.length - 1]);
-      return group;
+      state.width = nearest(widthsShown(), Number(asked.w) || state.width);
+      var numbers = (asked.v || '').split(',').filter(function (n) { return /^\d+$/.test(n); }).map(Number).filter(byNumber);
+      if (numbers.length > 1 || (numbers.length && asked.m)) {
+        state.picked = numbers;
+        state.mode = asked.m === 'slider' || (!asked.m && numbers.length === 2) ? 'slider' : 'grid';
+      } else {
+        open(numbers.length ? numbers[0] : -1, Boolean(asked.p));
+        state.width = nearest(widthsShown(), Number(asked.w) || state.width);
+      }
+      if (state.mode === 'slider' && state.picked.length !== 2) state.mode = 'grid';
+      return Boolean(asked.v);
     }
 
     function toAddress() {
-      var hash = '#p=' + encodeURIComponent(state.page) + '&w=' + state.width + '&m=' + state.mode + '&v=' + state.picked.map(encodeURIComponent).join(',');
+      var hash = '#' + (data.across ? 's=' + encodeURIComponent(state.session) + '&' : '') + 'v=' + shown().map(function (v) { return v.number; }).join(',') +
+        '&p=' + state.pages.map(encodeURIComponent).join(',') + '&w=' + state.width + '&m=' + state.mode;
       try {
         history.replaceState(null, '', hash);
       } catch (error) { /* an address that cannot be rewritten changes nothing */ }
     }
 
-    function shown() {
-      return versions.filter(function (version) { return state.picked.indexOf(version.key) >= 0; });
+    // ----- What is chosen: the session, the versions, the screens, the width, the view -----
+
+    function row(label, content, extra) {
+      return el('div', { class: 'viewer-row' }, el('span', { class: 'viewer-label', text: label }), content, extra);
     }
-
-    // ----- What is chosen: the page, the width, the view, the versions -----
-
-    var pages = el('div', { class: 'viewer-pages', role: 'tablist', 'aria-label': t.pages });
-    order.forEach(function (page) {
-      var tab = el('button', { class: 'pill', type: 'button', role: 'tab', text: declared[page] || page });
-      tab.addEventListener('click', function () {
-        state.page = page;
-        state.width = fitWidth(page, state.width);
+    function textButton(text, action) {
+      var button = el('button', { class: 'text-button', type: 'button', text: text });
+      button.addEventListener('click', function () {
+        action();
         render();
       });
-      tab.dataset.page = page;
-      pages.append(tab);
-    });
+      return button;
+    }
 
+    var sessionRow = null;
+    var sessionPills = el('div', { class: 'viewer-scroll', role: 'group', 'aria-label': t.session });
+    if (data.across && sessions.length > 1) {
+      sessions.forEach(function (session) {
+        var pill = el('button', { class: 'pill', type: 'button' }, el('code', { text: session.id }), el('span', { class: 'muted', text: when(session.time, true) }));
+        pill.dataset.session = session.id;
+        pill.addEventListener('click', function () {
+          state.picked = [];
+          state.pages = [];
+          enter(session.id);
+          open(-1, false);
+          state.width = nearest(widthsShown(), state.width);
+          render();
+        });
+        sessionPills.append(pill);
+      });
+      sessionRow = row(t.session, sessionPills);
+    }
+
+    var chips = el('div', { class: 'viewer-scroll', role: 'group', 'aria-label': t.versions });
+    var pages = el('div', { class: 'viewer-scroll', role: 'group', 'aria-label': t.pages });
     var widths = el('div', { class: 'segments', role: 'group', 'aria-label': t.widths });
     var modes = el('div', { class: 'segments', role: 'group', 'aria-label': t.view });
     [['grid', 'columns', t.grid], ['slider', 'slider', t.slider]].forEach(function (mode) {
@@ -208,127 +266,119 @@
     function setMode(mode) {
       state.mode = mode;
       if (mode !== 'slider') return;
-      // The slider compares two versions: the two latest of those shown, or the one shown and the one before it.
-      var now = shown();
-      var pair = now.slice(-2);
-      if (pair.length < 2) {
-        var from = pair.length ? versions.indexOf(pair[0]) : versions.length;
-        for (var i = from - 1; i >= 0 && pair.length < 2; i--) if (has(versions[i])) pair.unshift(versions[i]);
-        for (var j = from + 1; j < versions.length && pair.length < 2; j++) if (has(versions[j])) pair.push(versions[j]);
+      // The slider compares two versions: the two latest of those shown, or the one shown and the one next to it.
+      var pair = shown().slice(-2);
+      if (pair.length < 2 && list.length > 1) {
+        var at = pair.length ? list.indexOf(pair[0]) : list.length - 1;
+        pair = at > 0 ? [list[at - 1], list[at]] : [list[0], list[1]];
       }
       if (pair.length < 2) {
         state.mode = 'grid';
         message = t.needTwo;
         return;
       }
-      state.picked = pair.map(function (version) { return version.key; });
+      state.picked = pair.map(function (version) { return version.number; });
     }
 
-    var strip = el('div', { class: 'version-strip' });
-    var chips = [];
-    groups.forEach(function (group) {
-      var title = el('div', { class: 'version-title' }, el('span', { text: t.set + ' ' + group.set }));
-      if (data.across) title.append(el('code', { text: group.session }));
-      title.append(el('span', { class: 'muted', text: when(group.time, true) }));
-      var row = el('div', { class: 'version-chips' });
-      group.versions.forEach(function (version) {
-        var chip = el('button', { class: 'chip', type: 'button' }, el('span', { class: 'number', text: String(version.number) }), el('span', { text: t[version.label] }));
-        chip.addEventListener('click', function () {
-          toggle(version);
-          render();
-        });
-        chips.push([chip, version]);
-        row.append(chip);
-      });
-      strip.append(el('div', { class: 'version-group', id: group.anchor }, title, row));
-    });
-
     function toggle(version) {
-      var at = state.picked.indexOf(version.key);
+      var at = state.picked.indexOf(version.number);
       if (state.mode === 'slider') {
         // Always two: the new one takes the place of the one chosen first.
-        if (at < 0) state.picked = [state.picked[1], version.key];
+        if (at < 0) state.picked = [state.picked[1], version.number];
         else message = t.pickTwo;
         return;
       }
-      if (at < 0) state.picked.push(version.key);
+      if (at < 0) state.picked.push(version.number);
       else if (state.picked.length > 1) state.picked.splice(at, 1);
     }
 
-    var counter = el('span', {});
-    var all = el('button', { class: 'text-button', type: 'button', text: t.all });
-    all.addEventListener('click', function () {
+    function togglePage(page) {
+      var at = state.pages.indexOf(page);
+      if (at < 0) state.pages.push(page);
+      else if (state.pages.length > 1) state.pages.splice(at, 1);
+      // Screens stay in the order the project follows them.
+      state.pages.sort(function (a, b) { return order.indexOf(a) - order.indexOf(b); });
+      state.width = nearest(widthsShown(), state.width);
+    }
+
+    var allVersions = textButton(t.all, function () {
       state.mode = 'grid';
-      state.picked = versions.filter(has).map(function (version) { return version.key; });
-      render();
+      state.picked = list.map(function (version) { return version.number; });
+    });
+    var allPages = textButton(t.all, function () {
+      state.pages = order.slice();
+      state.width = nearest(widthsShown(), state.width);
     });
     var note = el('p', { class: 'viewer-note', 'aria-live': 'polite' });
     var stage = el('div', { class: 'viewer-stage' });
 
     root.replaceChildren(
-      el('div', { class: 'viewer-bar' }, pages, el('div', { class: 'viewer-tools' }, widths, modes)),
-      el('div', { class: 'viewer-versions' }, strip, el('div', { class: 'viewer-actions' }, counter, all)),
+      el('div', { class: 'viewer-choices' },
+        sessionRow,
+        row(t.versions, chips, allVersions),
+        row(t.pages, pages, allPages),
+        el('div', { class: 'viewer-row viewer-tools' }, widths, modes)),
       note,
       stage
     );
 
     // ----- The stage -----
 
-    function caption(version, right) {
-      var file = version.scenes[state.page + '@' + state.width];
-      var details = t.set.toLowerCase() + ' ' + version.set + ' · ' + when(version.time, true);
+    function caption(version, page, right) {
+      var file = fileOf(version, page);
       var line = el('div', { class: 'pane-caption' + (right ? ' is-right' : '') },
-        el('span', { class: 'number', text: String(version.number) }),
-        el('strong', { text: t[version.label] }),
-        el('span', { class: 'muted', text: details }));
+        el('span', { class: 'number', text: 'V' + version.number }),
+        el('span', { class: 'muted', text: version.number === 0 ? t.origin : when(version.time, true) }));
       if (file) {
         line.append(el('a', { class: 'icon-button', href: version.base + encodeURIComponent(file), target: '_blank', rel: 'noopener', title: t.open, 'aria-label': t.open }, icon('external')));
       }
       return line;
     }
 
-    function image(version, extra) {
-      var file = version.scenes[state.page + '@' + state.width];
-      var img = el('img', { src: version.base + encodeURIComponent(file), alt: version.number + ' · ' + t[version.label], draggable: 'false', decoding: 'async', class: extra || '' });
-      return img;
+    function image(version, page, extra) {
+      return el('img', { src: version.base + encodeURIComponent(fileOf(version, page)), alt: 'V' + version.number + ' · ' + (named[page] || page), draggable: 'false', decoding: 'async', class: extra || '' });
     }
 
     // The width a screenshot was taken at is the widest it is drawn.
-    function bound(node) {
-      if (state.width) node.style.maxWidth = state.width + 'px';
+    function bound(node, page) {
+      var width = widthFor(page);
+      if (width) node.style.maxWidth = width + 'px';
     }
 
-    function grid(list) {
+    function missing() {
+      return el('div', { class: 'pane-missing', text: t.missing });
+    }
+
+    function grid(versionsShown, page) {
       var panes = el('div', { class: 'panes' });
       var room = stage.clientWidth || root.clientWidth || 800;
       var least = window.innerWidth < 700 ? 150 : 260;
-      var columns = Math.max(1, Math.min(list.length, Math.floor((room + 16) / (least + 16))));
+      var columns = Math.max(1, Math.min(versionsShown.length, Math.floor((room + 16) / (least + 16))));
       panes.style.setProperty('--columns', String(columns));
-      list.forEach(function (version) {
+      versionsShown.forEach(function (version) {
         var shot = el('div', { class: 'pane-shot' });
-        if (has(version)) {
-          shot.append(image(version));
-          bound(shot);
+        if (fileOf(version, page)) {
+          shot.append(image(version, page));
+          bound(shot, page);
         } else {
-          shot.append(el('div', { class: 'pane-missing', text: t.missing }));
+          shot.append(missing());
         }
-        var pane = el('figure', { class: 'pane' }, caption(version, false), shot);
-        panes.append(pane);
+        panes.append(el('figure', { class: 'pane' }, caption(version, page, false), shot));
       });
       return panes;
     }
 
-    function slider(left, right) {
-      var frame = el('div', { class: 'split-frame' }, image(right, 'is-right'), image(left, 'is-left'));
+    function slider(left, right, page) {
+      var frame = el('div', { class: 'split-frame' }, image(right, page, 'is-right'), image(left, page, 'is-left'));
       var handle = el('div', { class: 'split-handle', role: 'slider', tabindex: '0', 'aria-label': t.divider, 'aria-valuemin': '0', 'aria-valuemax': '100' }, el('span', { class: 'split-grip' }, icon('arrows')));
       frame.append(handle);
-      bound(frame);
+      bound(frame, page);
 
       function place(value) {
         state.split = Math.max(0, Math.min(100, value));
         frame.style.setProperty('--split', state.split + '%');
         handle.setAttribute('aria-valuenow', String(Math.round(state.split)));
-        handle.setAttribute('aria-valuetext', left.number + ' · ' + Math.round(state.split) + ' % / ' + right.number + ' · ' + Math.round(100 - state.split) + ' %');
+        handle.setAttribute('aria-valuetext', 'V' + left.number + ' · ' + Math.round(state.split) + ' % / V' + right.number + ' · ' + Math.round(100 - state.split) + ' %');
       }
       function follow(event) {
         var box = frame.getBoundingClientRect();
@@ -362,22 +412,48 @@
       });
       place(state.split);
 
-      var captions = el('div', { class: 'split-captions' }, caption(left, false), caption(right, true));
-      bound(captions);
+      var captions = el('div', { class: 'split-captions' }, caption(left, page, false), caption(right, page, true));
+      bound(captions, page);
       return el('div', { class: 'split' }, captions, frame);
     }
 
-    function render() {
-      var list = shown();
-      if (state.mode === 'slider' && (list.length !== 2 || !has(list[0]) || !has(list[1]))) {
-        // Two versions that both show this page, or the slider has nothing to slide over.
-        if (list.length !== 2) state.mode = 'grid';
-      }
-      pages.querySelectorAll('.pill').forEach(function (tab) {
-        tab.setAttribute('aria-selected', String(tab.dataset.page === state.page));
+    function pressed(nodes, test) {
+      Array.prototype.forEach.call(nodes, function (node) {
+        node.setAttribute('aria-pressed', String(test(node)));
       });
+    }
+
+    function render() {
+      var versionsShown = shown();
+      if (state.mode === 'slider' && versionsShown.length !== 2) state.mode = 'grid';
+      pressed(sessionPills.children, function (pill) { return pill.dataset.session === state.session; });
+
+      chips.replaceChildren();
+      list.forEach(function (version) {
+        var chip = el('button', { class: 'chip', type: 'button', title: when(version.time, false), 'aria-pressed': String(state.picked.indexOf(version.number) >= 0) },
+          el('span', { class: 'number', text: 'V' + version.number }),
+          el('span', { text: version.number === 0 ? t.origin : when(version.time, true) }));
+        chip.addEventListener('click', function () {
+          toggle(version);
+          render();
+        });
+        chips.append(chip);
+      });
+      allVersions.hidden = list.length < 3;
+
+      pages.replaceChildren();
+      order.forEach(function (page) {
+        var pill = el('button', { class: 'pill', type: 'button', text: named[page] || page, 'aria-pressed': String(state.pages.indexOf(page) >= 0) });
+        pill.addEventListener('click', function () {
+          togglePage(page);
+          render();
+        });
+        pages.append(pill);
+      });
+      allPages.hidden = order.length < 2;
+
       widths.replaceChildren();
-      (widthsOf[state.page] || []).forEach(function (width) {
+      widthsShown().forEach(function (width) {
         var kind = width && width < 600 ? 'phone' : width && width < 1100 ? 'tablet' : 'desktop';
         var button = el('button', { class: 'segment', type: 'button', title: t[kind] + (width ? ' · ' + width + ' px' : ''), 'aria-pressed': String(width === state.width) }, icon(kind), width ? el('span', { text: String(width) }) : null);
         button.addEventListener('click', function () {
@@ -386,21 +462,20 @@
         });
         widths.append(button);
       });
-      modes.querySelectorAll('.segment').forEach(function (button) {
-        button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
-      });
-      chips.forEach(function (pair) {
-        pair[0].setAttribute('aria-pressed', String(state.picked.indexOf(pair[1].key) >= 0));
-        pair[0].classList.toggle('is-missing', !has(pair[1]));
-      });
-      counter.textContent = list.length + ' / ' + versions.length + ' ' + t.shown;
+      pressed(modes.children, function (button) { return button.dataset.mode === state.mode; });
       note.textContent = message || (state.mode === 'slider' ? t.hint : '');
       message = '';
 
       // The page keeps its height while the new screenshots arrive.
       stage.style.minHeight = stage.offsetHeight + 'px';
-      var both = list.length === 2 && has(list[0]) && has(list[1]);
-      stage.replaceChildren(state.mode === 'slider' && both ? slider(list[0], list[1]) : grid(list));
+      stage.replaceChildren();
+      state.pages.forEach(function (page) {
+        var both = versionsShown.length === 2 && fileOf(versionsShown[0], page) && fileOf(versionsShown[1], page);
+        var block = el('section', { class: 'stage-screen' });
+        if (state.pages.length > 1 || order.length > 1) block.append(el('h3', { class: 'stage-title', text: named[page] || page }));
+        block.append(state.mode === 'slider' && both ? slider(versionsShown[0], versionsShown[1], page) : grid(versionsShown, page));
+        stage.append(block);
+      });
       var waiting = Array.prototype.filter.call(stage.querySelectorAll('img'), function (img) { return !img.complete; });
       var left = waiting.length;
       var release = function () {
@@ -417,8 +492,6 @@
 
     var opened = fromAddress();
     render();
-    var first = strip.querySelector('.chip[aria-pressed="true"]');
-    if (first) strip.scrollLeft = Math.max(0, first.offsetLeft - strip.offsetLeft - 40);
     if (opened) root.scrollIntoView({ block: 'start' });
 
     window.addEventListener('hashchange', function () {

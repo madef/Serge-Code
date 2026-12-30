@@ -282,7 +282,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `authorize_folder` | `path` | `added`, `path` |
 | `diff` | `session` | `status` (short Git status), `diff` (against the last commit) |
 | `worktree` | `session` | `cwd`: the session now works in a Git worktree of its own |
-| `capture` | `session` | `path`, `pages`: screenshots taken now for the follow-up site |
+| `capture` | `session` | `path`, `pages`, `version`, `new`: the pages photographed now as the next version of the session; `new` is false when they look exactly as in the last version, and `version` is then that one |
 | `provider_list` | | `providers` (`name`, `kind`, `base_url`, `has_key`, `models`), `kinds` |
 | `provider_models` | `name` | `models` offered by the provider, `kept` |
 | `models_set` | `provider`, `models` | |
@@ -418,7 +418,7 @@ rebuilds the whole display, which is how several screens show the same thing.
 | `answered` | `id`, `allow`? or `text`? | A question was answered; with neither `allow` nor `text`, it was withdrawn |
 | `compacted` | `tokens` | The conversation was too long and was replaced by its summary |
 | `folder_changed` | `cwd` | The session now works in another folder (a worktree) |
-| `captures` | `path`, `pages` | Before/after screenshots are ready on the follow-up site, at this path |
+| `captures` | `path`, `pages`, `version` | A version of the session's screenshots is ready on the follow-up site, at this path (`/s/<session>#v<version>`). Version 0 is the project before the session's first change; each later one follows a change that altered a page. Serge Code takes them by itself |
 | `unqueued` | `id` | A waiting message was removed |
 | `turn_started` | `messages`, `model`, `mode` | Work starts on these queued message ids |
 | `assistant_text` | `text` | Text for the user, complete |

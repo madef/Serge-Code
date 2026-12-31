@@ -275,6 +275,7 @@ impl Delegation<'_> {
         Ok(Turn {
             provider,
             model: name,
+            bills: ("developer", model.to_string()),
             effort,
             tools: ToolContext { access: Access::Full, asks: false, sees: catalog::lookup(model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
@@ -345,6 +346,7 @@ impl Delegation<'_> {
         let turn = Turn {
             provider,
             model,
+            bills: ("reviewer", role.model.clone()),
             effort,
             tools: ToolContext { access: Access::Read, asker: None, asks: false, sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
@@ -414,6 +416,7 @@ impl Delegation<'_> {
         let turn = Turn {
             provider,
             model,
+            bills: ("integrator", role.model.clone()),
             effort,
             tools,
             max_steps: config.chain.max_steps,
@@ -744,6 +747,7 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
     let lead = Turn {
         provider,
         model,
+        bills: ("lead", lead_model.clone()),
         effort: config.roles.lead.effort.as_deref().map(|e| catalog::fit_effort(&lead_model, e)),
         tools: ToolContext { access: if plan_only { Access::Read } else { Access::ReadAndRun }, ..chain.tools.clone() },
         max_steps: config.chain.max_steps,

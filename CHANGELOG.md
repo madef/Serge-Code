@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 (2026-12-31)
+
+- The cost shows while a turn runs. New event `spent`, sent after each
+  request to a model with its role, model, tokens and cost: the console adds
+  them to the cost of its status line as they come, and `/cost` lists what the
+  running turn spent so far by role. `turn_ended` still gives the final
+  account.
+
 ## 0.5.5 (2026-12-31)
 
 - Mistral refuses a request holding more than 100 images, and an agent that

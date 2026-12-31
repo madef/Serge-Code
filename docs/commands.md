@@ -65,7 +65,7 @@ everywhere; what the console answers follows the language of the machine.
 | `/unqueue N` | number of the queued message | Removes that message from the queue |
 | `/stop` | | Interrupts the work in progress |
 | `/mode [plan\|auto]` | no argument: toggles | `plan`: the model reads and proposes, writes nothing and runs nothing. `auto`: it works freely in the authorized folders. Choosing `plan` during the work stops the writes and the commands at once |
-| `/cost` | | Cost of the session, in dollars and in tokens |
+| `/cost` | | Cost of the session, in dollars and in tokens; during a turn, what it spent so far by role |
 | `/report [N\|all] [QUESTION]` | no argument: the last exchange | A reporter, a model that took no part in the work, reads the record of the last exchange and tells in plain language who did what: how the lead understood the request, what it asked of each developer word for word, what the reviewer and the integrator said, what changed, what each role cost and what stands out. `N`: the last N exchanges, compared with each other; `all`: the whole session. A question after it is answered first: `/report 2 why did the second one cost so much more?`. The reporter is the session's main model (the lead, or the single model); it only reads; its cost is shown like that of a turn. The report is no part of the conversation with the models |
 | `/copy` | | Copies the model's last answer, or the last report, to the clipboard of the terminal |
 

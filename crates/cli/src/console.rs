@@ -929,6 +929,9 @@ impl Console {
             "cost" => {
                 let line = self.renderer.cost_line();
                 self.out.line(&line);
+                for line in self.renderer.turn_cost_lines() {
+                    self.out.line(&line);
+                }
             }
             "copy" => match (self.out.screen(), self.renderer.last_answer.trim().is_empty()) {
                 (Some(screen), false) => {

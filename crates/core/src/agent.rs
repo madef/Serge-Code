@@ -18,9 +18,19 @@ pub trait Sink: Send + Sync {
     fn checkpoint(&self, _history: &[Message]) {}
 }
 
+/// Tells what one request cost.
+fn spent(sink: &dyn Sink, role: &str, model: &str, usage: &Usage) {
+    if usage.requests > 0 {
+        sink.event(EventKind::Spent { role: role.into(), model: model.into(), usage: *usage, cost_usd: crate::catalog::cost_usd(model, usage) });
+    }
+}
+
 pub struct Turn {
     pub provider: Arc<dyn Provider>,
     pub model: String,
+    /// Who the requests are billed to, as ("role", "provider/model"): told
+    /// after each request, so that the cost shows while the turn runs.
+    pub bills: (&'static str, String),
     pub effort: Option<String>,
     pub tools: ToolContext,
     pub max_steps: u32,
@@ -157,8 +167,9 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
             // Never in the middle of a tool round: here every call has its result.
             // And only when there is a real conversation to summarize, not a long system prompt alone.
             if size > compaction.limit && history.len() > 2 && estimate_tokens(&history[1..]) > compaction.limit / 4 {
-                let (spent, replaced) = compact(compaction, history, size, sink, &turn.cancel).await;
-                summary_usage.add(&spent);
+                let (summary, replaced) = compact(compaction, history, size, sink, &turn.cancel).await;
+                spent(sink, "summary", &compaction.reference, &summary);
+                summary_usage.add(&summary);
                 if replaced {
                     measured = 0;
                     sink.checkpoint(history);
@@ -199,6 +210,7 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
             }
         };
         usage.add(&answer.usage);
+        spent(sink, turn.bills.0, &turn.bills.1, &answer.usage);
         measured = answer.usage.input_tokens + answer.usage.output_tokens;
         if !answer.content.trim().is_empty() {
             sink.event(EventKind::AssistantText { text: answer.content.clone() });
@@ -298,6 +310,7 @@ pub(crate) mod tests {
         Turn {
             provider,
             model: "test".into(),
+            bills: ("solo", "test/test".into()),
             effort: None,
             tools: crate::tools::test_context(dir),
             max_steps,

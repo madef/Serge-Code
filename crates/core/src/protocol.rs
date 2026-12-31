@@ -283,6 +283,16 @@ pub enum EventKind {
     Review { approved: bool, remarks: Vec<String> },
     /// A command of the project run to check the work.
     Check { command: String, ok: bool, summary: String },
+    /// What one request to a model cost, told as the turn runs. The sum since
+    /// `turn_started` is the cost so far; `turn_ended` gives the final account.
+    Spent {
+        role: String,
+        /// "provider/model".
+        model: String,
+        usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    },
     TurnEnded {
         reason: EndReason,
         usage: Usage,

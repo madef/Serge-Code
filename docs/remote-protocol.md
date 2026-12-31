@@ -432,6 +432,7 @@ rebuilds the whole display, which is how several screens show the same thing.
 | `agent_text` | `role`, `text` | Text of a team member other than the lead: detail |
 | `review` | `approved`, `remarks` | The verdict of the reviewer, or of the integrator on the screenshots |
 | `check` | `command`, `ok`, `summary` | A project command run to check the work |
+| `spent` | `role`, `model`, `usage`, `cost_usd`? | one request to a model came back; add them up since `turn_started` for the cost so far, by role if wanted. `turn_ended` then gives the account that counts |
 | `turn_ended` | `reason`, `usage`, `cost_usd`?, `by_role`? | `reason`: `done`, `stopped`, `error`, `step_limit` |
 | `mode_changed` | `mode` | |
 | `notice` | `text` | |

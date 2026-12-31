@@ -47,6 +47,9 @@ pub struct Renderer {
     pub total: Usage,
     pub cost: f64,
     pub cost_unknown: bool,
+    /// What the running turn spent so far, by role and model: already in
+    /// `cost`, and replaced by the account the end of the turn gives.
+    turn_spent: Vec<(String, String, f64)>,
     /// A question waiting for an answer on this screen, and its suggested
     /// answers. No suggestion list at all: it asks for a yes or a no.
     pub question: Option<(u64, Option<Vec<String>>)>,
@@ -80,6 +83,7 @@ impl Renderer {
             total: Usage::default(),
             cost: 0.0,
             cost_unknown: false,
+            turn_spent: Vec::new(),
             question: None,
             waiting: Vec::new(),
             site: None,
@@ -134,6 +138,11 @@ impl Renderer {
         if !self.partial.is_empty() {
             out.push(std::mem::take(&mut self.partial));
         }
+    }
+
+    /// What the running turn cost so far, one line per role; empty between turns.
+    pub fn turn_cost_lines(&self) -> Vec<String> {
+        self.turn_spent.iter().map(|(role, model, cost)| format!("    {} · {model} · {}", self.role(role), dollars(self.lang, *cost))).collect()
     }
 
     pub fn cost_line(&self) -> String {
@@ -275,6 +284,7 @@ impl Renderer {
                 self.working = true;
                 self.mode = *mode;
                 self.model = Some(model.clone());
+                self.turn_spent.clear();
                 self.last_answer.clear();
                 let plan = if *mode == Mode::Plan { " · plan" } else { "" };
                 out.push(self.dim(&format!("▶ {model}{plan}")));
@@ -364,6 +374,8 @@ impl Renderer {
                 self.streamed = false;
                 self.working = false;
                 self.total.add(usage);
+                // The requests were counted as they came: the account of the turn replaces them.
+                self.cost -= self.turn_spent.drain(..).map(|(_, _, cost)| cost).sum::<f64>();
                 match cost_usd {
                     Some(cost) => self.cost += cost,
                     None if usage.requests > 0 => self.cost_unknown = true,
@@ -398,6 +410,16 @@ impl Renderer {
                     }
                 }
             }
+            EventKind::Spent { role, model, cost_usd, .. } => match cost_usd {
+                Some(cost) => {
+                    self.cost += cost;
+                    match self.turn_spent.iter_mut().find(|(r, m, _)| r == role && m == model) {
+                        Some(entry) => entry.2 += cost,
+                        None => self.turn_spent.push((role.clone(), model.clone(), *cost)),
+                    }
+                }
+                None => self.cost_unknown = true,
+            },
             EventKind::ModeChanged { mode } => {
                 self.mode = *mode;
                 let name = if *mode == Mode::Plan { "plan" } else { "auto" };
@@ -446,6 +468,22 @@ mod tests {
         assert_eq!(r.queued, [1, 2]);
         r.handle(&event(3, EventKind::TurnStarted { messages: vec![1, 2], model: "m".into(), mode: Mode::Auto }));
         assert!(r.queued.is_empty() && r.working);
+    }
+
+    #[test]
+    fn the_cost_grows_while_the_turn_runs_and_is_not_counted_twice() {
+        let mut r = Renderer::new(Lang::Fr, false);
+        r.handle(&event(1, EventKind::TurnStarted { messages: vec![1], model: "m".into(), mode: Mode::Auto }));
+        let usage = Usage { input_tokens: 100, output_tokens: 10, requests: 1, ..Usage::default() };
+        let spent = |role: &str, cost| EventKind::Spent { role: role.into(), model: "p/m".into(), usage, cost_usd: Some(cost) };
+        assert!(r.handle(&event(2, spent("lead", 0.5))).is_empty());
+        r.handle(&event(3, spent("developer", 0.25)));
+        r.handle(&event(4, spent("developer", 0.25)));
+        assert!((r.cost - 1.0).abs() < 1e-9);
+        assert_eq!(r.turn_cost_lines(), ["    chef d'équipe · p/m · 0,50 $", "    développeur · p/m · 0,50 $"]);
+        r.handle(&event(5, EventKind::TurnEnded { reason: EndReason::Done, usage, cost_usd: Some(1.01), by_role: Vec::new() }));
+        assert!((r.cost - 1.01).abs() < 1e-9);
+        assert!(r.turn_cost_lines().is_empty());
     }
 
     #[test]

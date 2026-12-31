@@ -88,6 +88,8 @@ async fn queued_messages_wait_for_go_and_two_screens_see_the_same_journal() {
     let seqs: Vec<u64> = seen_first.iter().map(|(seq, _)| *seq).collect();
     assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
     assert!(matches!(&seen_first.last().unwrap().1, EventKind::TurnEnded { reason: EndReason::Done, usage, .. } if usage.requests == 2));
+    // Each request told what it cost as it came back, before the end of the turn.
+    assert_eq!(seen_first.iter().filter(|(_, kind)| matches!(kind, EventKind::Spent { role, usage, .. } if role == "solo" && usage.requests == 1)).count(), 2);
     assert!(seen_first.iter().any(|(_, kind)| matches!(kind, EventKind::TurnStarted { messages, .. } if messages == &vec![1, 2])));
 
     assert_eq!(std::fs::read_to_string(project.path().join("out.txt")).unwrap(), "made\n");

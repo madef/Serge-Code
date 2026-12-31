@@ -95,7 +95,7 @@ mêmes partout ; ce que la console répond suit la langue de la machine.
 | `/models NOM` | nom du fournisseur | Liste les modèles que ce fournisseur propose, numérotés, avec prix et contexte quand ils sont connus |
 | `/models NOM 1,3,5` ou `/models NOM tout` | numéros de la liste | Choisit les modèles gardés pour ce fournisseur |
 | `/model` | | Montre le modèle et l'effort de chaque rôle pour la session, et dit quand un choix vient de la session ou du projet |
-| `/model RÔLE fournisseur/modèle [EFFORT]` | rôle : `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Change le modèle d'un rôle **pour cette session**, et son effort si on le donne. Avant le premier message, le choix vaut pour la session qui va commencer |
+| `/model RÔLE fournisseur/modèle [EFFORT]` | rôle : `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Change le modèle d'un rôle **pour cette session**, et son effort si on le donne. Avant le premier message, le choix vaut pour la session qui va commencer. Pour `developer`, le modèle et l'effort donnés deviennent les seuls que le chef d'équipe peut choisir pour une tâche ; une liste où il choisit s'écrit dans le fichier de configuration (`models`, `efforts`) |
 | `/model RÔLE EFFORT` | par exemple `/model lead high` | Change seulement l'effort d'un rôle, pour cette session |
 | `/model … --project` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix pour le projet, dans `.serge-code/project.toml` : il vaut pour toutes ses sessions |
 | `/model … --global` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix dans la configuration générale |

@@ -288,7 +288,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `provider_models` | `name` | `models` offered by the provider, `kept` |
 | `models_set` | `provider`, `models` | |
 | `role_list` | `session`? | `roles`, `team`; with a session, the roles that session uses and `origin`: for each role, `session`, `project` or `global` |
-| `role_set` | `role`, `model`?, `effort`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without) |
+| `role_set` | `role`, `model`?, `effort`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without). For `developer`, `model` and `effort` replace the lists the lead picks from: they become the only choice |
 | `provider_list` | | `providers` (for each: `name`, `kind`, `base_url`, `has_key`, `models` kept), `kinds` (what can be added: `anthropic`, `openai`, `mistral`, `openrouter`, `zai`, `ollama`, `openai-compatible`) |
 | `provider_add` | `name`, `kind`, `key`?, `base_url`? | `models` the provider offers (each with `id`, `known`, `input`, `output` prices), maybe `warning`. The key travels inside the encrypted channel, is stored on the host and never comes back |
 | `provider_remove` | `name` | |

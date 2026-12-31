@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2 (2026-12-31)
+
+- Choosing the developer's model or effort (`/model developer …`,
+  `role_set`) now replaces the list the lead picks from. Before, the model
+  was added in front of the list and the effort was ignored when a list of
+  efforts existed: a lead could still hand tasks to a model chosen earlier,
+  at another effort, while every screen showed the new choice.
+
 ## 0.5.1 (2026-12-31)
 
 - An image with a side over 2000 pixels is no longer sent as it is. A page

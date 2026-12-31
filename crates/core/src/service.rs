@@ -360,6 +360,7 @@ impl Service {
             }
             RequestBody::Answer { session, question, allow, text } => Ok(json!({"answered": self.session(&session)?.answer(question, allow, text)})),
             RequestBody::Diff { session } => self.session(&session)?.diff(),
+            RequestBody::Attachment { session, message, index, max_side } => self.session(&session)?.attachment(message, index, max_side),
             RequestBody::Worktree { session } => Ok(json!({"cwd": self.session(&session)?.worktree()?})),
             RequestBody::Capture { session } => {
                 let session = self.session(&session)?;

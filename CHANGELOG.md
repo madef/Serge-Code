@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 (2026-12-31)
+
+- New request `attachment`: a file joined to a message is read back from the
+  host, whole or, for an image, no larger than a size asked for. A remote
+  screen can then show the real picture in the conversation, on any device.
+
 ## 0.7.1 (2026-12-31)
 
 - Console: pasting the path of an image (what a file manager or a screenshot

@@ -81,6 +81,17 @@ pub enum RequestBody {
         #[serde(default)]
         base_url: Option<String>,
     },
+    /// A file joined to a message of the session, read back from the host:
+    /// the `index`-th file (from 0) of the message `message`. `max_side` asks
+    /// for an image no side of which is longer, for a thumbnail.
+    Attachment {
+        session: String,
+        message: u64,
+        #[serde(default)]
+        index: u32,
+        #[serde(default)]
+        max_side: Option<u32>,
+    },
     /// Replaces the key of a provider; its models and the roles stay as they are.
     ProviderKey { name: String, key: String },
     ProviderRemove { name: String },

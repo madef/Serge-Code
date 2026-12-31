@@ -357,6 +357,36 @@ impl Session {
         waiting
     }
 
+    /// A file joined to a message, as it was received; an image may be asked
+    /// smaller, and then comes as a JPEG.
+    pub fn attachment(&self, message: u64, index: u32, max_side: Option<u32>) -> Result<Value> {
+        use base64::Engine;
+        let prefix = format!("{message}-{index}-");
+        let found = std::fs::read_dir(self.dir.join("attachments"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .context("unknown_attachment: no such file in this session")?;
+        let name = found.file_name().to_string_lossy()[prefix.len()..].to_string();
+        let mut media_type = media_type_of(&name).to_string();
+        let mut bytes = std::fs::read(found.path())?;
+        if let (Some(side), true) = (max_side.filter(|side| *side > 0), media_type.starts_with("image/")) {
+            // An image that cannot be read is sent as it is.
+            if let Ok(picture) = image::load_from_memory(&bytes) {
+                if picture.width() > side || picture.height() > side {
+                    let mut small = std::io::Cursor::new(Vec::new());
+                    if image::DynamicImage::ImageRgb8(picture.thumbnail(side, side).to_rgb8()).write_to(&mut small, image::ImageFormat::Jpeg).is_ok() {
+                        bytes = small.into_inner();
+                        media_type = "image/jpeg".into();
+                    }
+                }
+            }
+        }
+        Ok(json!({"name": name, "media_type": media_type, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+    }
+
     /// The changes of the session's folder: a summary and the diff against the last commit.
     pub fn diff(&self) -> Result<Value> {
         let cwd = self.cwd();

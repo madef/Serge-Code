@@ -116,6 +116,38 @@ async fn queued_messages_wait_for_go_and_two_screens_see_the_same_journal() {
     assert_eq!(again.requests.lock().unwrap()[0].messages.len(), 6);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_joined_to_a_message_is_read_back_whole_or_smaller() {
+    use base64::Engine;
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    start(&paths, config(project.path(), SendMode::Queue), Arc::new(Scripted::default())).await;
+    let (client, _events) = Client::connect(&paths.socket).await.unwrap();
+    let id = client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap()["session"]["id"].as_str().unwrap().to_string();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(400, 200).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let code = base64::engine::general_purpose::STANDARD;
+    let uploads = vec![
+        Upload { name: "notes.txt".into(), media_type: None, data: code.encode("remember the milk") },
+        Upload { name: "wide shot.png".into(), media_type: None, data: code.encode(&png) },
+    ];
+    let sent = client.request(RequestBody::Send { session: id.clone(), text: "look".into(), go: None, attachments: uploads }).await.unwrap();
+    let message = sent["id"].as_u64().unwrap();
+    let ask = |index, max_side| client.request(RequestBody::Attachment { session: id.clone(), message, index, max_side });
+    let notes = ask(0, None).await.unwrap();
+    assert_eq!((notes["media_type"].as_str().unwrap(), code.decode(notes["data"].as_str().unwrap()).unwrap()), ("text/plain", b"remember the milk".to_vec()));
+    // As it was received when no size is asked, or when it is small enough.
+    assert_eq!(code.decode(ask(1, None).await.unwrap()["data"].as_str().unwrap()).unwrap(), png);
+    assert_eq!(ask(1, Some(800)).await.unwrap()["media_type"], "image/png");
+    let small = ask(1, Some(100)).await.unwrap();
+    assert_eq!(small["media_type"], "image/jpeg");
+    let picture = image::load_from_memory(&code.decode(small["data"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!((picture.width(), picture.height()), (100, 50));
+    assert!(ask(2, None).await.unwrap_err().to_string().starts_with("unknown_attachment"));
+}
+
 /// A provider that lists no model, and accepts one key only.
 async fn provider_accepting(key: &'static str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

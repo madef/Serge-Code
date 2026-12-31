@@ -314,16 +314,24 @@ pub fn role_name(typed: &str) -> Option<&'static str> {
     })
 }
 
-/// Puts a model or an effort into a role. Developers are a list the lead
-/// picks from: the model given leads it.
+/// Puts a model or an effort into a role. Developers are lists the lead
+/// picks from: what is chosen here becomes the whole list, so that the model
+/// and the effort a user sets are the ones that work, and no other. A list
+/// of several is written in the configuration file.
 pub fn set_role(target: &mut Role, role: &str, model: Option<String>, effort: Option<String>) {
-    if let Some(model) = model {
-        if role == "developer" {
-            target.models.retain(|m| m != &model);
-            target.models.insert(0, model);
-        } else {
-            target.model = model;
+    if role == "developer" {
+        if let Some(model) = model {
+            target.model.clear();
+            target.models = vec![model];
         }
+        if let Some(effort) = effort {
+            target.efforts = vec![effort.clone()];
+            target.effort = Some(effort);
+        }
+        return;
+    }
+    if let Some(model) = model {
+        target.model = model;
     }
     if effort.is_some() {
         target.effort = effort;
@@ -639,6 +647,19 @@ mod tests {
         assert!(session.has("reviewer") && !session.has("developer"));
         assert_eq!(role_name("chef"), Some("lead"));
         assert_eq!(role_name("boss"), None);
+    }
+
+    /// The developer a user chooses is the one that works: the lead is left
+    /// no other model and no other effort to pick, whatever was listed before.
+    #[test]
+    fn a_developer_chosen_replaces_the_list_the_lead_picked_from() {
+        let mut roles = Roles::default();
+        let mut session = RoleOverrides::default();
+        let slot = session.slot("developer").unwrap().get_or_insert_with(Role::default);
+        set_role(slot, "developer", Some("anthropic/claude-opus-5-5".into()), None);
+        set_role(slot, "developer", Some("mistral/mistral-5-flash".into()), Some("max".into()));
+        session.apply(&mut roles);
+        assert_eq!(roles.developer_choices(), (vec!["mistral/mistral-5-flash".to_string()], vec!["max".to_string()]));
     }
 
     #[test]

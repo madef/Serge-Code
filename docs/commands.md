@@ -94,7 +94,7 @@ everywhere; what the console answers follows the language of the machine.
 | `/models NAME` | name of the provider | Lists the models this provider offers, numbered, with price and context when they are known |
 | `/models NAME 1,3,5` or `/models NAME all` | numbers of the list | Chooses the models kept for this provider |
 | `/model` | | Shows the model and the effort of each role for the session, and says when a choice comes from the session or from the project |
-| `/model ROLE provider/model [EFFORT]` | role: `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Changes the model of a role **for this session**, and its effort when given. Before the first message, the choice holds for the session about to start |
+| `/model ROLE provider/model [EFFORT]` | role: `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Changes the model of a role **for this session**, and its effort when given. Before the first message, the choice holds for the session about to start. For `developer`, the model and the effort given become the only ones the lead can hand a task to; a list to pick from is written in the configuration file (`models`, `efforts`) |
 | `/model ROLE EFFORT` | for example `/model lead high` | Changes only the effort of a role, for this session |
 | `/model … --project` | added to either form above | Records the choice for the project, in `.serge-code/project.toml`: it holds for all its sessions |
 | `/model … --global` | added to either form above | Records the choice in the general configuration |

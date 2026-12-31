@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0 (2026-12-31)
+
+- `/report [N|all] [QUESTION]`, and `report` for remote clients: a reporter,
+  a model that took no part in the work, reads the record of the last
+  exchange (or the last N, compared, or all) and tells in plain language who
+  did what, what the lead asked of each developer word for word, what the
+  reviewer and the integrator said, what changed, what each role cost and
+  what stands out. It only reads, is the session's main model, costs like a
+  turn, and stays out of the conversation. `/copy` takes the last report.
+- The journal keeps what a report needs: `delegated` (every brief of the
+  lead, with the model and effort that got it, the checks and the criteria),
+  `changes` (the files a delegation changed), and `role` on `tool_call`.
+  Sessions recorded before take their briefs from the lead's conversation.
+
 ## 0.4.0 (2026-12-30)
 
 - Screenshots are versions of a session, no longer before/after pairs: V0

@@ -53,7 +53,16 @@ pub const COMMANDS: &[Command] = &[
         ],
     },
     Command { name: "cost", usage: "", about: ("coût de la session", "cost of the session") , subs: &[] },
-    Command { name: "copy", usage: "", about: ("copie la dernière réponse dans le presse-papiers", "copies the last answer to the clipboard"), subs: &[] },
+    Command {
+        name: "report",
+        usage: "[N|all] [QUESTION]",
+        about: ("un rapporteur relit le dernier échange et raconte qui a fait quoi, et ce que ça a coûté", "a reporter reads the last exchange and tells who did what, and what it cost"),
+        subs: &[
+            Sub { name: "all", usage: "[QUESTION]", about: ("relit tous les échanges de la session", "reads every exchange of the session") },
+            Sub { name: "2", usage: "[QUESTION]", about: ("relit les deux derniers échanges et les compare", "reads the last two exchanges and compares them") },
+        ],
+    },
+    Command { name: "copy", usage: "", about: ("copie la dernière réponse, ou le dernier rapport, dans le presse-papiers", "copies the last answer, or the last report, to the clipboard"), subs: &[] },
     Command { name: "diff", usage: "", about: ("changements de la session", "changes made by the session"), subs: &[] },
     Command { name: "worktree", usage: "", about: ("passe la session dans un worktree à elle, sur sa propre branche", "moves the session into a worktree of its own, on its own branch"), subs: &[] },
     Command { name: "commit", usage: "[INSTRUCTIONS]", about: ("prépare et fait un commit (skill)", "prepares and makes a commit (skill)"), subs: &[] },

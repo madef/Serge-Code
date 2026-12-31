@@ -114,9 +114,14 @@ commands with what each one does, a command followed by a space proposes what
 it takes, `@` proposes files to attach, and what cannot be undone asks for
 confirmation. Command names are in English: `/new`, `/sessions`, `/load N`,
 `/remove`, `/go`, `/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`,
-`/copy`, `/skills`, `/projects`, `/cd`, `/folders`, `/authorize`, `/diff`,
+`/report`, `/copy`, `/skills`, `/projects`, `/cd`, `/folders`, `/authorize`, `/diff`,
 `/worktree`, `/commit`, `/mr`, `/providers`, `/models`, `/model`, `/site`,
 `/captures`, `/remote`, `/connect`, `/help`, `/quit`.
+
+`/report` asks a model that took no part in the work to read the record of
+the last exchange and tell who did what: what the lead asked of each
+developer word for word, what was reviewed, what changed, what each role
+cost. `/report 2` compares the last two exchanges; a question may follow.
 
 Other commands: `serge-code sessions`, `status`, `stop`, `folder add [PATH]`,
 `folder list`, `provider [add|list|remove]`, `remote [open|close|pair|revoke]`,

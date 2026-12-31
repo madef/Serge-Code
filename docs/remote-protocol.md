@@ -283,6 +283,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `diff` | `session` | `status` (short Git status), `diff` (against the last commit) |
 | `worktree` | `session` | `cwd`: the session now works in a Git worktree of its own |
 | `capture` | `session` | `path`, `pages`, `version`, `new`: the pages photographed now as the next version of the session; `new` is false when they look exactly as in the last version, and `version` is then that one |
+| `report` | `session`, `exchanges`?, `question`? | `started`, `exchanges` (how many the report covers), `model`. Starts a reporter on the last `exchanges` exchanges (1 when absent, 0 for all): see Reports. Errors: `busy` while the session works, `nothing_to_report` before its first finished exchange |
 | `provider_list` | | `providers` (`name`, `kind`, `base_url`, `has_key`, `models`), `kinds` |
 | `provider_models` | `name` | `models` offered by the provider, `kept` |
 | `models_set` | `provider`, `models` | |
@@ -422,9 +423,12 @@ rebuilds the whole display, which is how several screens show the same thing.
 | `unqueued` | `id` | A waiting message was removed |
 | `turn_started` | `messages`, `model`, `mode` | Work starts on these queued message ids |
 | `assistant_text` | `text` | Text for the user, complete |
-| `tool_call` | `call_id`, `name`, `summary` | A model uses a tool |
+| `tool_call` | `call_id`, `name`, `summary`, `role`? | A model uses a tool; `role` names the member of the team (`developer`, `reviewer`, `integrator`, `reporter`), absent for the lead or the single model |
 | `tool_result` | `call_id`, `ok`, `summary` | |
-| `stage` | `role`, `title`, `model`, `effort`? | A member of the team starts: `developer`, `reviewer`, `integrator` |
+| `delegated` | `tasks`, `checks`?, `criteria`? | The lead hands the work out. Each task: `title`, `brief` (what the developer is asked, word for word), `files`?, `model`, `effort`?, `skills`? |
+| `changes` | `stat` | The files a delegation changed, as `git diff --stat` lists them |
+| `stage` | `role`, `title`, `model`, `effort`? | A member of the team starts: `developer`, `reviewer`, `integrator`, `reporter` |
+| `report` | `text`, `model`, `exchanges` | The report a reporter wrote, complete, in Markdown: see Reports |
 | `agent_text` | `role`, `text` | Text of a team member other than the lead: detail |
 | `review` | `approved`, `remarks` | The verdict of the reviewer, or of the integrator on the screenshots |
 | `check` | `command`, `ok`, `summary` | A project command run to check the work |
@@ -440,6 +444,38 @@ rebuilds the whole display, which is how several screens show the same thing.
 Clients must ignore event kinds and fields they do not know: new ones will be
 added.
 
+### Reports
+
+`report` asks a model that took no part in the work to tell what happened
+during the last exchanges of a session: who did what, what the lead asked of
+each developer, what was reviewed, what changed, what each role cost. An
+exchange is one turn of work on the user's messages. `question`, when given,
+is answered first.
+
+```json
+{"id":9,"op":"report","session":"46dae286","exchanges":2,"question":"Why did the second one cost more?"}
+{"type":"reply","id":9,"ok":true,"data":{"started":true,"exchanges":2,"model":"mistral/mistral-large-4"}}
+```
+
+The reporter is the session's main model. It runs like a turn and is shown
+with the same events, so a client that follows turns already follows it:
+
+1. `turn_started` with an empty `messages` list, then `stage` with `role`
+   `reporter`.
+2. While it writes, `delta` messages, as for any text.
+3. Maybe `tool_call` and `tool_result` with `role` `reporter` (it may read a
+   file or look at a screenshot to check a point; it cannot write or run
+   anything). What it wrote before using a tool comes as `agent_text` with
+   `role` `reporter`: a client that showed the deltas does not show it again.
+4. `report`, with the whole text: a client that showed the deltas must not
+   show it a second time. It is the text to offer for copying.
+5. `turn_ended`, whose `by_role` holds one entry, `reporter`, with its cost.
+   `stop` interrupts it; no `report` event comes then.
+
+A report is not part of the conversation: no model of the session ever reads
+it, and reports are left out of later reports. A turn with an empty
+`messages` list is a report, not an exchange.
+
 ### Text being written
 
 While a model writes, the service also sends the text as it comes:
@@ -449,8 +485,9 @@ While a model writes, the service also sends the text as it comes:
 ```
 
 Deltas are not part of the journal and are never replayed. The complete text
-always follows as an `assistant_text` event: a client that showed the deltas
-must not show that text a second time.
+always follows as an `assistant_text` event (a `report` event for the text of
+a reporter): a client that showed the deltas must not show that text a second
+time.
 
 ### A minimal client, step by step
 

@@ -60,6 +60,17 @@ pub enum RequestBody {
     Worktree { session: String },
     /// Takes screenshots of the project's pages now, for the follow-up site.
     Capture { session: String },
+    /// Starts a reporter: a model that reads the record of the last
+    /// exchanges of the session and tells who did what, and what it cost.
+    /// `exchanges`: how many of the last ones (1 when absent, 0 for all);
+    /// `question`: what the user wants to understand in particular.
+    Report {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exchanges: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<String>,
+    },
     ProviderList,
     /// Adds or replaces a provider, then lists its models: the test of the key.
     ProviderAdd {
@@ -236,7 +247,14 @@ pub enum EventKind {
     Unqueued { id: u64 },
     TurnStarted { messages: Vec<u64>, model: String, mode: Mode },
     AssistantText { text: String },
-    ToolCall { call_id: String, name: String, summary: String },
+    /// `role`: the member of the team that calls, absent for the lead or the single model.
+    ToolCall {
+        call_id: String,
+        name: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
     ToolResult { call_id: String, ok: bool, summary: String },
     /// A member of the team starts working: "lead", "developer", "reviewer".
     Stage {
@@ -246,6 +264,20 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
+    /// The lead hands the work out: what it asks of each developer, word
+    /// for word, the checks it wants run and what must be true at the end.
+    Delegated {
+        tasks: Vec<Brief>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        criteria: Vec<String>,
+    },
+    /// The files a delegation changed, as `git diff --stat` lists them.
+    Changes { stat: String },
+    /// What the reporter wrote about the last `exchanges` exchanges: for the
+    /// user, complete, and no part of the conversation with the models.
+    Report { text: String, model: String, exchanges: u32 },
     /// Text written by a member of the team other than the lead: detail, not conversation.
     AgentText { role: String, text: String },
     Review { approved: bool, remarks: Vec<String> },
@@ -295,6 +327,21 @@ pub struct Usage {
     pub output_tokens: u64,
     #[serde(default)]
     pub requests: u64,
+}
+
+/// One task of a delegation, as the lead wrote it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Brief {
+    pub title: String,
+    pub brief: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// "provider/model" of the developer that got it.
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
 }
 
 /// What one role spent in a turn.

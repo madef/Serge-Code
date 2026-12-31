@@ -125,6 +125,7 @@ impl Renderer {
             "developer" => t(self.lang, Msg::RoleDeveloper).to_string(),
             "reviewer" => t(self.lang, Msg::RoleReviewer).to_string(),
             "integrator" => t(self.lang, Msg::RoleIntegrator).to_string(),
+            "reporter" => t(self.lang, Msg::RoleReporter).to_string(),
             other => other.to_string(),
         }
     }
@@ -307,6 +308,32 @@ impl Renderer {
                 }
                 out.push(self.dim(&line));
             }
+            EventKind::Delegated { tasks, .. } => {
+                self.flush(&mut out);
+                // What the lead asks of each developer: the start of the brief, the whole is for /report.
+                for task in tasks {
+                    let brief: String = task.brief.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let short: String = brief.chars().take(200).collect();
+                    out.push(self.dim(&format!("  ⇢ {} : {short}{}", task.title, if brief.chars().count() > 200 { "…" } else { "" })));
+                }
+            }
+            EventKind::Changes { stat } => out.extend(stat.lines().filter(|l| !l.trim().is_empty()).map(|line| self.dim(&format!("   {line}")))),
+            EventKind::Report { text, exchanges, .. } => {
+                // The report is what /copy takes: it is made to be passed on.
+                self.last_answer = text.clone();
+                if self.streamed {
+                    self.flush(&mut out);
+                    self.streamed = false;
+                } else {
+                    out.extend(text.lines().map(str::to_string));
+                }
+                out.push(self.dim(&format!("  {} · {exchanges} {}", t(self.lang, Msg::ReportTitle), t(self.lang, Msg::ReportOf))));
+            }
+            // What a reporter writes before it looks something up was shown as it came.
+            EventKind::AgentText { role, .. } if role == "reporter" && self.streamed => {
+                self.flush(&mut out);
+                self.streamed = false;
+            }
             EventKind::AgentText { text, .. } => {
                 // Detail of the work, not conversation: one line is enough.
                 if let Some(line) = text.lines().find(|l| !l.trim().is_empty()) {
@@ -460,7 +487,7 @@ mod tests {
         let mut r = Renderer::new(Lang::En, false);
         r.replay_until = 6;
         r.handle(&event(5, EventKind::Question { id: 3, text: "Blue or red?".into(), path: None, options: vec![] }));
-        let last = r.handle(&event(6, EventKind::ToolCall { call_id: "c".into(), name: "x".into(), summary: "y".into() }));
+        let last = r.handle(&event(6, EventKind::ToolCall { call_id: "c".into(), name: "x".into(), summary: "y".into(), role: None }));
         assert!(last.iter().any(|line| line.contains("Blue or red?")), "{last:?}");
         assert_eq!(r.question, Some((3, Some(vec![]))));
         // A turn that ended waits for nothing, whatever was left.
@@ -484,8 +511,25 @@ mod tests {
     #[test]
     fn a_failed_tool_shows_but_a_successful_one_stays_quiet() {
         let mut r = Renderer::new(Lang::En, false);
-        assert_eq!(r.handle(&event(1, EventKind::ToolCall { call_id: "c".into(), name: "grep".into(), summary: "grep x".into() })), ["  · grep x"]);
+        assert_eq!(r.handle(&event(1, EventKind::ToolCall { call_id: "c".into(), name: "grep".into(), summary: "grep x".into(), role: None })), ["  · grep x"]);
         assert!(r.handle(&event(2, EventKind::ToolResult { call_id: "c".into(), ok: true, summary: "3 matches".into() })).is_empty());
         assert_eq!(r.handle(&event(3, EventKind::ToolResult { call_id: "c".into(), ok: false, summary: "exit 1".into() })), ["    ✗ exit 1"]);
+    }
+
+    #[test]
+    fn a_report_is_shown_once_and_is_what_copy_takes() {
+        let mut r = Renderer::new(Lang::En, false);
+        r.handle(&event(1, EventKind::TurnStarted { messages: vec![], model: "m".into(), mode: Mode::Auto }));
+        // What the reporter says before looking something up came as it was written.
+        assert_eq!(r.handle(&delta("Let me check.")), Vec::<String>::new());
+        assert_eq!(r.handle(&event(2, EventKind::AgentText { role: "reporter".into(), text: "Let me check.".into() })), ["Let me check."]);
+        assert_eq!(r.handle(&delta("# Report\nAll good.")), ["# Report"]);
+        let shown = r.handle(&event(3, EventKind::Report { text: "# Report\nAll good.".into(), model: "m".into(), exchanges: 2 }));
+        assert_eq!(shown[0], "All good.");
+        assert!(shown[1].contains("2 exchange(s) read"));
+        assert_eq!(r.last_answer, "# Report\nAll good.");
+        // Replayed from the journal, without the text having streamed: printed whole.
+        let mut again = Renderer::new(Lang::En, false);
+        assert_eq!(again.handle(&event(1, EventKind::Report { text: "# Report\nAll good.".into(), model: "m".into(), exchanges: 1 }))[..2], ["# Report", "All good."]);
     }
 }

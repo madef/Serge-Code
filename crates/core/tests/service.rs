@@ -548,3 +548,57 @@ async fn a_session_moves_to_another_project_and_keeps_its_conversation() {
     let told = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
     assert!(told.contains("where are we?") && told.contains("second project"), "{told}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reporter_tells_the_last_exchange_without_entering_the_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    std::fs::write(project.path().join("a.txt"), "one\n").unwrap();
+    let provider = Arc::new(Scripted::new(vec![
+        say("It says one."),
+        // The reporter: a word, a look at a file, then the report.
+        ChatResponse { content: "Let me check a.txt.".into(), ..call("read_file", r#"{"path":"a.txt"}"#) },
+        say("# Report\nThe model answered that a.txt says one."),
+        say("Still one."),
+    ]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+
+    // Nothing to report on before the first exchange.
+    let early = client.request(RequestBody::Report { session: id.clone(), exchanges: None, question: None }).await;
+    assert!(early.unwrap_err().to_string().contains("nothing_to_report"));
+
+    client.request(RequestBody::Send { session: id.clone(), text: "What does a.txt say?".into(), go: None, attachments: vec![] }).await.unwrap();
+    until_turn_end(&mut events).await;
+    let reply = client.request(RequestBody::Report { session: id.clone(), exchanges: Some(0), question: Some("Why so short?".into()) }).await.unwrap();
+    assert_eq!((reply["started"].as_bool(), reply["exchanges"].as_u64(), reply["model"].as_str()), (Some(true), Some(1), Some("test/model")));
+    let seen: Vec<EventKind> = until_turn_end(&mut events).await.into_iter().map(|(_, kind)| kind).collect();
+
+    assert!(matches!(&seen[0], EventKind::TurnStarted { messages, .. } if messages.is_empty()));
+    assert!(matches!(&seen[1], EventKind::Stage { role, model, .. } if role == "reporter" && model == "test/model"));
+    assert!(seen.iter().any(|kind| matches!(kind, EventKind::AgentText { role, text } if role == "reporter" && text == "Let me check a.txt.")));
+    assert!(seen.iter().any(|kind| matches!(kind, EventKind::ToolCall { name, role: Some(role), .. } if name == "read_file" && role == "reporter")));
+    assert!(seen.iter().any(|kind| matches!(kind, EventKind::Report { text, exchanges: 1, .. } if text.starts_with("# Report"))));
+    assert!(!seen.iter().any(|kind| matches!(kind, EventKind::AssistantText { .. })), "a report is not an answer of the conversation");
+    assert!(matches!(seen.last().unwrap(), EventKind::TurnEnded { reason: EndReason::Done, by_role, .. } if by_role.len() == 1 && by_role[0].role == "reporter" && by_role[0].usage.requests == 2));
+
+    {
+        let requests = provider.requests.lock().unwrap();
+        // The reporter gets the record and the question, reads and cannot write.
+        let Message::User { content, .. } = &requests[1].messages[1] else { panic!("no record") };
+        assert!(content.contains("What does a.txt say?") && content.contains("It says one.") && content.contains("Why so short?"));
+        let names: Vec<&str> = requests[1].tools.iter().map(|tool| tool.name).collect();
+        assert!(names.contains(&"read_file") && !names.contains(&"edit_file") && !names.contains(&"run_command"));
+    }
+
+    // The conversation goes on as if no report had been made.
+    client.request(RequestBody::Send { session: id.clone(), text: "And now?".into(), go: None, attachments: vec![] }).await.unwrap();
+    until_turn_end(&mut events).await;
+    let requests = provider.requests.lock().unwrap();
+    let texts: Vec<String> = requests[3].messages.iter().map(|m| serde_json::to_string(m).unwrap()).collect();
+    assert_eq!(texts.len(), 4, "system, question, answer, new question");
+    assert!(!texts.iter().any(|text| text.contains("Report")));
+}

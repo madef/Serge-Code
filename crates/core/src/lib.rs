@@ -15,6 +15,7 @@ pub mod prompt;
 pub mod protocol;
 pub mod provider;
 pub mod remote;
+pub mod report;
 pub mod secrets;
 pub mod service;
 pub mod session;

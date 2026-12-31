@@ -365,6 +365,7 @@ impl Service {
                 let session = self.session(&session)?;
                 session.capture().await
             }
+            RequestBody::Report { session, exchanges, question } => self.session(&session)?.report(exchanges, question),
             RequestBody::ProviderList => {
                 let config = self.shared.config.read().unwrap();
                 let providers: Vec<Value> = config

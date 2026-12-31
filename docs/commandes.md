@@ -67,7 +67,8 @@ mêmes partout ; ce que la console répond suit la langue de la machine.
 | `/stop` | | Interrompt le travail en cours |
 | `/mode [plan\|auto]` | sans argument : bascule | `plan` : le modèle lit et propose, sans rien écrire ni lancer. `auto` : il travaille librement dans les dossiers autorisés. Choisir `plan` pendant un travail arrête tout de suite les écritures et les commandes |
 | `/cost` | | Coût de la session, en dollars et en jetons |
-| `/copy` | | Copie la dernière réponse du modèle dans le presse-papiers du terminal |
+| `/report [N\|all] [QUESTION]` | sans argument : le dernier échange | Un rapporteur, un modèle qui n'a pas participé au travail, relit le compte rendu du dernier échange et raconte en langage courant qui a fait quoi : comment le chef d'équipe a compris la demande, ce qu'il a demandé mot pour mot à chaque développeur, ce qu'ont dit le relecteur et l'intégrateur, ce qui a changé, ce que chaque rôle a coûté et ce qui ressort. `N` : les N derniers échanges, comparés entre eux ; `all` : toute la session. Une question à la suite reçoit sa réponse en premier : `/report 2 pourquoi le second a-t-il coûté bien plus cher ?`. Le rapporteur est le modèle principal de la session (le chef d'équipe, ou le modèle seul) ; il ne fait que lire ; son coût s'affiche comme celui d'un tour. Le rapport ne fait pas partie de la conversation avec les modèles |
+| `/copy` | | Copie la dernière réponse du modèle, ou le dernier rapport, dans le presse-papiers du terminal |
 
 ### Git
 

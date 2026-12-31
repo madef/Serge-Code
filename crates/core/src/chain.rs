@@ -7,7 +7,7 @@ use crate::agent::{answer_handoff, run_turn, Sink, Turn};
 use crate::catalog;
 use crate::config::Config;
 use crate::prompt;
-use crate::protocol::{EndReason, EventKind, RoleUsage, Usage};
+use crate::protocol::{Brief, EndReason, EventKind, RoleUsage, Usage};
 use crate::provider::{Message, Providers, ToolSpec};
 use crate::skills;
 use crate::tools::{self, clip, Access, ToolContext};
@@ -149,6 +149,7 @@ impl Sink for RoleSink<'_> {
     fn event(&self, kind: EventKind) {
         match kind {
             EventKind::AssistantText { text } => self.inner.event(EventKind::AgentText { role: self.role.into(), text }),
+            EventKind::ToolCall { call_id, name, summary, .. } => self.inner.event(EventKind::ToolCall { call_id, name, summary, role: Some(self.role.into()) }),
             other => self.inner.event(other),
         }
     }
@@ -478,9 +479,29 @@ impl Delegation<'_> {
         let mut workers: Vec<Worker> = Vec::new();
         // Tasks that name different files are done at the same time; the others one after the other.
         let together = total > 1 && disjoint(&plan.tasks);
+        // Who gets each task: the model and the effort the lead asked for, when they are among the choices.
+        let given: Vec<(String, Option<String>)> = plan
+            .tasks
+            .iter()
+            .map(|task| {
+                let model = task.model.clone().filter(|m| models.contains(m)).unwrap_or_else(|| models[0].clone());
+                let effort = task.effort.clone().filter(|e| efforts.contains(e)).or_else(|| default_effort.clone()).map(|e| catalog::fit_effort(&model, &e));
+                (model, effort)
+            })
+            .collect();
+        // Kept in the journal word for word: it is what a report of the work is made from.
+        self.sink.event(EventKind::Delegated {
+            tasks: plan
+                .tasks
+                .iter()
+                .zip(&given)
+                .map(|(task, (model, effort))| Brief { title: task.title.clone(), brief: task.brief.clone(), files: task.files.clone(), model: model.clone(), effort: effort.clone(), skills: task.skills.clone() })
+                .collect(),
+            checks: plan.checks.clone(),
+            criteria: plan.criteria.clone(),
+        });
         for (index, task) in plan.tasks.iter().enumerate() {
-            let model = task.model.clone().filter(|m| models.contains(m)).unwrap_or_else(|| models[0].clone());
-            let effort = task.effort.clone().filter(|e| efforts.contains(e)).or_else(|| default_effort.clone()).map(|e| catalog::fit_effort(&model, &e));
+            let (model, effort) = given[index].clone();
             let turn = match self.developer(&model, effort.clone()) {
                 Ok(turn) => turn,
                 Err(error) => return format!("Error: {error}"),
@@ -615,6 +636,9 @@ impl Delegation<'_> {
             }
         }
 
+        if !stat.trim().is_empty() {
+            self.sink.event(EventKind::Changes { stat: stat.clone() });
+        }
         let mut visual = String::new();
         // The pages after the change are the next version of the session. The
         // one before was taken by itself, ahead of the first change.
@@ -818,6 +842,10 @@ mod tests {
         assert_eq!(checks, [true, false, true, true]);
         let reviews: Vec<bool> = events.iter().filter_map(|e| match e { EventKind::Review { approved, .. } => Some(*approved), _ => None }).collect();
         assert_eq!(reviews, [false, true]);
+        // What the lead asked is kept word for word, with who got it, and what the work changed.
+        assert!(events.iter().any(|e| matches!(e, EventKind::Delegated { tasks, checks, criteria } if tasks[0].brief == "Write out.txt saying good." && tasks[0].model == "test/dev" && checks.len() == 2 && criteria.len() == 1)));
+        assert!(events.iter().any(|e| matches!(e, EventKind::Changes { stat } if stat.contains("out.txt"))));
+        assert!(events.iter().any(|e| matches!(e, EventKind::ToolCall { role: Some(role), name, .. } if role == "developer" && name == "write_file")));
         // Only the lead speaks to the user.
         let said: Vec<&String> = events.iter().filter_map(|e| match e { EventKind::AssistantText { text } => Some(text), _ => None }).collect();
         assert_eq!(said, ["Done: out.txt is there and says good."]);

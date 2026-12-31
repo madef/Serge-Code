@@ -1078,6 +1078,23 @@ impl Console {
                     self.say(Msg::WorktreeForNext);
                 }
             },
+            "report" => match self.session.clone() {
+                Some(session) => {
+                    // /report [N|all] [QUESTION]
+                    let mut words: Vec<&str> = argument.into_iter().chain(parts.by_ref()).collect();
+                    let exchanges = match words.first().copied() {
+                        Some("all") => Some(0),
+                        Some(word) => word.parse::<u32>().ok(),
+                        None => None,
+                    };
+                    if exchanges.is_some() {
+                        words.remove(0);
+                    }
+                    let question = Some(words.join(" ")).filter(|q| !q.is_empty());
+                    self.client.request(RequestBody::Report { session, exchanges, question }).await?;
+                }
+                None => self.say(Msg::NoSession),
+            },
             "captures" | "capture" => match self.session.clone() {
                 Some(session) => {
                     self.client.request(RequestBody::Capture { session }).await?;

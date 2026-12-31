@@ -468,6 +468,69 @@ impl Session {
         Ok(json!({"path": path, "pages": taken.shots, "version": taken.version, "new": taken.new}))
     }
 
+    /// Starts a reporter on the last `exchanges` exchanges of the session (1
+    /// when absent, 0 for all): a model that took no part in the work reads
+    /// their record and tells who did what. It runs like a turn, can be
+    /// stopped like one, and its text is no part of the conversation.
+    pub fn report(self: &Arc<Self>, exchanges: Option<u32>, question: Option<String>) -> Result<Value> {
+        let (turn, input, reference, held) = {
+            let mut inner = self.inner.lock().unwrap();
+            anyhow::ensure!(inner.running.is_none(), "busy: wait for the work in progress to end");
+            let mut config = self.shared.config.read().unwrap().clone();
+            crate::project::Project::load(&inner.cwd).roles.apply(&mut config.roles);
+            inner.roles.apply(&mut config.roles);
+            // The one who reports is the main model of the session: the lead of the team, or the model that works alone.
+            let role = if config.chain.team { config.roles.lead.clone() } else { config.roles.solo_role() };
+            let (provider, model) = self.shared.providers.read().unwrap().resolve(&role.model)?;
+            // The record may take half of what the model reads at once: the rest is for its own work.
+            let budget = (catalog::context(&role.model) as usize).saturating_mul(3) / 2;
+            let (record, held) = crate::report::record(inner.journal.events(), &inner.history, exchanges.unwrap_or(1), budget).context("nothing_to_report: this session has no finished exchange yet")?;
+            let mut input = format!("The record of the last {held} exchange(s) of the session, out of {}:\n\n{record}", crate::report::count(inner.journal.events()));
+            if let Some(question) = question.map(|q| q.trim().to_string()).filter(|q| !q.is_empty()) {
+                input.push_str(&format!("\n\nWhat the user wants to understand in particular:\n{question}"));
+            }
+            let tools = ToolContext {
+                denied: vec![self.shared.paths.config_dir.canonicalize().unwrap_or_else(|_| self.shared.paths.config_dir.clone())],
+                readable: vec![self.dir.join("captures")],
+                sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true),
+                sandbox: self.sandbox(&config),
+                ..ToolContext::new(inner.cwd.clone(), config.allowed_roots(), Access::Read)
+            };
+            let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
+            let mode = inner.mode;
+            self.emit_locked(&mut inner, EventKind::TurnStarted { messages: Vec::new(), model: role.model.clone(), mode });
+            self.emit_locked(&mut inner, EventKind::Stage { role: "reporter".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
+            let cancel = CancellationToken::new();
+            inner.running = Some(cancel.clone());
+            let turn = Turn { provider, model, effort, tools, max_steps: config.chain.max_steps, cancel, compaction: None, start_tokens: 0, handoff_tools: Vec::new() };
+            (turn, input, role.model, held)
+        };
+        let reply = json!({"started": true, "exchanges": held, "model": reference});
+        let session = self.clone();
+        let cwd = turn.tools.cwd.clone();
+        let work = tokio::spawn(async move {
+            let mut history = vec![Message::System { content: crate::prompt::reporter_prompt(&cwd) }, Message::user(input)];
+            let sink = Reporter { session: &session, held: Mutex::new(None) };
+            let outcome = run_turn(&turn, &mut history, &sink).await;
+            // What the reporter wrote last is the report; a turn cut short leaves none.
+            match (sink.held.lock().unwrap().take(), outcome.reason) {
+                (Some(text), EndReason::Done) => session.emit(EventKind::Report { text, model: reference.clone(), exchanges: held }),
+                (Some(text), _) => session.emit(EventKind::AgentText { role: "reporter".into(), text }),
+                _ => {}
+            }
+            let cost_usd = catalog::cost_usd(&reference, &outcome.usage);
+            session.finish(None, outcome.reason, vec![RoleUsage { role: "reporter".into(), model: reference, usage: outcome.usage, cost_usd }]);
+        });
+        let session = self.clone();
+        tokio::spawn(async move {
+            if work.await.is_err() {
+                session.emit(EventKind::Error { message: "the report broke down on an internal error".into() });
+                session.finish(None, EndReason::Error, Vec::new());
+            }
+        });
+        Ok(reply)
+    }
+
     /// The summarizer of conversations for a model: the `summary` role when it
     /// is set and usable, else the model itself.
     pub(crate) fn compaction(config: &Config, providers: &Providers, reference: &str) -> Option<Compaction> {
@@ -586,7 +649,7 @@ impl Session {
                 }
             };
             session.inner.lock().unwrap().context_tokens = context_tokens;
-            session.finish(history, reason, roles);
+            session.finish(Some(history), reason, roles);
         });
         // A turn that breaks down must not leave the session "working" for
         // ever with its conversation gone: it ends on an error, and the
@@ -596,17 +659,21 @@ impl Session {
             if turn.await.is_err() {
                 let kept = std::fs::read_to_string(session.dir.join("history.json")).ok().and_then(|text| serde_json::from_str::<Vec<Message>>(&text).ok()).unwrap_or_default();
                 session.emit(EventKind::Error { message: "the work broke down on an internal error; what was done up to its last step is kept".into() });
-                session.finish(kept, EndReason::Error, Vec::new());
+                session.finish(Some(kept), EndReason::Error, Vec::new());
             }
         });
         true
     }
 
-    fn finish(self: &Arc<Self>, history: Vec<Message>, reason: EndReason, by_role: Vec<RoleUsage>) {
+    /// Ends a turn. `history` is the conversation the turn leaves; a report
+    /// leaves none, the conversation is not its own.
+    fn finish(self: &Arc<Self>, history: Option<Vec<Message>>, reason: EndReason, by_role: Vec<RoleUsage>) {
         let again = {
             let mut inner = self.inner.lock().unwrap();
-            inner.history = history;
-            self.save_history(&inner.history);
+            if let Some(history) = history {
+                inner.history = history;
+                self.save_history(&inner.history);
+            }
             inner.running = None;
             self.withdraw_questions(&mut inner);
             let mut usage = Usage::default();
@@ -669,6 +736,35 @@ impl Asker for Screens {
             Ok(Reply::Text(text)) => Some(text),
             _ => None,
         }
+    }
+}
+
+/// Where a reporter writes. Its last text is the report, kept back until the
+/// end; what it writes before using a tool is detail.
+struct Reporter<'a> {
+    session: &'a Session,
+    held: Mutex<Option<String>>,
+}
+
+impl Sink for Reporter<'_> {
+    fn event(&self, kind: EventKind) {
+        let earlier = match &kind {
+            EventKind::AssistantText { text } => self.held.lock().unwrap().replace(text.clone()),
+            EventKind::ToolCall { .. } => self.held.lock().unwrap().take(),
+            _ => None,
+        };
+        if let Some(text) = earlier {
+            self.session.emit(EventKind::AgentText { role: "reporter".into(), text });
+        }
+        match kind {
+            EventKind::AssistantText { .. } => {}
+            EventKind::ToolCall { call_id, name, summary, .. } => self.session.emit(EventKind::ToolCall { call_id, name, summary, role: Some("reporter".into()) }),
+            other => self.session.emit(other),
+        }
+    }
+
+    fn delta(&self, text: &str) {
+        let _ = self.session.live.send(ServerMessage::Delta { session: self.session.id.clone(), text: text.to_string() });
     }
 }
 

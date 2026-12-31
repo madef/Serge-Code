@@ -285,9 +285,10 @@ pub const KINDS: &[(&str, &str)] = &[
     ("openai", "https://api.openai.com/v1"),
     ("openrouter", "https://openrouter.ai/api/v1"),
     ("zai", "https://api.z.ai/api/paas/v4"),
-    ("ollama", "http://localhost:11434/v1"),
-    // Ollama's own servers, paid by the token with a key of ollama.com.
+    // Ollama's own servers, paid by the token with a key of ollama.com: proposed
+    // before the Ollama of the machine, which few have.
     ("ollama-cloud", "https://ollama.com/v1"),
+    ("ollama", "http://localhost:11434/v1"),
     ("openai-compatible", ""),
 ];
 

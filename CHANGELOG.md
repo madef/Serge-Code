@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1 (2026-12-31)
+
+- `ollama-cloud` (Ollama online) is proposed before `ollama` (the Ollama of
+  the machine) when adding a provider.
+
 ## 0.6.0 (2026-12-31)
 
 - The cost shows while a turn runs. New event `spent`, sent after each

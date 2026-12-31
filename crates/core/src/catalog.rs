@@ -161,6 +161,6 @@ mod tests {
         assert_eq!(fit_effort("anthropic/claude-opus-5-5", "none"), "low");
         assert_eq!(context("openai/gpt-6.2-sol"), 1_050_000);
         assert_eq!(context("somewhere/else"), UNKNOWN_CONTEXT);
-        assert_eq!(known("anthropic").len(), 4);
+        assert_eq!(known("anthropic").len(), 8);
     }
 }

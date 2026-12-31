@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1 (2026-12-31)
+
+- Console: pasting the path of an image (what a file manager or a screenshot
+  tool puts in the clipboard: a plain path, a quoted one, a `file://`
+  address, several lines) attaches the image instead of leaving its path as
+  text. A path with spaces is written `@"a path.png"`, which `@` now reads.
+
 ## 0.7.0 (2026-12-31)
 
 - The key of a provider can be replaced without removing the provider: new

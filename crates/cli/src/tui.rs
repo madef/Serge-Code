@@ -865,7 +865,10 @@ impl Tui {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key, out),
             Event::Paste(text) => {
-                self.editor.insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                // The path of an image, pasted alone, attaches the image.
+                let text = crate::console::pasted_images(&text).unwrap_or(text);
+                self.editor.insert(&text);
                 self.edited();
             }
             Event::Mouse(mouse) => match mouse.kind {

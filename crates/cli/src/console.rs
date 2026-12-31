@@ -233,11 +233,88 @@ fn remote_state(lang: Lang, status: &serde_json::Value, command: &str) -> Vec<St
 /// Largest file joined to a message: what a model can take, with room to spare.
 const MAX_UPLOAD: u64 = 30 * 1024 * 1024;
 
+/// The files a message names: `@path`, or `@"a path with spaces"`.
+fn mentions(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        // An `@` inside a word (an e-mail address) names no file.
+        let starts_a_word = rest[..at].chars().next_back().map(char::is_whitespace).unwrap_or(true);
+        let after = &rest[at + 1..];
+        if !starts_a_word {
+            rest = after;
+        } else if let Some(quoted) = after.strip_prefix('"') {
+            let end = quoted.find('"').unwrap_or(quoted.len());
+            if end > 0 {
+                found.push(quoted[..end].to_string());
+            }
+            rest = &quoted[(end + 1).min(quoted.len())..];
+        } else {
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            let raw = after[..end].trim_end_matches([',', ';', ')', '?', '!']);
+            if !raw.is_empty() {
+                found.push(raw.to_string());
+            }
+            rest = &after[end..];
+        }
+    }
+    found
+}
+
+/// What was pasted, when it is nothing but the paths of image files (what a
+/// file manager or a screenshot tool puts in the clipboard): the same files,
+/// written as attachments. Anything else is pasted as it is.
+pub fn pasted_images(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for line in lines {
+        let line = line.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).or_else(|| line.strip_prefix('"').and_then(|l| l.strip_suffix('"'))).unwrap_or(line);
+        let path = match line.strip_prefix("file://") {
+            Some(address) => percent_decoded(address),
+            // A terminal that receives a dropped file escapes its spaces.
+            None => line.replace("\\ ", " "),
+        };
+        let full = match path.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map(PathBuf::from)?.join(rest),
+            None => PathBuf::from(&path),
+        };
+        let image = matches!(full.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp"));
+        if !full.is_absolute() || !image || !full.is_file() || path.contains('"') {
+            return None;
+        }
+        out.push_str(&if path.contains(char::is_whitespace) { format!("@\"{path}\" ") } else { format!("@{path} ") });
+    }
+    Some(out)
+}
+
+fn percent_decoded(address: &str) -> String {
+    let bytes = address.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = (bytes[at] == b'%').then(|| address.get(at + 1..at + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 pub fn uploads_in(text: &str, base: &std::path::Path) -> (Vec<Upload>, Vec<String>) {
     use base64::Engine;
     let (mut uploads, mut missing) = (Vec::new(), Vec::new());
-    for token in text.split_whitespace().filter(|t| t.starts_with('@') && t.len() > 1) {
-        let raw = token[1..].trim_end_matches([',', ';', ')', '?', '!']);
+    for raw in mentions(text) {
+        let raw = raw.as_str();
         let path = match raw.strip_prefix("~/") {
             Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
             // A relative path is read from the folder the user is working in.
@@ -1628,4 +1705,35 @@ pub async fn run_once(paths: Paths, prompt: String, cwd: PathBuf, plan: bool, js
             1
         }
     })
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    #[test]
+    fn the_path_of_an_image_pasted_alone_attaches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("shot.png");
+        let spaced = dir.path().join("Capture d'écran.PNG");
+        let notes = dir.path().join("notes.txt");
+        for file in [&plain, &spaced, &notes] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let (plain, spaced, notes) = (plain.display().to_string(), spaced.display().to_string(), notes.display().to_string());
+        assert_eq!(pasted_images(&plain), Some(format!("@{plain} ")));
+        assert_eq!(pasted_images(&format!("'{spaced}'\n")), Some(format!("@\"{spaced}\" ")));
+        assert_eq!(pasted_images(&spaced.replace(' ', "\\ ")), Some(format!("@\"{spaced}\" ")));
+        let address = format!("file://{}", spaced.replace(' ', "%20").replace('é', "%C3%A9"));
+        assert_eq!(pasted_images(&format!("{address}\n{plain}")), Some(format!("@\"{spaced}\" @{plain} ")));
+        // Anything else is pasted as it is.
+        assert_eq!(pasted_images(&notes), None);
+        assert_eq!(pasted_images(&format!("look at {plain}")), None);
+        assert_eq!(pasted_images("/nowhere/at/all.png"), None);
+        assert_eq!(pasted_images("shot.png"), None);
+        // What was written is read back as the same files, spaces included.
+        let (uploads, missing) = uploads_in(&format!("compare @\"{spaced}\" and @{plain}, me@example.org"), dir.path());
+        assert_eq!(uploads.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["Capture d'écran.PNG", "shot.png"]);
+        assert!(missing.is_empty());
+    }
 }

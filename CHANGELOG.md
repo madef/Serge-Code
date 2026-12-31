@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2 (2026-12-31)
+
+- The models are told to keep the list of pages to photograph short: a
+  one-page site was photographed at 12 moments and 3 widths, 36 screenshots
+  looked at again by the integrator at every pass.
+
 ## 0.6.1 (2026-12-31)
 
 - `ollama-cloud` (Ollama online) is proposed before `ollama` (the Ollama of

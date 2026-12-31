@@ -217,6 +217,7 @@ fn showing(cwd: &Path) -> String {
             "- Serge Code does not know how to show this project yet. If it has pages to look at, call the `set_preview` tool once, BEFORE changing anything, with the project's real start command, address and pages: version 0 is taken at that moment. Nothing is written in the project. If the project has nothing to look at in a browser, do nothing.\n",
         ),
     }
+    text.push_str("- Keep the list of pages short. Every page is photographed at every width after each change, and the integrator looks at all of them each time: that is what makes a turn long and costly. A site made of one page needs that page and the few moments that really differ, not one screenshot per section, unless the user asks for more.\n");
     text.push_str("- Never build your own before/after page or gallery, and never keep screenshots in the project for that.\n");
     if let Some(address) = address {
         text.push_str(&format!(

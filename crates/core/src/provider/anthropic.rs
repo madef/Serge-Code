@@ -130,6 +130,29 @@ fn wants_fallbacks(model: &str) -> bool {
     ["claude-fable-5-1", "claude-fable-5-2", "claude-opus-5", "claude-sonnet-5-5"].iter().any(|prefix| model.starts_with(prefix))
 }
 
+/// The most images one request may hold: the API refuses more than a hundred.
+const MOST_IMAGES: usize = 90;
+
+/// Keeps the newest images of a conversation and tells, in place of the
+/// older ones, that they were there: a long work on screenshots would
+/// otherwise end on a request the API refuses.
+fn drop_oldest_images(messages: &mut [Value], most: usize) {
+    let mut kept = 0;
+    for message in messages.iter_mut().rev() {
+        let Some(blocks) = message["content"].as_array_mut() else {
+            continue;
+        };
+        for block in blocks.iter_mut().rev() {
+            if block["type"] == "image" {
+                kept += 1;
+                if kept > most {
+                    *block = json!({"type": "text", "text": "[An image shown here earlier was left out to make room for newer ones. View the file again if you need it.]"});
+                }
+            }
+        }
+    }
+}
+
 /// `keep_thinking`: send the signed thinking blocks back as they came.
 pub fn request_body(request: &ChatRequest, fallbacks: bool, keep_thinking: bool) -> Value {
     let mut system: Vec<Value> = Vec::new();
@@ -151,8 +174,14 @@ pub fn request_body(request: &ChatRequest, fallbacks: bool, keep_thinking: bool)
                 let mut text = content.clone();
                 let mut blocks: Vec<Value> = Vec::new();
                 for attachment in attachments {
+                    if attachment.is_image() {
+                        if let Some(pictures) = attachment.pictures() {
+                            blocks.extend(pictures.note.map(|note| json!({"type": "text", "text": note})));
+                            blocks.extend(pictures.parts.into_iter().map(|(media_type, data)| json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})));
+                            continue;
+                        }
+                    }
                     match attachment.base64() {
-                        Some(data) if attachment.is_image() => blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": attachment.media_type, "data": data}})),
                         Some(data) if attachment.is_pdf() => blocks.push(json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}})),
                         _ => text.push_str(&format!("\n\n{}", attachment.as_text())),
                     }
@@ -190,6 +219,7 @@ pub fn request_body(request: &ChatRequest, fallbacks: bool, keep_thinking: bool)
             }
         }
     }
+    drop_oldest_images(&mut messages, MOST_IMAGES);
     let mut body = json!({
         "model": request.model,
         "max_tokens": MAX_TOKENS,
@@ -346,6 +376,21 @@ impl Accumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_oldest_images_leave_room_for_the_newest() {
+        let image = |name: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": name}});
+        let mut messages = vec![
+            json!({"role": "user", "content": [image("a"), image("b"), {"type": "text", "text": "look"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "seen"}]}),
+            json!({"role": "user", "content": [image("c"), image("d")]}),
+        ];
+        drop_oldest_images(&mut messages, 3);
+        let kinds: Vec<&str> = messages.iter().flat_map(|m| m["content"].as_array().unwrap()).map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["text", "image", "text", "text", "image", "image"]);
+        assert_eq!(messages[0]["content"][1]["source"]["data"], "b");
+        assert!(messages[0]["content"][0]["text"].as_str().unwrap().contains("left out"));
+    }
     use crate::provider::ToolSpec;
 
     fn request(messages: Vec<Message>) -> ChatRequest {

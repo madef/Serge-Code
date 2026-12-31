@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1 (2026-12-31)
+
+- An image with a side over 2000 pixels is no longer sent as it is. A page
+  photographed whole is many screens tall: Anthropic refused it beyond 8000
+  pixels, which ended the turn and left the session unable to go on, and
+  below that providers shrank it until nothing could be read. It is now cut
+  into parts, from top to bottom, and the model is told; an image too wide is
+  made narrower. A session stopped by such an image works again.
+- A request to Anthropic keeps its 90 newest images; older ones are replaced
+  by a line that says so.
+
 ## 0.5.0 (2026-12-31)
 
 - `/report [N|all] [QUESTION]`, and `report` for remote clients: a reporter,

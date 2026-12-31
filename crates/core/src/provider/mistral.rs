@@ -184,12 +184,21 @@ fn wire_message(message: &Message, flavor: Flavor, sees: bool) -> Value {
             let mut text = content.clone();
             let mut parts: Vec<Value> = Vec::new();
             for attachment in attachments {
+                if attachment.is_image() && sees {
+                    if let Some(pictures) = attachment.pictures() {
+                        parts.extend(pictures.note.map(|note| json!({"type": "text", "text": note})));
+                        for (media_type, data) in pictures.parts {
+                            let url = format!("data:{media_type};base64,{data}");
+                            parts.push(match flavor {
+                                Flavor::Mistral => json!({"type": "image_url", "image_url": url}),
+                                _ => json!({"type": "image_url", "image_url": {"url": url}}),
+                            });
+                        }
+                        continue;
+                    }
+                }
                 let data = attachment.base64().map(|b64| format!("data:{};base64,{b64}", attachment.media_type));
                 match data {
-                    Some(url) if attachment.is_image() && sees => parts.push(match flavor {
-                        Flavor::Mistral => json!({"type": "image_url", "image_url": url}),
-                        _ => json!({"type": "image_url", "image_url": {"url": url}}),
-                    }),
                     Some(url) if attachment.is_pdf() && flavor == Flavor::OpenAi => parts.push(json!({"type": "file", "file": {"file_data": url, "filename": attachment.name}})),
                     _ => text.push_str(&format!("\n\n{}", attachment.as_text())),
                 }

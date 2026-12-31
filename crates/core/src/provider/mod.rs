@@ -54,6 +54,62 @@ pub struct Attachment {
     pub path: std::path::PathBuf,
 }
 
+/// The longest side of an image sent to a provider, in pixels. Beyond it
+/// providers shrink the image, and refuse it when a request holds many.
+const LONGEST_SIDE: u32 = 2000;
+
+/// An image ready for a provider: its parts as (media type, base64), and
+/// what the model is told when it is not the file as it is.
+pub struct Pictures {
+    pub parts: Vec<(String, String)>,
+    pub note: Option<String>,
+}
+
+/// Cuts an image too large into PNG parts no side of which is over the
+/// limit: made narrower first when it is too wide, then cut from top to
+/// bottom. The parts are kept on disk: a conversation is sent again at
+/// every step, and an image is cut once.
+fn cut(path: &std::path::Path) -> anyhow::Result<Vec<Vec<u8>>> {
+    use anyhow::Context;
+    use sha2::Digest;
+    let meta = std::fs::metadata(path)?;
+    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    let key = sha2::Sha256::digest(format!("{}|{}|{stamp}|{LONGEST_SIDE}", path.display(), meta.len()).as_bytes());
+    let name: String = key.iter().take(12).map(|byte| format!("{byte:02x}")).collect();
+    let store = dirs::cache_dir().context("no cache folder")?.join("serge-code").join("parts");
+    let folder = store.join(&name);
+    let read = |folder: &std::path::Path| -> Option<Vec<Vec<u8>>> {
+        let mut parts = Vec::new();
+        while let Ok(bytes) = std::fs::read(folder.join(format!("{}.png", parts.len()))) {
+            parts.push(bytes);
+        }
+        (!parts.is_empty()).then_some(parts)
+    };
+    if let Some(parts) = read(&folder) {
+        return Ok(parts);
+    }
+    let mut picture = image::ImageReader::open(path)?.with_guessed_format()?.decode()?;
+    if picture.width() > LONGEST_SIDE {
+        let height = (picture.height() as u64 * LONGEST_SIDE as u64 / picture.width() as u64).max(1) as u32;
+        picture = picture.resize_exact(LONGEST_SIDE, height, image::imageops::FilterType::Triangle);
+    }
+    let count = picture.height().div_ceil(LONGEST_SIDE).max(1);
+    let each = picture.height().div_ceil(count);
+    // Written aside then renamed: a folder that exists holds every part.
+    let draft = store.join(format!(".{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&draft)?;
+    for index in 0..count {
+        let top = index * each;
+        let part = picture.crop_imm(0, top, picture.width(), each.min(picture.height() - top));
+        part.save_with_format(draft.join(format!("{index}.png")), image::ImageFormat::Png)?;
+    }
+    if std::fs::rename(&draft, &folder).is_err() {
+        // Another request cut the same image meanwhile.
+        let _ = std::fs::remove_dir_all(&draft);
+    }
+    read(&folder).context("the parts of the image could not be read back")
+}
+
 /// Longest text file put whole into a message, in bytes.
 const INLINE_TEXT: u64 = 200_000;
 
@@ -69,6 +125,37 @@ impl Attachment {
     pub fn base64(&self) -> Option<String> {
         use base64::Engine;
         std::fs::read(&self.path).ok().map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    /// The image as a provider is sent it: whole when it is small enough, else
+    /// in parts. A page photographed whole is many screens tall: providers
+    /// refuse such an image or shrink it until nothing can be read, so it is
+    /// cut into parts a model reads as well as a person does, from top to
+    /// bottom. `None` when the file cannot be read.
+    pub fn pictures(&self) -> Option<Pictures> {
+        use base64::Engine;
+        let encode = |bytes: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let whole = |this: &Self| std::fs::read(&this.path).ok().map(|bytes| Pictures { parts: vec![(this.media_type.clone(), encode(bytes))], note: None });
+        // Read from the header alone: most images need nothing more.
+        let Ok((width, height)) = image::image_dimensions(&self.path) else {
+            return whole(self);
+        };
+        if width <= LONGEST_SIDE && height <= LONGEST_SIDE {
+            return whole(self);
+        }
+        let parts = match cut(&self.path) {
+            Ok(parts) => parts,
+            Err(error) => {
+                tracing::warn!("{}: too large to send and it could not be cut: {error:#}", self.path.display());
+                return Some(Pictures { parts: Vec::new(), note: Some(format!("[{}: an image of {width}×{height} pixels, too large to be shown and it could not be cut into parts]", self.name)) });
+            }
+        };
+        let note = if parts.len() > 1 {
+            format!("[{}: an image of {width}×{height} pixels, too tall to be shown whole. It follows in {} parts, from top to bottom.]", self.name, parts.len())
+        } else {
+            format!("[{}: an image of {width}×{height} pixels, shown smaller.]", self.name)
+        };
+        Some(Pictures { parts: parts.into_iter().map(|bytes| ("image/png".to_string(), encode(bytes))).collect(), note: Some(note) })
     }
 
     /// What a model that cannot take the file itself is told about it: the
@@ -266,4 +353,51 @@ pub async fn list_models(paths: &Paths, name: &str, provider: &crate::config::Pr
     listed.sort_by(|a, b| a.id.cmp(&b.id));
     listed.dedup_by(|a, b| a.id == b.id);
     Ok(listed)
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    use base64::Engine;
+
+    fn picture(dir: &std::path::Path, name: &str, width: u32, height: u32) -> Attachment {
+        let path = dir.join(name);
+        image::RgbImage::from_fn(width, height, |_, y| image::Rgb([(y % 251) as u8, 40, 90])).save(&path).unwrap();
+        Attachment { name: name.into(), media_type: "image/png".into(), path }
+    }
+
+    fn sizes(pictures: &Pictures) -> Vec<(u32, u32)> {
+        pictures
+            .parts
+            .iter()
+            .map(|(_, data)| {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+                let image = image::load_from_memory(&bytes).unwrap();
+                (image.width(), image.height())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_page_photographed_whole_is_sent_in_parts_a_model_can_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // An ordinary image goes as the file it is.
+        let small = picture(dir.path(), "small.png", 300, 400);
+        let sent = small.pictures().unwrap();
+        assert!(sent.note.is_none() && sent.parts.len() == 1);
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(&sent.parts[0].1).unwrap(), std::fs::read(&small.path).unwrap());
+        // A page of several screens: cut from top to bottom, nothing lost, and the model is told.
+        let tall = picture(dir.path(), "home-390.png", 390, 8881);
+        let sent = tall.pictures().unwrap();
+        let parts = sizes(&sent);
+        assert_eq!(parts.len(), 5);
+        assert!(parts.iter().all(|(width, height)| *width == 390 && *height <= LONGEST_SIDE));
+        assert_eq!(parts.iter().map(|(_, height)| height).sum::<u32>(), 8881);
+        assert!(sent.note.as_deref().unwrap().contains("390×8881") && sent.note.as_deref().unwrap().contains("5 parts"));
+        // Cut once: the second time the parts come from the disk, the same.
+        assert_eq!(sizes(&tall.pictures().unwrap()), parts);
+        // Too wide: made narrower, in one part.
+        let wide = picture(dir.path(), "wide.png", 5000, 500);
+        assert_eq!(sizes(&wide.pictures().unwrap()), [(2000, 200)]);
+    }
 }

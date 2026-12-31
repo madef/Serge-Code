@@ -108,6 +108,8 @@ enum ProviderAction {
     List,
     /// Remove a provider
     Remove { name: String },
+    /// Replace the key of a provider; its models and the roles stay
+    Key { name: String },
 }
 
 /// Confines this process with Landlock, then becomes the program: reading
@@ -167,6 +169,14 @@ async fn provider(action: ProviderAction, paths: &Paths) -> Result<()> {
             for provider in listing["providers"].as_array().into_iter().flatten() {
                 let key = t(lang, if provider["has_key"].as_bool().unwrap_or(false) { Msg::ProviderKey } else { Msg::ProviderNoKey });
                 println!("{} ({}) · {} · {key}", provider["name"].as_str().unwrap_or(""), provider["kind"].as_str().unwrap_or(""), provider["base_url"].as_str().unwrap_or(""));
+            }
+        }
+        ProviderAction::Key { name } => {
+            let key = ask_secret(if fr { "Nouvelle clé d'API (masquée) : " } else { "New API key (hidden): " })?;
+            let reply = client.request(RequestBody::ProviderKey { name, key }).await?;
+            match reply["warning"].as_str() {
+                Some(warning) => println!("{} ({warning})", if fr { "Clé enregistrée, sans avoir pu l'essayer" } else { "Key saved, without a way to try it" }),
+                None => println!("{}", if fr { "Clé remplacée : le fournisseur l'accepte." } else { "Key replaced: the provider accepts it." }),
             }
         }
         ProviderAction::Remove { name } => {

@@ -402,6 +402,28 @@ impl Service {
                     Err(error) => Ok(json!({"models": [], "warning": format!("{error:#}")})),
                 }
             }
+            RequestBody::ProviderKey { name, key } => {
+                let key = key.trim().to_string();
+                anyhow::ensure!(!key.is_empty(), "empty_key: a key is needed");
+                let provider = self.shared.config.read().unwrap().providers.get(&name).cloned().with_context(|| format!("unknown_provider: {name}"))?;
+                // Tried before it replaces the one in place: a key the provider
+                // refuses is not kept, and the provider goes on as it was.
+                let tried = crate::config::ProviderConfig { key: Some(key.clone()), ..provider };
+                let warning = match crate::provider::list_models(&self.shared.paths, &name, &tried).await {
+                    Ok(_) => None,
+                    Err(error) if format!("{error:#}").contains("refused the API key") => anyhow::bail!("key_refused: the provider refused this key; the earlier one is kept"),
+                    // Not reached, or no list of models: the key cannot be told wrong.
+                    Err(error) => Some(format!("{error:#}")),
+                };
+                crate::config::store_key(&self.shared.paths, &name, &key)?;
+                let config = self.shared.config.read().unwrap().clone();
+                crate::secrets::learn(&self.shared.paths, &config);
+                *self.shared.providers.write().unwrap() = Providers::from_config(&self.shared.paths, &config);
+                Ok(match warning {
+                    Some(warning) => json!({"warning": warning}),
+                    None => json!({}),
+                })
+            }
             RequestBody::ProviderRemove { name } => {
                 let mut config = self.shared.config.write().unwrap();
                 config.providers.remove(&name).with_context(|| format!("unknown_provider: {name}"))?;

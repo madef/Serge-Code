@@ -91,7 +91,7 @@ pub const COMMANDS: &[Command] = &[
         name: "providers",
         usage: "[remove NAME]",
         about: ("fournisseurs de modèles configurés", "configured model providers"),
-        subs: &[Sub { name: "remove", usage: "NAME", about: ("retire un fournisseur", "removes a provider") }, Sub { name: "add", usage: "", about: ("explique comment en ajouter un", "explains how to add one") }],
+        subs: &[Sub { name: "key", usage: "NAME", about: ("remplace la clé d'un fournisseur", "replaces the key of a provider") }, Sub { name: "remove", usage: "NAME", about: ("retire un fournisseur", "removes a provider") }, Sub { name: "add", usage: "", about: ("explique comment en ajouter un", "explains how to add one") }],
     },
     Command {
         name: "site",

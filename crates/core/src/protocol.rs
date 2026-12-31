@@ -81,6 +81,8 @@ pub enum RequestBody {
         #[serde(default)]
         base_url: Option<String>,
     },
+    /// Replaces the key of a provider; its models and the roles stay as they are.
+    ProviderKey { name: String, key: String },
     ProviderRemove { name: String },
     /// The models a provider offers, with what the catalogue knows of them.
     ProviderModels { name: String },

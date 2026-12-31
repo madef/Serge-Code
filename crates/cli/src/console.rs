@@ -85,6 +85,7 @@ enum Pending {
     ProviderKind(Vec<String>),
     ProviderAddress(String),
     ProviderKey { name: String, kind: String, base_url: Option<String> },
+    ProviderNewKey(String),
     ProviderModels { name: String, ids: Vec<String> },
     ProviderRemove(String),
     RoleRole(Vec<String>),
@@ -630,6 +631,14 @@ impl Console {
             },
             (Pending::ProviderAddress(kind), Answer::Text(address)) if !address.is_empty() => self.ask_key(kind.clone(), kind, Some(address)),
             (Pending::ProviderKey { name, kind, base_url }, Answer::Text(key)) if !key.is_empty() => self.add_provider(name, kind, Some(key), base_url).await?,
+            (Pending::ProviderNewKey(name), Answer::Text(key)) if !key.is_empty() => {
+                let reply = self.client.request(RequestBody::ProviderKey { name, key }).await?;
+                let line = match reply["warning"].as_str() {
+                    Some(warning) => format!("{} ({warning})", self.both("Clé enregistrée, sans avoir pu l'essayer", "Key saved, without a way to try it")),
+                    None => self.both("Clé remplacée : le fournisseur l'accepte.", "Key replaced: the provider accepts it.").to_string(),
+                };
+                self.out.line(&line);
+            }
             (Pending::ProviderModels { name, ids }, Answer::Chosen(chosen)) => {
                 let kept: Vec<String> = chosen.into_iter().filter_map(|at| ids.get(at).cloned()).collect();
                 let line = format!("{} {}", t(self.lang, Msg::ModelsKept), kept.join(", "));
@@ -1159,6 +1168,11 @@ impl Console {
                 self.out.line(&format!("{} {}", t(self.lang, Msg::Authorized), reply["path"].as_str().unwrap_or("")));
             }
             "provider" | "providers" => match (argument, parts.next()) {
+                (Some("key"), Some(name)) => {
+                    let title = format!("{} {name}", self.both("Nouvelle clé d'API de", "New API key of"));
+                    let detail = vec![self.both("Colle-la ici : elle ne s'affiche pas. Elle remplace l'ancienne si le fournisseur l'accepte ; ses modèles et les rôles ne changent pas.", "Paste it here: it is not shown. It replaces the earlier one if the provider accepts it; its models and the roles do not change.").to_string()];
+                    self.ask(Dialog::Text { title, detail, secret: true }, Pending::ProviderNewKey(name.to_string()));
+                }
                 (Some("remove"), Some(name)) => {
                     let title = format!("{} {name} ?", self.both("Retirer le fournisseur", "Remove the provider"));
                     self.ask(Dialog::Confirm { title, detail: vec![self.both("Sa clé est effacée. Les rôles qui utilisaient ses modèles devront en choisir d'autres.", "Its key is erased. The roles that used its models will have to choose others.").to_string()] }, Pending::ProviderRemove(name.to_string()));

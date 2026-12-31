@@ -337,6 +337,13 @@ pub async fn list_models(paths: &Paths, name: &str, provider: &crate::config::Pr
             bail!("the provider refused the API key");
         }
     }
+    // The same goes for OpenRouter, which tells about a key at an address of its own.
+    if let ("openrouter", Some(key)) = (provider.kind.as_str(), &key) {
+        let tried = http.get(format!("{base}/key")).bearer_auth(key).send().await.with_context(|| format!("cannot reach {base}"))?;
+        if matches!(tried.status().as_u16(), 401 | 403) {
+            bail!("the provider refused the API key");
+        }
+    }
     let mut request = http.get(address);
     if provider.kind == "anthropic" {
         request = request.header("anthropic-version", anthropic::VERSION);

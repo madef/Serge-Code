@@ -90,6 +90,7 @@ everywhere; what the console answers follows the language of the machine.
 | Command | Argument | What it does |
 | --- | --- | --- |
 | `/providers` | | Lists the providers |
+| `/providers key NAME` | name of the provider | Replaces its key, typed hidden; its models and the roles do not change. A key the provider refuses is not kept |
 | `/providers remove NAME` | name of the provider | Removes a provider. Adding one is done with `serge-code provider add`, so that the key is typed hidden |
 | `/models NAME` | name of the provider | Lists the models this provider offers, numbered, with price and context when they are known |
 | `/models NAME 1,3,5` or `/models NAME all` | numbers of the list | Chooses the models kept for this provider |

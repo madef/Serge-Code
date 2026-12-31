@@ -91,6 +91,7 @@ mêmes partout ; ce que la console répond suit la langue de la machine.
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
 | `/providers` | | Liste les fournisseurs |
+| `/providers key NOM` | nom du fournisseur | Remplace sa clé, saisie masquée ; ses modèles et les rôles ne changent pas. Une clé que le fournisseur refuse n’est pas gardée |
 | `/providers retirer NOM` | nom du fournisseur | Retire un fournisseur. L'ajout se fait par `serge-code provider add`, pour que la clé soit saisie masquée |
 | `/models NOM` | nom du fournisseur | Liste les modèles que ce fournisseur propose, numérotés, avec prix et contexte quand ils sont connus |
 | `/models NOM 1,3,5` ou `/models NOM tout` | numéros de la liste | Choisit les modèles gardés pour ce fournisseur |

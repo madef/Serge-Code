@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 (2026-12-31)
+
+- The key of a provider can be replaced without removing the provider: new
+  request `provider_key`, `/providers key NAME` in the console and
+  `serge-code provider key NAME`. The new key is tried first; one the provider
+  refuses is not kept. The models kept and the roles do not change.
+- An OpenRouter key is now really tried when it is given (its list of models
+  is open to anyone).
+
 ## 0.6.5 (2026-12-31)
 
 - OpenRouter refuses a request (402) when the credits left would not pay the

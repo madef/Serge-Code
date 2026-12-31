@@ -116,6 +116,48 @@ async fn queued_messages_wait_for_go_and_two_screens_see_the_same_journal() {
     assert_eq!(again.requests.lock().unwrap()[0].messages.len(), 6);
 }
 
+/// A provider that lists no model, and accepts one key only.
+async fn provider_accepting(key: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buffer = vec![0u8; 4096];
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            let asked = String::from_utf8_lossy(&buffer[..read]).to_lowercase();
+            let (status, body) = if asked.contains(&format!("authorization: bearer {key}")) { ("200 OK", r#"{"data":[]}"#) } else { ("401 Unauthorized", "{}") };
+            let _ = stream.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        }
+    });
+    address
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_replaced_only_by_one_the_provider_accepts() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    start(&paths, config(project.path(), SendMode::Direct), Arc::new(Scripted::default())).await;
+    let (client, _events) = Client::connect(&paths.socket).await.unwrap();
+    let address = provider_accepting("good").await;
+    client.request(RequestBody::ProviderAdd { name: "shop".into(), kind: "openai-compatible".into(), key: Some("good".into()), base_url: Some(address) }).await.unwrap();
+    client.request(RequestBody::ModelsSet { provider: "shop".into(), models: vec!["one".into()] }).await.unwrap();
+    let stored = || std::fs::read_to_string(paths.config_dir.join("keys.toml")).unwrap();
+    // A key the provider refuses does not take the place of the one that works.
+    let refused = client.request(RequestBody::ProviderKey { name: "shop".into(), key: "bad".into() }).await.unwrap_err();
+    assert!(refused.to_string().starts_with("key_refused"), "{refused}");
+    assert!(stored().contains("good") && !stored().contains("bad"));
+    assert!(client.request(RequestBody::ProviderKey { name: "nobody".into(), key: "good".into() }).await.unwrap_err().to_string().starts_with("unknown_provider"));
+    // An accepted one does, and the models kept stay.
+    let listening = provider_accepting("better").await;
+    client.request(RequestBody::ProviderAdd { name: "shop".into(), kind: "openai-compatible".into(), key: None, base_url: Some(listening) }).await.unwrap();
+    let replaced = client.request(RequestBody::ProviderKey { name: "shop".into(), key: " better ".into() }).await.unwrap();
+    assert!(replaced["warning"].is_null());
+    assert!(stored().contains("better") && !stored().contains("good"));
+    assert_eq!(Config::load(&paths).unwrap().providers["shop"].models, ["one"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_must_be_authorized_first() {
     let home = tempfile::tempdir().unwrap();

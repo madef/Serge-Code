@@ -35,6 +35,11 @@ const MODELS: &[ModelInfo] = &[
     model("mistral/zai-glm-5-4", 1.40, 4.40, 0.1, MISTRAL_5, false, 1_000_000),
     model("anthropic/claude-fable-5-2", 8.0, 40.0, 0.025, CLAUDE, true, 1_000_000),
     model("anthropic/claude-opus-5-5", 4.0, 20.0, 0.05, CLAUDE, true, 1_000_000),
+    // Earlier models, still served: a session set on one must show its cost.
+    model("anthropic/claude-opus-5", 5.0, 25.0, 0.1, CLAUDE, true, 1_000_000),
+    model("anthropic/claude-opus-4-8", 5.0, 25.0, 0.1, CLAUDE, true, 1_000_000),
+    model("anthropic/claude-fable-5-1", 10.0, 50.0, 0.025, CLAUDE, true, 1_000_000),
+    model("anthropic/claude-sonnet-5", 2.0, 10.0, 0.1, CLAUDE, true, 1_000_000),
     model("anthropic/claude-sonnet-5-5", 2.0, 10.0, 0.05, CLAUDE, true, 1_000_000),
     model("anthropic/claude-haiku-5-5", 0.10, 0.50, 0.1, CLAUDE, true, 1_000_000),
     model("openai/gpt-6.3-astra", 8.0, 40.0, 0.1, GPT_TOP, true, 1_050_000),

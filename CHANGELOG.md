@@ -6,6 +6,8 @@
   what it charged for each request (`usage.cost`), and that figure counts
   instead of a price list. `usage` gains `billed_nanos`, in billionths of a
   dollar, where the provider says what it charged.
+- Prices of earlier Claude models still served (Opus 4.8, Opus 5, Fable 5.1,
+  Sonnet 5): a lead set on Opus 4.8 showed an unknown cost.
 
 ## 0.6.2 (2026-12-31)
 

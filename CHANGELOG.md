@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.5 (2026-12-31)
+
+- Mistral refuses a request holding more than 100 images, and an agent that
+  had looked at that many screenshots stopped there with its work unfinished.
+  Only the 90 newest images are sent now; a line of text stands where each
+  older one was.
+
 ## 0.5.4 (2026-12-31)
 
 - New kind of provider, `ollama-cloud`: Ollama's own servers

@@ -144,8 +144,33 @@ fn is_mistral_5(model: &str) -> bool {
 }
 
 /// `sees`: whether the model takes images; when it does not, it is told where they are.
+/// Mistral refuses a request holding more than 100 images.
+const MOST_IMAGES: usize = 90;
+
+/// Keeps the newest images and puts a line of text where the older ones were:
+/// an agent that looks at many screenshots must not end on a refused request.
+fn drop_oldest_images(messages: &mut [Value], most: usize) {
+    let mut kept = 0;
+    for message in messages.iter_mut().rev() {
+        let Some(parts) = message["content"].as_array_mut() else {
+            continue;
+        };
+        for part in parts.iter_mut().rev() {
+            if part["type"] == "image_url" {
+                kept += 1;
+                if kept > most {
+                    *part = json!({"type": "text", "text": "[An image shown here earlier was left out to make room for newer ones. View the file again if you need it.]"});
+                }
+            }
+        }
+    }
+}
+
 pub fn request_body(request: &ChatRequest, flavor: Flavor, sees: bool) -> Value {
-    let messages: Vec<Value> = request.messages.iter().map(|m| wire_message(m, flavor, sees)).collect();
+    let mut messages: Vec<Value> = request.messages.iter().map(|m| wire_message(m, flavor, sees)).collect();
+    if matches!(flavor, Flavor::Mistral) {
+        drop_oldest_images(&mut messages, MOST_IMAGES);
+    }
     let mut body = json!({
         "model": request.model,
         "messages": messages,
@@ -393,6 +418,26 @@ mod tests {
         let parts = blind["messages"][0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
         assert!(parts[0]["text"].as_str().unwrap().contains("shot.png (image/png, 4 bytes), saved at"));
+    }
+
+    #[test]
+    fn mistral_gets_the_newest_images_only_past_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = dir.path().join("shot.png");
+        std::fs::write(&picture, [0x89, b'P', b'N', b'G']).unwrap();
+        let messages: Vec<Message> = (0..120)
+            .map(|n| Message::User {
+                content: format!("shot {n}"),
+                attachments: vec![crate::provider::Attachment { name: "shot.png".into(), media_type: "image/png".into(), path: picture.clone() }],
+            })
+            .collect();
+        let request = ChatRequest { model: "m".into(), effort: None, messages, tools: vec![] };
+        let count = |body: &Value| body["messages"].as_array().unwrap().iter().flat_map(|m| m["content"].as_array().unwrap().iter()).filter(|p| p["type"] == "image_url").count();
+        let body = request_body(&request, Flavor::Mistral, true);
+        assert_eq!(count(&body), MOST_IMAGES);
+        assert_eq!(body["messages"][119]["content"][1]["type"], "image_url");
+        assert!(body["messages"][0]["content"][1]["text"].as_str().unwrap().contains("left out"));
+        assert_eq!(count(&request_body(&request, Flavor::OpenAi, true)), 120);
     }
 
     #[test]

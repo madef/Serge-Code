@@ -287,9 +287,11 @@ impl Accumulator {
                 self.usage = Usage {
                     input_tokens: input,
                     cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                    cache_write_tokens: usage["prompt_tokens_details"]["cache_write_tokens"].as_u64().unwrap_or(0),
                     output_tokens: output,
                     requests: 1,
-                    ..Usage::default()
+                    // OpenRouter tells what it charged, in dollars.
+                    billed_nanos: usage["cost"].as_f64().filter(|cost| *cost > 0.0).map(|cost| (cost * 1e9).round() as u64).unwrap_or(0),
                 };
             }
         }
@@ -438,6 +440,17 @@ mod tests {
         assert_eq!(body["messages"][119]["content"][1]["type"], "image_url");
         assert!(body["messages"][0]["content"][1]["text"].as_str().unwrap().contains("left out"));
         assert_eq!(count(&request_body(&request, Flavor::OpenAi, true)), 120);
+    }
+
+    #[test]
+    fn the_cost_a_provider_tells_counts_instead_of_the_price_list() {
+        let mut acc = Accumulator::default();
+        acc.push(&json!({"choices": [], "usage": {"prompt_tokens": 194, "completion_tokens": 2, "cost": 0.000484, "prompt_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 100}}}));
+        let usage = acc.finish().usage;
+        assert_eq!((usage.billed_nanos, usage.cached_tokens, usage.cache_write_tokens), (484_000, 10, 100));
+        let cost = crate::catalog::cost_usd("openrouter/some/unknown-model", &usage).unwrap();
+        assert!((cost - 0.000484).abs() < 1e-12);
+        assert_eq!(crate::catalog::cost_usd("openrouter/some/unknown-model", &Usage { input_tokens: 5, requests: 1, ..Usage::default() }), None);
     }
 
     #[test]

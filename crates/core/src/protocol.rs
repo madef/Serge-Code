@@ -337,6 +337,10 @@ pub struct Usage {
     pub output_tokens: u64,
     #[serde(default)]
     pub requests: u64,
+    /// What the provider itself said it charged, in billionths of a dollar,
+    /// where it says so (OpenRouter): it then counts instead of the price list.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub billed_nanos: u64,
 }
 
 /// One task of a delegation, as the lead wrote it.
@@ -372,6 +376,7 @@ fn is_zero(value: &u64) -> bool {
 impl Usage {
     pub fn add(&mut self, other: &Usage) {
         self.input_tokens += other.input_tokens;
+        self.billed_nanos += other.billed_nanos;
         self.cached_tokens += other.cached_tokens;
         self.cache_write_tokens += other.cache_write_tokens;
         self.output_tokens += other.output_tokens;

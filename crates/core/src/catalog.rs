@@ -94,6 +94,9 @@ pub fn lookup(reference: &str) -> Option<&'static ModelInfo> {
 /// Cost of a usage in dollars, or `None` for a model whose price is unknown:
 /// an unknown cost is shown as unknown, never as a wrong figure.
 pub fn cost_usd(reference: &str, usage: &Usage) -> Option<f64> {
+    if usage.billed_nanos > 0 {
+        return Some(usage.billed_nanos as f64 / 1e9);
+    }
     let model = lookup(reference)?;
     let cached = usage.cached_tokens.min(usage.input_tokens) as f64;
     let fresh = usage.input_tokens as f64 - cached;

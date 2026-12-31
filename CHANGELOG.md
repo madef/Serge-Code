@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3 (2026-12-31)
+
+- The cost of a model reached through OpenRouter is known: OpenRouter tells
+  what it charged for each request (`usage.cost`), and that figure counts
+  instead of a price list. `usage` gains `billed_nanos`, in billionths of a
+  dollar, where the provider says what it charged.
+
 ## 0.6.2 (2026-12-31)
 
 - The models are told to keep the list of pages to photograph short: a

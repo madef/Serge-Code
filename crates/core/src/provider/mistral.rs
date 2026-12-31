@@ -114,7 +114,7 @@ impl Provider for ChatCompletions {
         deltas: Option<UnboundedSender<String>>,
     ) -> Result<ChatResponse, ProviderError> {
         let sees = crate::catalog::lookup(&format!("{}/{}", self.name, request.model)).map(|m| m.images).unwrap_or(true);
-        let body = request_body(&request, self.flavor, sees);
+        let mut body = request_body(&request, self.flavor, sees);
         let mut tries = 0;
         loop {
             let mut sent_text = false;
@@ -122,6 +122,16 @@ impl Provider for ChatCompletions {
                 Ok(response) => return Ok(response),
                 Err(error) => error,
             };
+            // OpenRouter refuses a request whose longest possible answer the
+            // credits left would not pay, and says how long an answer they do
+            // pay: asked again within that, the work goes on to the last cent.
+            if let (ProviderError::Http { status: 402, body: refusal }, true) = (&error, body["max_tokens"].is_null()) {
+                if let Some(afforded) = afforded_tokens(refusal) {
+                    tracing::warn!("credits pay {afforded} tokens of answer at most: asked again within that");
+                    body["max_tokens"] = json!(afforded);
+                    continue;
+                }
+            }
             // Once text has reached the screen, a retry would show it twice.
             let transient = match &error {
                 ProviderError::Network(_) => true,
@@ -136,6 +146,14 @@ impl Provider for ChatCompletions {
             tokio::time::sleep(Duration::from_secs(1 << tries)).await;
         }
     }
+}
+
+/// The length of answer the credits left pay, as a refusal 402 of OpenRouter
+/// states it ("... but can only afford 124053 ...").
+fn afforded_tokens(refusal: &str) -> Option<u64> {
+    let rest = refusal.split_once("can only afford ")?.1;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|tokens| *tokens > 0)
 }
 
 /// True for the models that set their own temperature and accept only some efforts.
@@ -451,6 +469,14 @@ mod tests {
         let cost = crate::catalog::cost_usd("openrouter/some/unknown-model", &usage).unwrap();
         assert!((cost - 0.000484).abs() < 1e-12);
         assert_eq!(crate::catalog::cost_usd("openrouter/some/unknown-model", &Usage { input_tokens: 5, requests: 1, ..Usage::default() }), None);
+    }
+
+    #[test]
+    fn a_refusal_for_lack_of_credits_says_what_they_pay() {
+        let refusal = r#"{"error":{"message":"This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford 124053. To increase, visit https://openrouter.ai/settings/credits","code":402}}"#;
+        assert_eq!(afforded_tokens(refusal), Some(124053));
+        assert_eq!(afforded_tokens(r#"{"error":{"message":"Insufficient credits"}}"#), None);
+        assert_eq!(afforded_tokens("can only afford 0."), None);
     }
 
     #[test]

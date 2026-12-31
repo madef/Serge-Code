@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.5 (2026-12-31)
+
+- OpenRouter refuses a request (402) when the credits left would not pay the
+  longest answer the model can give, and says how long an answer they do pay.
+  The request is now asked again within that length, instead of the role
+  stopping at once: a key with few credits works until they are spent.
+
 ## 0.6.4 (2026-12-31)
 
 - Anthropic: the cache of a conversation is kept one hour instead of five

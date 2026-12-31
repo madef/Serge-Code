@@ -286,6 +286,8 @@ pub const KINDS: &[(&str, &str)] = &[
     ("openrouter", "https://openrouter.ai/api/v1"),
     ("zai", "https://api.z.ai/api/paas/v4"),
     ("ollama", "http://localhost:11434/v1"),
+    // Ollama's own servers, paid by the token with a key of ollama.com.
+    ("ollama-cloud", "https://ollama.com/v1"),
     ("openai-compatible", ""),
 ];
 
@@ -322,7 +324,19 @@ pub async fn list_models(paths: &Paths, name: &str, provider: &crate::config::Pr
     let key = resolve_key(paths, name, provider);
     let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
     let limit = if provider.kind == "anthropic" { "?limit=1000" } else { "" };
-    let mut request = http.get(format!("{base}/models{limit}"));
+    // Ollama's cloud says what each model can do in its own list, not in the OpenAI-shaped one.
+    let address = match (provider.kind.as_str(), base.strip_suffix("/v1")) {
+        ("ollama-cloud", Some(root)) => format!("{root}/api/tags"),
+        _ => format!("{base}/models{limit}"),
+    };
+    // That list is open to anyone: the key is tried on the balance of the account, which is not.
+    if let ("ollama-cloud", Some(root), Some(key)) = (provider.kind.as_str(), base.strip_suffix("/v1"), &key) {
+        let tried = http.get(format!("{root}/api/balance")).bearer_auth(key).send().await.with_context(|| format!("cannot reach {root}"))?;
+        if matches!(tried.status().as_u16(), 401 | 403) {
+            bail!("the provider refused the API key");
+        }
+    }
+    let mut request = http.get(address);
     if provider.kind == "anthropic" {
         request = request.header("anthropic-version", anthropic::VERSION);
         if let Some(key) = &key {
@@ -347,6 +361,12 @@ pub async fn list_models(paths: &Paths, name: &str, provider: &crate::config::Pr
             let id = item["id"].as_str().or_else(|| item["name"].as_str())?.to_string();
             let context = ["max_context_length", "max_input_tokens", "context_length"].iter().find_map(|field| item[*field].as_u64());
             let images = item["capabilities"]["vision"].as_bool().or_else(|| item["capabilities"]["image_input"]["supported"].as_bool());
+            // Ollama lists what a model can do as words; one that does not converse is not offered.
+            let words = item["capabilities"].as_array();
+            if words.is_some_and(|words| !words.iter().any(|word| word == "completion")) {
+                return None;
+            }
+            let images = images.or_else(|| words.map(|words| words.iter().any(|word| word == "vision")));
             Some(Listed { id, context, images })
         })
         .collect();

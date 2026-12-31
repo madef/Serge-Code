@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.4 (2026-12-31)
+
+- New kind of provider, `ollama-cloud`: Ollama's own servers
+  (`https://ollama.com/v1`), paid by the token with a key from
+  ollama.com/settings/keys. Its models are listed with what they can do, and
+  the catalogue knows their prices (cached input included), context and
+  efforts as published on 2026-12-31. `ollama` stays the Ollama installed on
+  the machine, without a key.
+
 ## 0.5.3 (2026-12-31)
 
 - Screenshots of one screen instead of the whole page: `frame = "screen"`

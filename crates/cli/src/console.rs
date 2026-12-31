@@ -588,7 +588,8 @@ impl Console {
                             "mistral" => self.both("clé de console.mistral.ai", "key from console.mistral.ai"),
                             "openrouter" => self.both("beaucoup de modèles avec une seule clé", "many models with one key"),
                             "zai" => self.both("GLM · clé de z.ai", "GLM · key from z.ai"),
-                            "ollama" => self.both("modèles locaux, sans clé", "local models, no key"),
+                            "ollama" => self.both("Ollama installé sur cette machine, sans clé", "Ollama installed on this machine, no key"),
+                            "ollama-cloud" => self.both("Ollama en ligne, payé au jeton · clé de ollama.com/settings/keys", "Ollama online, paid by the token · key from ollama.com/settings/keys"),
                             _ => self.both("toute API au format d'OpenAI : il faudra son adresse", "any API in the OpenAI format: its address will be asked"),
                         };
                         (kind.clone(), about.to_string())

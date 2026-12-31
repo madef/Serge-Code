@@ -289,7 +289,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `models_set` | `provider`, `models` | |
 | `role_list` | `session`? | `roles`, `team`; with a session, the roles that session uses and `origin`: for each role, `session`, `project` or `global` |
 | `role_set` | `role`, `model`?, `effort`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without). For `developer`, `model` and `effort` replace the lists the lead picks from: they become the only choice |
-| `provider_list` | | `providers` (for each: `name`, `kind`, `base_url`, `has_key`, `models` kept), `kinds` (what can be added: `anthropic`, `openai`, `mistral`, `openrouter`, `zai`, `ollama`, `openai-compatible`) |
+| `provider_list` | | `providers` (for each: `name`, `kind`, `base_url`, `has_key`, `models` kept), `kinds` (what can be added: `anthropic`, `openai`, `mistral`, `openrouter`, `zai`, `ollama` (an Ollama on the host itself, no key), `ollama-cloud` (Ollama's own servers, paid by the token, key from ollama.com), `openai-compatible`) |
 | `provider_add` | `name`, `kind`, `key`?, `base_url`? | `models` the provider offers (each with `id`, `known`, `input`, `output` prices), maybe `warning`. The key travels inside the encrypted channel, is stored on the host and never comes back |
 | `provider_remove` | `name` | |
 | `site_set` | `bind`?, `port`?, `public_url`? | `enabled`, `listening`, `bind`, `port`, `public_url`, `local_only`; local clients only. Without a field, the state of the follow-up site; with one, moves it or records its public address (`""` forgets it) |

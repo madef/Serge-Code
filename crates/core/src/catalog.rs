@@ -105,8 +105,9 @@ pub fn cost_usd(reference: &str, usage: &Usage) -> Option<f64> {
     let model = lookup(reference)?;
     let cached = usage.cached_tokens.min(usage.input_tokens) as f64;
     let fresh = usage.input_tokens as f64 - cached;
-    // Writing to the cache, where it is billed apart, costs a quarter more than plain input.
-    let written = usage.cache_write_tokens as f64 * model.input * 0.25;
+    // Writing to the cache, where it is billed apart (Anthropic, kept one hour),
+    // costs twice the plain input: once as input above, once more here.
+    let written = usage.cache_write_tokens as f64 * model.input;
     Some((fresh * model.input + cached * model.input * model.cached_share + written + usage.output_tokens as f64 * model.output) / 1_000_000.0)
 }
 
@@ -139,6 +140,12 @@ mod tests {
         let cost = cost_usd("mistral/mistral-5-flash", &usage).unwrap();
         assert!((cost - (0.105 + 0.0105 + 0.06)).abs() < 1e-9);
         assert!(cost_usd("somewhere/unknown", &usage).is_none());
+    }
+
+    #[test]
+    fn a_cache_kept_one_hour_is_written_at_twice_the_input_price() {
+        let usage = Usage { input_tokens: 1_000_000, cached_tokens: 0, cache_write_tokens: 1_000_000, requests: 1, ..Usage::default() };
+        assert!((cost_usd("anthropic/claude-opus-4-8", &usage).unwrap() - 10.0).abs() < 1e-9);
     }
 
     #[test]

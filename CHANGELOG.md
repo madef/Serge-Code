@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.4 (2026-12-31)
+
+- Anthropic: the cache of a conversation is kept one hour instead of five
+  minutes. A lead that waited for its developers paid its whole conversation
+  again at each return (about $2 each time on a 330,000-token conversation).
+  Writing to that cache costs twice the input price, and the cost shown
+  counts it so.
+
 ## 0.6.3 (2026-12-31)
 
 - The cost of a model reached through OpenRouter is known: OpenRouter tells

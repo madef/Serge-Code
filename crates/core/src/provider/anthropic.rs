@@ -227,7 +227,9 @@ pub fn request_body(request: &ChatRequest, fallbacks: bool, keep_thinking: bool)
         "messages": messages,
         // Placed by the API on the last block that can be cached: the stable
         // start of the conversation is then read from the cache at each step.
-        "cache_control": {"type": "ephemeral"},
+        // Kept one hour: a lead waits for its developers longer than the five
+        // minutes of the default, and would pay its whole conversation again.
+        "cache_control": {"type": "ephemeral", "ttl": "1h"},
     });
     if !system.is_empty() {
         body["system"] = Value::Array(system);

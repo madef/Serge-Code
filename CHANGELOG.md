@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.3 (2026-12-31)
+
+- Screenshots of one screen instead of the whole page: `frame = "screen"`
+  in the `[preview]` section, or `frame` given to `set_preview`. For pages
+  whose scroll drives an animation (parallax, pinned scenes, a tall scroll
+  track made for the effect), which photographed whole are very tall and
+  show nothing a visitor sees. Each entry of `pages` is then one moment worth
+  seeing, opened in the window of a phone (390×844), a tablet (768×1024) or
+  a laptop (1440×900). The models are told when to use it.
+
 ## 0.5.2 (2026-12-31)
 
 - Choosing the developer's model or effort (`/model developer …`,

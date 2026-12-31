@@ -183,6 +183,9 @@ Serge Code finds out by itself how to show a project. Plain HTML pages (an
 `package.json`) are served by Serge Code for the time of the screenshots. A
 project that must be started is described once by the model, with its
 `set_preview` tool; that is kept with Serge Code's data, not in the project.
+A page whose scroll drives an animation is very tall and shows nothing when
+photographed whole: with `frame = "screen"` each screenshot is what a window
+shows, and `pages` lists one address per moment worth seeing.
 A project may also say it itself in `.serge-code/project.toml`, which then
 wins, and set what its page on the site offers:
 
@@ -192,6 +195,7 @@ start = "npm run dev"           # how to start the application
 url = "http://127.0.0.1:3000"   # or: serve = "public", plain pages served by Serge Code
 pages = ["/", "/contact"]       # the screens to follow
 widths = [390, 768, 1440]
+frame = "screen"                # default "page": the whole page. "screen": what a window shows
 
 [site]
 docs = ["README.md", "docs"]    # shown as documents (the default)

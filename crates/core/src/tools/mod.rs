@@ -322,7 +322,8 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
                 "url": {"type": "string", "description": "Address where the started project answers, for example http://127.0.0.1:5173"},
                 "start": {"type": "string", "description": "Command that starts the project when nothing answers at url, for example \"npm run dev\". It must keep running."},
                 "pages": {"type": "array", "items": {"type": "string"}, "description": "Pages to follow, as paths: [\"/\", \"/contact\"]. The screens the user will want to compare."},
-                "widths": {"type": "array", "items": {"type": "integer"}, "description": "Window widths in pixels (default 390, 768, 1440)"}
+                "widths": {"type": "array", "items": {"type": "integer"}, "description": "Window widths in pixels (default 390, 768, 1440)"},
+                "frame": {"type": "string", "enum": ["page", "screen"], "description": "What one screenshot holds. \"page\" (default): the whole page, from top to bottom. \"screen\": only what a window shows when the page opens. Use \"screen\" for a page whose scroll drives an animation (parallax, scenes pinned while scrolling, a tall scroll track that exists only for the effect): photographed whole, such a page is very tall and shows nothing a visitor sees. Then give one entry in `pages` per moment worth seeing, each an address that opens the page at that moment (a query string or an anchor the page reads)."}
             }, "required": ["pages"]}),
         });
     }
@@ -473,6 +474,7 @@ async fn set_preview(ctx: &ToolContext, args: &Value, cancel: &CancellationToken
         serve,
         pages: texts("pages").unwrap_or_else(crate::project::root_page),
         widths: widths.unwrap_or_else(crate::project::usual_widths),
+        frame: text("frame").filter(|frame| frame == "screen"),
     };
     if let Err(error) = crate::preview::tell(&watch.store, &ctx.cwd, &preview) {
         return ToolOutput::error(format!("{error:#}"));

@@ -109,7 +109,7 @@ fn found(cwd: &Path) -> Option<Preview> {
         .collect();
     // The home page first, then pages before the pages of sub-folders.
     pages.sort_by_key(|page| (page.matches('/').count() - usize::from(page.ends_with('/')), page.clone()));
-    Some(Preview { start: None, url: String::new(), serve: Some(serve.into()), pages, widths: crate::project::usual_widths() })
+    Some(Preview { start: None, url: String::new(), serve: Some(serve.into()), pages, widths: crate::project::usual_widths(), frame: None })
 }
 
 /// One line that says how a project is shown.
@@ -121,7 +121,8 @@ pub fn describe(preview: &Preview) -> String {
         (None, None) => format!("{}, which must already be running", preview.url),
     };
     let widths: Vec<String> = preview.widths.iter().map(u32::to_string).collect();
-    format!("{how}; pages {}; widths {} px", preview.pages.join(", "), widths.join(", "))
+    let frame = if preview.screen() { "one screen of each page (what a window shows)" } else { "each page whole, from top to bottom" };
+    format!("{how}; pages {}; widths {} px; {frame}", preview.pages.join(", "), widths.join(", "))
 }
 
 /// Plain pages being served. Dropped, the server stops.
@@ -236,7 +237,7 @@ mod tests {
         assert!(!dir.path().join(".serge-code").exists());
 
         // What a model says is kept outside the project, and wins over what was found.
-        let told = Preview { start: Some("npm run dev".into()), url: "http://127.0.0.1:5173".into(), serve: None, pages: vec!["/".into()], widths: vec![390] };
+        let told = Preview { start: Some("npm run dev".into()), url: "http://127.0.0.1:5173".into(), serve: None, pages: vec!["/".into()], widths: vec![390], frame: None };
         tell(store.path(), dir.path(), &told).unwrap();
         assert_eq!(known(store.path(), dir.path()).unwrap(), (told, Source::Told));
         assert!(!dir.path().join(".serge-code").exists());
@@ -251,8 +252,8 @@ mod tests {
         std::fs::write(built.path().join("package.json"), "{}").unwrap();
         assert!(of(store.path(), built.path()).is_none());
         // Neither an address that is none nor a folder outside the project is kept.
-        assert!(tell(store.path(), built.path(), &Preview { start: None, url: "localhost".into(), serve: None, pages: vec!["/".into()], widths: vec![390] }).is_err());
-        assert!(tell(store.path(), built.path(), &Preview { start: None, url: String::new(), serve: Some("..".into()), pages: vec!["/".into()], widths: vec![390] }).is_err());
+        assert!(tell(store.path(), built.path(), &Preview { start: None, url: "localhost".into(), serve: None, pages: vec!["/".into()], widths: vec![390], frame: None }).is_err());
+        assert!(tell(store.path(), built.path(), &Preview { start: None, url: String::new(), serve: Some("..".into()), pages: vec!["/".into()], widths: vec![390], frame: None }).is_err());
     }
 
     #[tokio::test]
@@ -280,5 +281,15 @@ mod tests {
         drop(served);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(reqwest::get(url).await.is_err());
+    }
+
+    #[test]
+    fn a_project_may_ask_for_one_screen_instead_of_the_whole_page() {
+        let whole: Preview = toml::from_str("serve = \".\"\npages = [\"/\"]").unwrap();
+        assert!(!whole.screen() && describe(&whole).contains("each page whole"));
+        let screen: Preview = toml::from_str("serve = \".\"\npages = [\"/?scene=night\"]\nframe = \"screen\"").unwrap();
+        assert!(screen.screen() && describe(&screen).contains("one screen of each page"));
+        // What is kept says it again when read back.
+        assert!(toml::to_string(&screen).unwrap().contains("frame = \"screen\""));
     }
 }

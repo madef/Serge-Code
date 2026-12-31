@@ -20,6 +20,16 @@ async fn playwright(session: &str, folder: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The height of the window of a usual device of that width: a phone, a
+/// tablet held upright, a laptop.
+fn window_height(width: u32) -> u32 {
+    match width {
+        0..=599 => 844,
+        600..=1099 => 1024,
+        _ => 900,
+    }
+}
+
 /// The name a page carries in its screenshots, different for different
 /// pages: `/a/b` gives `a-b`, `/a-b` gives `a_2db`.
 pub fn name_of(page: &str) -> String {
@@ -136,9 +146,18 @@ async fn take(tools: &crate::tools::ToolContext, preview: &Preview, folder: &Pat
             playwright(&session, folder, &[if opened { "goto" } else { "open" }, &address]).await?;
             opened = true;
             for width in &preview.widths {
-                playwright(&session, folder, &["resize", &width.to_string(), "900"]).await?;
                 let file = folder.join(file_of(page, *width));
-                playwright(&session, folder, &["screenshot", "--full-page", &format!("--filename={}", file.display())]).await?;
+                let filename = format!("--filename={}", file.display());
+                if preview.screen() {
+                    // One screen: the window of a device of that width, and the page
+                    // opened again in it, as a visitor arriving would see it.
+                    playwright(&session, folder, &["resize", &width.to_string(), &window_height(*width).to_string()]).await?;
+                    playwright(&session, folder, &["goto", &address]).await?;
+                    playwright(&session, folder, &["screenshot", &filename]).await?;
+                } else {
+                    playwright(&session, folder, &["resize", &width.to_string(), "900"]).await?;
+                    playwright(&session, folder, &["screenshot", "--full-page", &filename]).await?;
+                }
                 taken += 1;
             }
         }

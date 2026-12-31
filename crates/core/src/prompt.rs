@@ -206,7 +206,12 @@ fn showing(cwd: &Path) -> String {
                 crate::preview::Source::Told => "as a model said it earlier",
                 crate::preview::Source::Found => "found by Serge Code",
             };
-            text.push_str(&format!("- How this project is shown ({from}): {}. If that is wrong or pages are missing, correct it with the `set_preview` tool.\n", crate::preview::describe(&preview)));
+            let correct = match source {
+                crate::preview::Source::Project => "correct the [preview] section of that file (keys: url, start or serve, pages, widths, frame)",
+                _ => "correct it with the `set_preview` tool",
+            };
+            text.push_str(&format!("- How this project is shown ({from}): {}. If that is wrong or pages are missing, {correct}.\n", crate::preview::describe(&preview)));
+            text.push_str("- A page whose scroll drives an animation (parallax, pinned scenes, a tall scroll track made for the effect) must not be photographed whole: set `frame` to \"screen\" and list one page per moment worth seeing, each an address that opens the page at that moment.\n");
         }
         None => text.push_str(
             "- Serge Code does not know how to show this project yet. If it has pages to look at, call the `set_preview` tool once, BEFORE changing anything, with the project's real start command, address and pages: version 0 is taken at that moment. Nothing is written in the project. If the project has nothing to look at in a browser, do nothing.\n",

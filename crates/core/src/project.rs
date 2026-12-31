@@ -34,6 +34,19 @@ pub struct Preview {
     /// Window widths: phone, tablet, desktop.
     #[serde(default = "usual_widths")]
     pub widths: Vec<u32>,
+    /// What a screenshot holds: the whole page from top to bottom (the
+    /// default), or `"screen"`, only what a window shows. For pages whose
+    /// scroll drives an animation: photographed whole, they are very tall
+    /// and show nothing of what a visitor sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+}
+
+impl Preview {
+    /// Whether a screenshot is what a window shows, not the whole page.
+    pub fn screen(&self) -> bool {
+        self.frame.as_deref() == Some("screen")
+    }
 }
 
 pub(crate) fn root_page() -> Vec<String> {

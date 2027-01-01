@@ -461,9 +461,10 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
         Err(message) => return ToolOutput::error(message),
     };
     let allowed = match name {
-        // Memory is a file like another: who may not write may not remember.
-        "edit_file" | "write_file" | "remember" => ctx.access == Access::Full,
-        "run_command" | "set_preview" => ctx.access != Access::Read,
+        "edit_file" | "write_file" => ctx.access == Access::Full,
+        // The lead writes no file but is the one the user states a rule to:
+        // it remembers. Only who is limited to reading does not.
+        "remember" | "run_command" | "set_preview" => ctx.access != Access::Read,
         _ => true,
     };
     if !allowed {
@@ -694,6 +695,14 @@ mod tests {
         let refused = run(&ctx, "remember", r#"{"text":"the build needs make"}"#, &CancellationToken::new()).await;
         assert!(!refused.ok);
         assert!(!ctx.cwd.join(".serge-code/memory.md").exists());
+        // Who leads the team writes no file, and still remembers what the user asks to keep.
+        ctx.access = Access::ReadAndRun;
+        ctx.memory_dir = Some(dir.path().join("user-memory"));
+        assert!(specs(&ctx).iter().any(|s| s.name == "remember"));
+        let kept = run(&ctx, "remember", r#"{"text":"the build needs make","scope":"project"}"#, &CancellationToken::new()).await;
+        assert!(kept.ok, "{}", kept.content);
+        assert!(std::fs::read_to_string(ctx.cwd.join(".serge-code/memory.md")).unwrap().contains("the build needs make"));
+        std::fs::remove_file(ctx.cwd.join(".serge-code/memory.md")).unwrap();
         // The memory of a project is a file of the project: a link does not take it elsewhere.
         ctx.access = Access::Full;
         let outside = tempfile::tempdir().unwrap();

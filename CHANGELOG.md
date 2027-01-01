@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.1 (2027-01-01)
+
+- The lead can remember. It was offered the `remember` tool and refused when
+  it called it, because the tool asked for the right to write files, which
+  the lead does not have: a rule the user stated to the lead was lost at the
+  end of the session. Only a role limited to reading (the reviewer, plan
+  mode) is now left without it.
+
 ## 0.14.0 (2027-01-01)
 
 - `/test` runs the tests of the project without any model: the commands the

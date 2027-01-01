@@ -122,6 +122,33 @@ pub fn cost_usd(reference: &str, usage: &Usage) -> Option<f64> {
     Some((fresh * model.input + cached * model.input * model.cached_share + written + usage.output_tokens as f64 * model.output) / 1_000_000.0)
 }
 
+/// The efforts, from the cheapest to the most careful.
+const ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// Where an effort stands among all of them; an unknown word stands in the middle.
+pub fn effort_rank(effort: &str) -> usize {
+    ORDER.iter().position(|o| *o == effort).unwrap_or(2)
+}
+
+/// The same model at its own maker, for one that is reached through
+/// OpenRouter: "openrouter/mistralai/mistral-5-flash" is "mistral/mistral-5-flash".
+fn at_its_maker(reference: &str) -> Option<&'static ModelInfo> {
+    let (maker, name) = reference.strip_prefix("openrouter/")?.split_once('/')?;
+    let maker = match maker {
+        "mistralai" => "mistral",
+        other => other,
+    };
+    lookup(&format!("{maker}/{name}")).or_else(|| lookup(&format!("{maker}/{}", name.replace('.', "-"))))
+}
+
+/// The efforts a model can be asked for, from the cheapest to the most
+/// careful. A model nobody knows is given the usual ones: what it does not
+/// have, its provider brings to the closest it has.
+pub fn efforts(reference: &str) -> Vec<String> {
+    let known = lookup(reference).or_else(|| at_its_maker(reference)).map(|model| model.efforts).filter(|efforts| !efforts.is_empty());
+    known.unwrap_or(&["low", "medium", "high", "max"]).iter().map(|e| e.to_string()).collect()
+}
+
 /// The effort a model accepts that is closest to the one asked for.
 pub fn fit_effort(reference: &str, effort: &str) -> String {
     let Some(model) = lookup(reference) else {
@@ -130,8 +157,7 @@ pub fn fit_effort(reference: &str, effort: &str) -> String {
     if model.efforts.contains(&effort) {
         return effort.to_string();
     }
-    const ORDER: &[&str] = &["none", "low", "medium", "high", "max"];
-    let rank = |e: &str| ORDER.iter().position(|o| *o == e).unwrap_or(2) as i32;
+    let rank = |e: &str| effort_rank(e) as i32;
     let wanted = rank(effort);
     model
         .efforts

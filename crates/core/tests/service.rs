@@ -397,12 +397,12 @@ async fn a_model_chosen_for_a_session_holds_for_that_session_only() {
     let (first, second) = (session_id(&new().await.unwrap()), session_id(&new().await.unwrap()));
 
     // The first session takes another model; the second keeps the general one.
-    let set = client.request(RequestBody::RoleSet { role: "solo".into(), model: Some("test/special".into()), effort: Some("low".into()), session: Some(first.clone()), scope: None }).await.unwrap();
+    let set = client.request(RequestBody::RoleSet { role: "solo".into(), model: Some("test/special".into()), effort: Some("low".into()), effort_mode: None, session: Some(first.clone()), scope: None }).await.unwrap();
     assert_eq!((set["scope"].as_str(), set["origin"]["solo"].as_str()), (Some("session"), Some("session")));
     ask(&first, "one").await;
     ask(&second, "two").await;
     // A choice for the project reaches the second session, and not the first, which has its own.
-    client.request(RequestBody::RoleSet { role: "solo".into(), model: Some("test/for-project".into()), effort: None, session: Some(second.clone()), scope: Some("project".into()) }).await.unwrap();
+    client.request(RequestBody::RoleSet { role: "solo".into(), model: Some("test/for-project".into()), effort: None, effort_mode: None, session: Some(second.clone()), scope: Some("project".into()) }).await.unwrap();
     ask(&second, "three").await;
     let listed = client.request(RequestBody::RoleList { session: Some(second.clone()) }).await.unwrap();
     assert_eq!((listed["roles"]["solo"]["model"].as_str(), listed["origin"]["solo"].as_str()), (Some("for-project").map(|_| "test/for-project"), Some("project")));

@@ -115,6 +115,11 @@ pub enum RequestBody {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        /// For the developer, whose effort the lead picks task by task: how
+        /// `effort` is meant. "only" (the default), "at_most", "at_least", or
+        /// "auto" (any effort of the model; `effort` is then left out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort_mode: Option<String>,
         #[serde(default)]
         session: Option<String>,
         #[serde(default)]

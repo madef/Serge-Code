@@ -597,10 +597,10 @@ impl Session {
     }
 
     /// Changes the model or the effort of a role for this session only.
-    pub fn set_role(&self, role: &str, model: Option<String>, effort: Option<String>) -> Result<()> {
+    pub fn set_role(&self, role: &str, model: Option<String>, effort: Option<String>, mode: Option<String>) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         let slot = inner.roles.slot(role).with_context(|| format!("unknown_role: {role}"))?;
-        crate::config::set_role(slot.get_or_insert_with(Default::default), role, model, effort);
+        crate::config::set_role(slot.get_or_insert_with(Default::default), role, model, effort, mode);
         crate::config::write_whole(&self.dir.join("roles.json"), serde_json::to_string(&inner.roles)?.as_bytes(), true)?;
         Ok(())
     }

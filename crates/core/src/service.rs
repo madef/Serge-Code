@@ -261,7 +261,8 @@ impl Service {
             .map(|model| {
                 let known = crate::catalog::lookup(&format!("{provider}/{}", model.id));
                 json!({"id": model.id, "context": known.map(|k| k.context).or(model.context), "images": known.map(|k| k.images).or(model.images),
-                       "known": known.is_some(), "input": known.map(|k| k.input), "output": known.map(|k| k.output)})
+                       "known": known.is_some(), "input": known.map(|k| k.input), "output": known.map(|k| k.output),
+                       "efforts": crate::catalog::efforts(&format!("{provider}/{}", model.id))})
             })
             .collect();
         // The models the catalogue knows come first: they are the ones with a price.
@@ -485,21 +486,27 @@ impl Service {
                 match session {
                     Some(session) => {
                         let (roles, origin) = self.session(&session)?.roles(&config.roles);
-                        Ok(json!({"roles": roles, "origin": origin, "team": config.chain.team}))
+                        Ok(json!({"developer_efforts": roles.developer_choices().1, "roles": roles, "origin": origin, "team": config.chain.team}))
                     }
-                    None => Ok(json!({"roles": config.roles, "team": config.chain.team})),
+                    None => Ok(json!({"developer_efforts": config.roles.developer_choices().1, "roles": config.roles, "team": config.chain.team})),
                 }
             }
-            RequestBody::RoleSet { role, model, effort, session, scope } => {
+            RequestBody::RoleSet { role, model, effort, effort_mode, session, scope } => {
                 let role = crate::config::role_name(&role).with_context(|| format!("unknown_role: {role}"))?;
+                if let Some(mode) = &effort_mode {
+                    anyhow::ensure!(crate::config::EFFORT_MODES.contains(&mode.as_str()), "unknown_effort_mode: {mode}");
+                    // Only the developer has somebody who picks its effort: the lead.
+                    anyhow::ensure!(role == "developer" || mode == "only", "effort_mode_not_for_this_role: only the effort of the developer can be left to the lead");
+                }
+                let mode = effort_mode;
                 if let Some(model) = &model {
                     crate::config::split_model(model)?;
                     self.shared.providers.read().unwrap().resolve(model)?;
                 }
                 let scope = scope.unwrap_or_else(|| if session.is_some() { "session".into() } else { "global".into() });
                 match (scope.as_str(), &session) {
-                    ("session", Some(session)) => self.session(session)?.set_role(role, model, effort)?,
-                    ("project", Some(session)) => crate::project::save_role(&self.session(session)?.cwd(), role, model, effort)?,
+                    ("session", Some(session)) => self.session(session)?.set_role(role, model, effort, mode)?,
+                    ("project", Some(session)) => crate::project::save_role(&self.session(session)?.cwd(), role, model, effort, mode)?,
                     ("global", _) => {
                         let mut config = self.shared.config.write().unwrap();
                         let roles = &mut config.roles;
@@ -512,7 +519,7 @@ impl Service {
                             "summary" => roles.summary.get_or_insert_with(empty),
                             _ => roles.solo.get_or_insert_with(empty),
                         };
-                        crate::config::set_role(target, role, model, effort);
+                        crate::config::set_role(target, role, model, effort, mode);
                         config.save(&self.shared.paths)?;
                     }
                     ("session" | "project", None) => bail!("no_session: this scope needs a session"),
@@ -522,9 +529,9 @@ impl Service {
                 match session {
                     Some(session) => {
                         let (roles, origin) = self.session(&session)?.roles(&config.roles);
-                        Ok(json!({"roles": roles, "origin": origin, "scope": scope}))
+                        Ok(json!({"developer_efforts": roles.developer_choices().1, "roles": roles, "origin": origin, "scope": scope}))
                     }
-                    None => Ok(json!({"roles": config.roles, "scope": scope})),
+                    None => Ok(json!({"developer_efforts": config.roles.developer_choices().1, "roles": config.roles, "scope": scope})),
                 }
             }
             RequestBody::Go { session } => Ok(json!({"started": self.session(&session)?.go()})),

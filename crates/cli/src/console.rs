@@ -94,6 +94,32 @@ enum Pending {
     RoleModel { role: String, models: Vec<String> },
     RoleEffort { role: String, model: String, efforts: Vec<Option<String>> },
     RoleScope { role: String, model: String, effort: Option<String> },
+    /// How the effort chosen for the developer is meant: always, at most, at least.
+    RoleMode { role: String, model: String, effort: String },
+}
+
+/// The effort of a role as the console carries it: "high" (always), "<=high"
+/// (at most), ">=high" (at least), "auto" (the lead picks freely). Returns
+/// the effort and how it is meant, as the service takes them.
+fn effort_parts(effort: Option<String>) -> (Option<String>, Option<String>) {
+    match effort.as_deref() {
+        Some("auto") => (None, Some("auto".into())),
+        Some(text) if text.starts_with("<=") => (Some(text[2..].to_string()), Some("at_most".into())),
+        Some(text) if text.starts_with(">=") => (Some(text[2..].to_string()), Some("at_least".into())),
+        _ => (effort, None),
+    }
+}
+
+/// "high", "≤ high", "≥ high", "auto": the effort of a role as it is shown.
+fn effort_shown(value: &serde_json::Value) -> String {
+    let effort = value["effort"].as_str().unwrap_or("");
+    match value["effort_mode"].as_str() {
+        Some("auto") => " (auto)".into(),
+        Some("at_most") => format!(" (≤ {effort})"),
+        Some("at_least") => format!(" (≥ {effort})"),
+        _ if effort.is_empty() => String::new(),
+        _ => format!(" ({effort})"),
+    }
 }
 
 /// Opens the input and the output of a screen: the full-screen console in
@@ -806,12 +832,16 @@ impl Console {
             }
             (Pending::RoleModel { role, models }, Answer::Picked(at)) => {
                 if let Some(model) = models.get(at).cloned() {
-                    let known: Vec<String> = serge_code_core::catalog::lookup(&model).map(|info| info.efforts.iter().map(|e| e.to_string()).collect()).unwrap_or_default();
+                    let known: Vec<String> = serge_code_core::catalog::efforts(&model);
                     if known.is_empty() {
                         self.ask_scope(role, model, None);
                     } else {
-                        let mut efforts = vec![None];
-                        let mut items = vec![(self.both("Par défaut", "Default").to_string(), self.both("celui du modèle", "the model's own").to_string())];
+                        // The developer's effort is picked by the lead, task by task: none chosen leaves it free.
+                        let (mut efforts, mut items) = if role == "developer" {
+                            (vec![Some("auto".to_string())], vec![(self.both("Automatique", "Automatic").to_string(), self.both("le chef choisit l'effort de chaque tâche", "the lead picks the effort of each task").to_string())])
+                        } else {
+                            (vec![None], vec![(self.both("Par défaut", "Default").to_string(), self.both("celui du modèle", "the model's own").to_string())])
+                        };
                         for effort in known {
                             items.push((effort.clone(), String::new()));
                             efforts.push(Some(effort));
@@ -821,7 +851,23 @@ impl Console {
                     }
                 }
             }
-            (Pending::RoleEffort { role, model, efforts }, Answer::Picked(at)) => self.ask_scope(role, model, efforts.get(at).cloned().flatten()),
+            (Pending::RoleEffort { role, model, efforts }, Answer::Picked(at)) => match efforts.get(at).cloned().flatten() {
+                // An effort chosen for the developer: always that one, or a bound for the lead.
+                Some(effort) if role == "developer" && effort != "auto" => {
+                    let items = vec![
+                        (self.both("Toujours cet effort", "Always this effort").to_string(), effort.clone()),
+                        (self.both("Au plus cet effort", "At most this effort").to_string(), self.both("le chef peut en prendre un plus bas", "the lead may pick a lower one").to_string()),
+                        (self.both("Au moins cet effort", "At least this effort").to_string(), self.both("le chef peut en prendre un plus haut", "the lead may pick a higher one").to_string()),
+                    ];
+                    let title = format!("developer · {effort} : {}", self.both("comment le chef doit-il le prendre ?", "how is the lead to take it?"));
+                    self.ask(Dialog::Pick { title, items }, Pending::RoleMode { role, model, effort });
+                }
+                effort => self.ask_scope(role, model, effort),
+            },
+            (Pending::RoleMode { role, model, effort }, Answer::Picked(at)) => {
+                let effort = format!("{}{effort}", ["", "<=", ">="][at.min(2)]);
+                self.ask_scope(role, model, Some(effort));
+            }
             (Pending::RoleScope { role, model, effort }, Answer::Picked(at)) => {
                 let scope = ["session", "project", "global"][at.min(2)];
                 if scope == "session" && self.session.is_none() {
@@ -829,8 +875,9 @@ impl Console {
                     self.pending_roles.push((role, Some(model), effort));
                     self.say(Msg::ModelForNext);
                 } else {
-                    self.client.request(RequestBody::RoleSet { role: role.clone(), model: Some(model.clone()), effort: effort.clone(), session: self.session.clone(), scope: Some(scope.to_string()) }).await?;
-                    let effort = effort.map(|e| format!(" ({e})")).unwrap_or_default();
+                    let (level, effort_mode) = effort_parts(effort.clone());
+                    self.client.request(RequestBody::RoleSet { role: role.clone(), model: Some(model.clone()), effort: level, effort_mode, session: self.session.clone(), scope: Some(scope.to_string()) }).await?;
+                    let effort = effort.map(|e| format!(" ({})", e.replace("<=", "≤ ").replace(">=", "≥ "))).unwrap_or_default();
                     self.out.line(&format!("{role} → {model}{effort}"));
                 }
             }
@@ -936,7 +983,8 @@ impl Console {
             let info: SessionInfo = serde_json::from_value(reply["session"].clone())?;
             self.client.request(RequestBody::Attach { session: info.id.clone(), after_seq: 0 }).await?;
             for (role, model, effort) in std::mem::take(&mut self.pending_roles) {
-                self.client.request(RequestBody::RoleSet { role, model, effort, session: Some(info.id.clone()), scope: None }).await?;
+                let (effort, effort_mode) = effort_parts(effort);
+                self.client.request(RequestBody::RoleSet { role, model, effort, effort_mode, session: Some(info.id.clone()), scope: None }).await?;
             }
             self.session = Some(info.id.clone());
             if std::mem::take(&mut self.pending_worktree) {
@@ -1437,11 +1485,18 @@ impl Console {
                     "--global" => Some("global"),
                     _ => None,
                 });
+                // For the developer: how the effort given is meant for the lead, who picks one for each task.
+                let bound = words.iter().find_map(|w| match *w {
+                    "--at-most" => Some("<="),
+                    "--at-least" => Some(">="),
+                    _ => None,
+                });
                 let words: Vec<&str> = words.into_iter().filter(|w| !w.starts_with("--")).collect();
                 let reply = match (words.first(), words.get(1)) {
                     (Some(role), Some(second)) => {
                         // `/model lead high` changes the effort alone.
                         let (model, effort) = if second.contains('/') { (Some(second.to_string()), words.get(2).map(|e| e.to_string())) } else { (None, Some(second.to_string())) };
+                        let effort = effort.map(|effort| format!("{}{effort}", bound.filter(|_| effort != "auto").unwrap_or("")));
                         match (&self.session, scope) {
                             // No session yet: the choice waits for it, unless it is a general one.
                             (None, None) => {
@@ -1449,7 +1504,10 @@ impl Console {
                                 self.say(Msg::ModelForNext);
                                 return Ok(false);
                             }
-                            _ => self.client.request(RequestBody::RoleSet { role: role.to_string(), model, effort, session: self.session.clone(), scope: scope.map(str::to_string) }).await?,
+                            _ => {
+                                let (effort, effort_mode) = effort_parts(effort);
+                                self.client.request(RequestBody::RoleSet { role: role.to_string(), model, effort, effort_mode, session: self.session.clone(), scope: scope.map(str::to_string) }).await?
+                            }
                         }
                     }
                     _ => self.client.request(RequestBody::RoleList { session: self.session.clone() }).await?,
@@ -1463,7 +1521,7 @@ impl Console {
                             Some(model) => model.to_string(),
                             None => value["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", "),
                         };
-                        let effort = value["effort"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
+                        let effort = effort_shown(value);
                         let origin = match reply["origin"][role].as_str() {
                             Some("session") => format!("  ← {}", t(self.lang, Msg::LevelSession)),
                             Some("project") => format!("  ← {}", t(self.lang, Msg::LevelProject)),
@@ -1485,7 +1543,7 @@ impl Console {
                     if model.is_empty() {
                         continue;
                     }
-                    let effort = value["effort"].as_str().map(|e| format!(" ({e})")).unwrap_or_default();
+                    let effort = effort_shown(value);
                     let origin = match reply["origin"][role].as_str() {
                         Some("session") => format!("  ← {}", t(self.lang, Msg::LevelSession)),
                         Some("project") => format!("  ← {}", t(self.lang, Msg::LevelProject)),

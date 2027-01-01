@@ -75,7 +75,7 @@ pub struct Link {
 
 /// Records the model or the effort of a role in the project's own file,
 /// leaving everything else in it untouched.
-pub fn save_role(dir: &Path, role: &str, model: Option<String>, effort: Option<String>) -> anyhow::Result<()> {
+pub fn save_role(dir: &Path, role: &str, model: Option<String>, effort: Option<String>, mode: Option<String>) -> anyhow::Result<()> {
     let file = dir.join(".serge-code/project.toml");
     // A file that cannot be understood holds other settings: it is not written over.
     let mut table: toml::Table = match std::fs::read_to_string(&file) {
@@ -85,7 +85,7 @@ pub fn save_role(dir: &Path, role: &str, model: Option<String>, effort: Option<S
     };
     let mut current: crate::config::RoleOverrides = table.get("roles").cloned().map(toml::Value::try_into).transpose()?.unwrap_or_default();
     let slot = current.slot(role).ok_or_else(|| anyhow::anyhow!("unknown_role: {role}"))?;
-    crate::config::set_role(slot.get_or_insert_with(Default::default), role, model, effort);
+    crate::config::set_role(slot.get_or_insert_with(Default::default), role, model, effort, mode);
     table.insert("roles".into(), toml::Value::try_from(&current)?);
     crate::config::write_whole(&file, toml::to_string(&table)?.as_bytes(), false)
 }
@@ -199,7 +199,7 @@ mod tests {
         assert_eq!(project.mockups(dir.path()), [PathBuf::from("maquettes/home.html"), PathBuf::from("maquettes/logo.png")]);
         assert_eq!(project.site.links[0].title, "Guide");
         // A role is recorded without losing what the file already says.
-        save_role(dir.path(), "lead", Some("mistral/mistral-5-flash".into()), Some("low".into())).unwrap();
+        save_role(dir.path(), "lead", Some("mistral/mistral-5-flash".into()), Some("low".into()), None).unwrap();
         let again = Project::load(dir.path());
         assert_eq!(again.roles.lead.as_ref().unwrap().model, "mistral/mistral-5-flash");
         assert_eq!(again.preview.unwrap().pages.len(), 2);

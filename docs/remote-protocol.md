@@ -288,7 +288,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `provider_models` | `name` | `models` offered by the provider, `kept` |
 | `models_set` | `provider`, `models` | |
 | `role_list` | `session`? | `roles`, `team`; with a session, the roles that session uses and `origin`: for each role, `session`, `project` or `global` |
-| `role_set` | `role`, `model`?, `effort`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without). For `developer`, `model` and `effort` replace the lists the lead picks from: they become the only choice |
+| `role_set` | `role`, `model`?, `effort`?, `effort_mode`?, `session`?, `scope`? | `roles`, `scope`. `scope` is `session` (the default with a session), `project` or `global` (the default without). For `developer`, `model` and `effort` replace the lists the lead picks from: they become the only choice |
 | `provider_list` | | `providers` (for each: `name`, `kind`, `base_url`, `has_key`, `models` kept), `kinds` (what can be added: `anthropic`, `openai`, `mistral`, `openrouter`, `zai`, `ollama` (an Ollama on the host itself, no key), `ollama-cloud` (Ollama's own servers, paid by the token, key from ollama.com), `openai-compatible`) |
 | `provider_add` | `name`, `kind`, `key`?, `base_url`? | `models` the provider offers (each with `id`, `known`, `input`, `output` prices), maybe `warning`. The key travels inside the encrypted channel, is stored on the host and never comes back |
 | `attachment` | `session`, `message`, `index`?, `max_side`? | `name`, `media_type`, `data` (base64): the `index`-th file (from 0) joined to the message `message` (the `id` of its `queued` event), read back from the host. With `max_side`, an image larger than that comes smaller, as a JPEG: for a thumbnail. Error `unknown_attachment` |
@@ -404,6 +404,25 @@ most precise wins: the session, then its project (the `[roles]` of
 records the choice for the project, `scope: "global"` for the host. A model is
 written `provider/model`; `provider_list` and `provider_models` tell which
 ones exist.
+
+### The effort of the developer
+
+The lead picks the effort of each task it hands to a developer. `role_set`
+for `developer` says what it may pick, with `effort` and `effort_mode`:
+
+| `effort_mode` | With `effort` | The lead may pick |
+| --- | --- | --- |
+| `only` (the default) | required | that effort, always |
+| `at_most` | required | that effort or a cheaper one |
+| `at_least` | required | that effort or a more careful one |
+| `auto` | left out | any effort of the model |
+
+`effort_mode` alone changes how the effort in place is meant. The replies of
+`role_list` and `role_set` give `developer_efforts`, the efforts the lead can
+pick from as things stand, cheapest first, and the role carries `effort` and
+`effort_mode`. Each model of `provider_models` and `provider_add` has
+`efforts`, the ones it can be asked for. For the other roles nobody picks: an
+effort is always `only`, and `effort_mode_not_for_this_role` refuses the rest.
 
 ### Events
 

@@ -261,7 +261,17 @@ pub struct Role {
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    /// For developers: what `effort` means for the lead, who picks the
+    /// effort of each task. "only": always that one. "at_most": that one or
+    /// a cheaper one. "at_least": that one or a more careful one. "auto":
+    /// any effort of the model, and no `effort` is set. Absent: "only" when
+    /// an effort is set, "auto" when none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_mode: Option<String>,
 }
+
+/// The ways an effort can be meant, as `effort_mode` names them.
+pub const EFFORT_MODES: &[&str] = &["only", "at_most", "at_least", "auto"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -337,15 +347,25 @@ pub fn role_name(typed: &str) -> Option<&'static str> {
 /// picks from: what is chosen here becomes the whole list, so that the model
 /// and the effort a user sets are the ones that work, and no other. A list
 /// of several is written in the configuration file.
-pub fn set_role(target: &mut Role, role: &str, model: Option<String>, effort: Option<String>) {
+pub fn set_role(target: &mut Role, role: &str, model: Option<String>, effort: Option<String>, mode: Option<String>) {
     if role == "developer" {
         if let Some(model) = model {
             target.model.clear();
             target.models = vec![model];
         }
-        if let Some(effort) = effort {
-            target.efforts = vec![effort.clone()];
+        // "auto" leaves every effort to the lead: none is kept.
+        if mode.as_deref() == Some("auto") {
+            target.efforts.clear();
+            target.effort = None;
+            target.effort_mode = mode;
+        } else if let Some(effort) = effort {
+            target.efforts.clear();
             target.effort = Some(effort);
+            target.effort_mode = Some(mode.unwrap_or_else(|| "only".into()));
+        } else if mode.is_some() && target.effort.is_some() {
+            // The meaning of the effort in place changes, not the effort.
+            target.efforts.clear();
+            target.effort_mode = mode;
         }
         return;
     }
@@ -369,6 +389,17 @@ fn merge(base: &mut Role, over: &Role) {
     }
     if over.effort.is_some() {
         base.effort = over.effort.clone();
+    }
+    // How an effort is meant goes with it: a level that says one says it for
+    // the effort the role ends up with, and replaces a list written below it.
+    if over.effort_mode.is_some() {
+        base.effort_mode = over.effort_mode.clone();
+        if over.effort_mode.as_deref() == Some("auto") {
+            base.effort = None;
+        }
+        if over.efforts.is_empty() {
+            base.efforts.clear();
+        }
     }
 }
 
@@ -440,10 +471,30 @@ impl Roles {
         if models.is_empty() {
             models.push(self.lead.model.clone());
         }
-        let mut efforts = self.developer.efforts.clone();
-        if efforts.is_empty() {
-            efforts.extend(self.developer.effort.clone());
+        // Every effort the developer models know, from the cheapest up.
+        let mut scale: Vec<String> = Vec::new();
+        for model in &models {
+            for effort in crate::catalog::efforts(model) {
+                if !scale.contains(&effort) {
+                    scale.push(effort);
+                }
+            }
         }
+        scale.sort_by_key(|effort| crate::catalog::effort_rank(effort));
+        let role = &self.developer;
+        let rank = |effort: &String| crate::catalog::effort_rank(effort);
+        let efforts = match (role.effort_mode.as_deref(), &role.effort) {
+            (Some("at_most"), Some(chosen)) => scale.into_iter().filter(|e| rank(e) <= rank(chosen)).collect(),
+            (Some("at_least"), Some(chosen)) => scale.into_iter().filter(|e| rank(e) >= rank(chosen)).collect(),
+            (Some("auto"), _) => scale,
+            (Some(_), Some(chosen)) => vec![chosen.clone()],
+            // A list written by hand in the configuration is followed as it is.
+            (None, _) if !role.efforts.is_empty() => role.efforts.clone(),
+            (None, Some(chosen)) => vec![chosen.clone()],
+            _ => scale,
+        };
+        // A bound no effort of the models reaches leaves the one that was chosen.
+        let efforts = if efforts.is_empty() { role.effort.clone().into_iter().collect() } else { efforts };
         (models, efforts)
     }
 }
@@ -652,11 +703,11 @@ mod tests {
     fn a_session_wins_over_its_project_which_wins_over_the_general_roles() {
         let mut roles = Roles::default();
         let mut project = RoleOverrides::default();
-        set_role(project.slot("lead").unwrap().get_or_insert_with(Role::default), "lead", Some("anthropic/claude-opus-5-5".into()), None);
-        set_role(project.slot("developer").unwrap().get_or_insert_with(Role::default), "developer", Some("mistral/mistral-5-nano".into()), None);
+        set_role(project.slot("lead").unwrap().get_or_insert_with(Role::default), "lead", Some("anthropic/claude-opus-5-5".into()), None, None);
+        set_role(project.slot("developer").unwrap().get_or_insert_with(Role::default), "developer", Some("mistral/mistral-5-nano".into()), None, None);
         let mut session = RoleOverrides::default();
-        set_role(session.slot("lead").unwrap().get_or_insert_with(Role::default), "lead", None, Some("low".into()));
-        set_role(session.slot("reviewer").unwrap().get_or_insert_with(Role::default), "reviewer", Some("mistral/zai-glm-5-4".into()), None);
+        set_role(session.slot("lead").unwrap().get_or_insert_with(Role::default), "lead", None, Some("low".into()), None);
+        set_role(session.slot("reviewer").unwrap().get_or_insert_with(Role::default), "reviewer", Some("mistral/zai-glm-5-4".into()), None, None);
         project.apply(&mut roles);
         session.apply(&mut roles);
         // The project chose the model, the session only the effort.
@@ -675,8 +726,8 @@ mod tests {
         let mut roles = Roles::default();
         let mut session = RoleOverrides::default();
         let slot = session.slot("developer").unwrap().get_or_insert_with(Role::default);
-        set_role(slot, "developer", Some("anthropic/claude-opus-5-5".into()), None);
-        set_role(slot, "developer", Some("mistral/mistral-5-flash".into()), Some("max".into()));
+        set_role(slot, "developer", Some("anthropic/claude-opus-5-5".into()), None, None);
+        set_role(slot, "developer", Some("mistral/mistral-5-flash".into()), Some("max".into()), None);
         session.apply(&mut roles);
         assert_eq!(roles.developer_choices(), (vec!["mistral/mistral-5-flash".to_string()], vec!["max".to_string()]));
     }
@@ -685,5 +736,45 @@ mod tests {
     fn model_reference_needs_a_provider() {
         assert_eq!(split_model("mistral/mistral-5-flash").unwrap(), ("mistral", "mistral-5-flash"));
         assert!(split_model("mistral-5-flash").is_err());
+    }
+
+    #[test]
+    fn the_effort_of_the_developer_is_one_a_bound_or_free() {
+        let mut roles = Roles::default();
+        let choices = |roles: &Roles| roles.developer_choices().1;
+        let set = |roles: &mut Roles, effort: Option<&str>, mode: Option<&str>| set_role(&mut roles.developer, "developer", Some("mistral/mistral-5-flash".into()), effort.map(str::to_string), mode.map(str::to_string));
+        // An effort alone is the only one, as it always was.
+        set(&mut roles, Some("high"), None);
+        assert_eq!(choices(&roles), ["high"]);
+        set(&mut roles, Some("high"), Some("at_most"));
+        assert_eq!(choices(&roles), ["low", "high"]);
+        set(&mut roles, Some("high"), Some("at_least"));
+        assert_eq!(choices(&roles), ["high", "max"]);
+        // Free: every effort of the model, and none is kept.
+        set(&mut roles, None, Some("auto"));
+        assert_eq!(choices(&roles), ["low", "high", "max"]);
+        assert_eq!(roles.developer.effort, None);
+        // The meaning alone can change, for the effort in place.
+        set(&mut roles, Some("low"), None);
+        set_role(&mut roles.developer, "developer", None, None, Some("at_least".into()));
+        assert_eq!(choices(&roles), ["low", "high", "max"]);
+        // A model reached through OpenRouter has the efforts it has at its maker; an unknown one the usual ones.
+        set_role(&mut roles.developer, "developer", Some("openrouter/mistralai/mistral-5-flash".into()), Some("high".into()), Some("at_most".into()));
+        assert_eq!(choices(&roles), ["low", "high"]);
+        set_role(&mut roles.developer, "developer", Some("openrouter/somebody/some-model".into()), None, Some("auto".into()));
+        assert_eq!(choices(&roles), ["low", "medium", "high", "max"]);
+    }
+
+    #[test]
+    fn a_session_that_frees_the_effort_replaces_the_list_of_the_general_setting() {
+        let mut roles = Roles::default();
+        roles.developer.models = vec!["mistral/mistral-5-flash".into()];
+        roles.developer.efforts = vec!["max".into()];
+        roles.developer.effort = Some("max".into());
+        assert_eq!(roles.developer_choices().1, ["max"]);
+        let mut session = RoleOverrides::default();
+        set_role(session.slot("developer").unwrap().get_or_insert_with(Role::default), "developer", None, Some("high".into()), Some("at_most".into()));
+        session.apply(&mut roles);
+        assert_eq!(roles.developer_choices().1, ["low", "high"]);
     }
 }

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.11.0 (2027-01-01)
+
+- The effort of the developer can be meant four ways, since it is the lead
+  that picks one for each task: always that effort, at most that effort, at
+  least that effort, or freely among those of the model (`auto`, the default
+  when none is set). `/model` asks it after the effort; typed,
+  `/model developer high --at-most`, `--at-least`, `/model developer auto`.
+  Field `effort_mode` of `role_set`; replies give `developer_efforts`.
+- A model reached through OpenRouter has the efforts it has at its maker, and
+  a model nobody knows the usual ones: the console no longer skips the choice
+  of an effort for them.
+
 ## 0.10.0 (2027-01-01)
 
 - Notes: a model that works (a developer, the lead, a model alone) has a

@@ -99,8 +99,8 @@ everywhere; what the console answers follows the language of the machine.
 | `/model` | | Shows the model and the effort of each role for the session, and says when a choice comes from the session or from the project |
 | `/model ROLE provider/model [EFFORT]` | role: `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Changes the model of a role **for this session**, and its effort when given. Before the first message, the choice holds for the session about to start. For `developer`, the model and the effort given become the only ones the lead can hand a task to; a list to pick from is written in the configuration file (`models`, `efforts`) |
 | `/model ROLE EFFORT` | for example `/model lead high` | Changes only the effort of a role, for this session |
-| `/model developer EFFORT --at-most` or `--at-least` | | The lead picks the effort of each task it hands to a developer: with `--at-most` the effort given is the highest it may pick, with `--at-least` the lowest. Without either, it is always that effort |
-| `/model developer auto` | | The lead picks freely among every effort of the developer's model: the default when no effort is set |
+| `/model ROLE EFFORT --at-most` or `--at-least` | | For `developer`, `reviewer` and `integrator`, whose effort the lead picks for each piece of work: with `--at-most` the effort given is the highest it may pick, with `--at-least` the lowest. Without either, it is always that effort |
+| `/model ROLE auto` | | For the same three roles: the lead picks freely among every effort of the model; the default when no effort is set |
 | `/model … --project` | added to either form above | Records the choice for the project, in `.serge-code/project.toml`: it holds for all its sessions |
 | `/model … --global` | added to either form above | Records the choice in the general configuration |
 

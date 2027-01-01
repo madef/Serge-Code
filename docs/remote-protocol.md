@@ -405,10 +405,12 @@ records the choice for the project, `scope: "global"` for the host. A model is
 written `provider/model`; `provider_list` and `provider_models` tell which
 ones exist.
 
-### The effort of the developer
+### Efforts the lead picks
 
-The lead picks the effort of each task it hands to a developer. `role_set`
-for `developer` says what it may pick, with `effort` and `effort_mode`:
+The lead picks the effort of each task it hands to a developer, and, for each
+delegation, the efforts of the reviewer and of the integrator. `role_set` for
+`developer`, `reviewer` or `integrator` says what it may pick, with `effort`
+and `effort_mode`:
 
 | `effort_mode` | With `effort` | The lead may pick |
 | --- | --- | --- |
@@ -417,12 +419,15 @@ for `developer` says what it may pick, with `effort` and `effort_mode`:
 | `at_least` | required | that effort or a more careful one |
 | `auto` | left out | any effort of the model |
 
-`effort_mode` alone changes how the effort in place is meant. The replies of
-`role_list` and `role_set` give `developer_efforts`, the efforts the lead can
-pick from as things stand, cheapest first, and the role carries `effort` and
+`effort_mode` alone changes how the effort in place is meant. A role with no
+effort and no `effort_mode` is `auto`. The replies of `role_list` and
+`role_set` give `efforts`: for `developer`, `reviewer` and `integrator`, the
+efforts the lead can pick from as things stand, cheapest first
+(`developer_efforts` repeats the first). Each role carries its `effort` and
 `effort_mode`. Each model of `provider_models` and `provider_add` has
-`efforts`, the ones it can be asked for. For the other roles nobody picks: an
-effort is always `only`, and `effort_mode_not_for_this_role` refuses the rest.
+`efforts`, the ones it can be asked for. Nobody picks the effort of the lead,
+of a model working alone or of the summarizer: theirs is always `only`, and
+`effort_mode_not_for_this_role` refuses the rest.
 
 ### Events
 

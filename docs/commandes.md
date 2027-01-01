@@ -100,8 +100,8 @@ mêmes partout ; ce que la console répond suit la langue de la machine.
 | `/model` | | Montre le modèle et l'effort de chaque rôle pour la session, et dit quand un choix vient de la session ou du projet |
 | `/model RÔLE fournisseur/modèle [EFFORT]` | rôle : `lead`, `developer`, `reviewer`, `integrator`, `summary`, `solo` | Change le modèle d'un rôle **pour cette session**, et son effort si on le donne. Avant le premier message, le choix vaut pour la session qui va commencer. Pour `developer`, le modèle et l'effort donnés deviennent les seuls que le chef d'équipe peut choisir pour une tâche ; une liste où il choisit s'écrit dans le fichier de configuration (`models`, `efforts`) |
 | `/model RÔLE EFFORT` | par exemple `/model lead high` | Change seulement l'effort d'un rôle, pour cette session |
-| `/model developer EFFORT --at-most` ou `--at-least` | | Le chef choisit l'effort de chaque tâche qu'il confie à un développeur : avec `--at-most`, l'effort donné est le plus haut qu'il peut prendre ; avec `--at-least`, le plus bas. Sans l'un ni l'autre, c'est toujours cet effort |
-| `/model developer auto` | | Le chef choisit librement parmi tous les efforts du modèle du développeur : c'est le réglage par défaut quand aucun effort n'est fixé |
+| `/model ROLE EFFORT --at-most` ou `--at-least` | | Pour `developer`, `reviewer` et `integrator`, dont le chef choisit l'effort à chaque travail : avec `--at-most`, l'effort donné est le plus haut qu'il peut prendre ; avec `--at-least`, le plus bas. Sans l'un ni l'autre, c'est toujours cet effort |
+| `/model ROLE auto` | | Pour les trois mêmes rôles : le chef choisit librement parmi tous les efforts du modèle ; c'est le réglage par défaut quand aucun effort n'est fixé |
 | `/model … --project` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix pour le projet, dans `.serge-code/project.toml` : il vaut pour toutes ses sessions |
 | `/model … --global` | à ajouter à l'une des deux formes ci-dessus | Enregistre le choix dans la configuration générale |
 

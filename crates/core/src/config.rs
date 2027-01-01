@@ -372,8 +372,16 @@ pub fn set_role(target: &mut Role, role: &str, model: Option<String>, effort: Op
     if let Some(model) = model {
         target.model = model;
     }
-    if effort.is_some() {
+    // The reviewer and the integrator may have their effort picked by the
+    // lead too; for the others an effort is just that effort.
+    if mode.as_deref() == Some("auto") {
+        target.effort = None;
+        target.effort_mode = mode;
+    } else if effort.is_some() {
         target.effort = effort;
+        target.effort_mode = mode;
+    } else if mode.is_some() && target.effort.is_some() {
+        target.effort_mode = mode;
     }
 }
 
@@ -471,9 +479,30 @@ impl Roles {
         if models.is_empty() {
             models.push(self.lead.model.clone());
         }
-        // Every effort the developer models know, from the cheapest up.
+        let efforts = effort_choices(&models, &self.developer);
+        (models, efforts)
+    }
+
+    /// The reviewer or the integrator as it works, and the efforts the lead
+    /// may ask of it for one delegation.
+    pub fn member(&self, name: &str) -> (Role, Vec<String>) {
+        let role = match name {
+            "reviewer" => self.reviewer_role(),
+            // The integrator is the role set for it, else the lead.
+            _ => self.integrator.clone().filter(|r| !r.model.is_empty()).unwrap_or_else(|| Role { effort_mode: None, ..self.lead.clone() }),
+        };
+        let efforts = effort_choices(std::slice::from_ref(&role.model), &role);
+        (role, efforts)
+    }
+}
+
+/// The efforts the lead may pick for a role whose `effort` and `effort_mode`
+/// say what is allowed, among those its models know.
+pub fn effort_choices(models: &[String], role: &Role) -> Vec<String> {
+    {
+        // Every effort the models know, from the cheapest up.
         let mut scale: Vec<String> = Vec::new();
-        for model in &models {
+        for model in models {
             for effort in crate::catalog::efforts(model) {
                 if !scale.contains(&effort) {
                     scale.push(effort);
@@ -481,7 +510,6 @@ impl Roles {
             }
         }
         scale.sort_by_key(|effort| crate::catalog::effort_rank(effort));
-        let role = &self.developer;
         let rank = |effort: &String| crate::catalog::effort_rank(effort);
         let efforts = match (role.effort_mode.as_deref(), &role.effort) {
             (Some("at_most"), Some(chosen)) => scale.into_iter().filter(|e| rank(e) <= rank(chosen)).collect(),
@@ -494,9 +522,15 @@ impl Roles {
             _ => scale,
         };
         // A bound no effort of the models reaches leaves the one that was chosen.
-        let efforts = if efforts.is_empty() { role.effort.clone().into_iter().collect() } else { efforts };
-        (models, efforts)
+        if efforts.is_empty() { role.effort.clone().into_iter().collect() } else { efforts }
     }
+}
+
+/// The effort a member works at: the one the lead asked for when it is among
+/// those allowed, else the one set for the role, else a careful one.
+pub fn effort_picked(asked: Option<&str>, role: &Role, choices: &[String]) -> Option<String> {
+    let allowed = |effort: &&str| choices.iter().any(|choice| choice == effort);
+    asked.filter(allowed).or(role.effort.as_deref().filter(allowed)).or(Some("high").filter(allowed)).map(str::to_string).or_else(|| choices.last().cloned()).or_else(|| role.effort.clone())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -776,5 +810,22 @@ mod tests {
         set_role(session.slot("developer").unwrap().get_or_insert_with(Role::default), "developer", None, Some("high".into()), Some("at_most".into()));
         session.apply(&mut roles);
         assert_eq!(roles.developer_choices().1, ["low", "high"]);
+    }
+
+    #[test]
+    fn the_lead_picks_the_effort_of_the_reviewer_and_the_integrator_where_it_is_left_to_it() {
+        let mut roles = Roles::default();
+        roles.lead.model = "mistral/mistral-large-4".into();
+        // Not set: the reviewer is the lead's model at a fixed, middle effort.
+        assert_eq!(roles.member("reviewer").1, ["medium"]);
+        set_role(roles.reviewer.get_or_insert_with(Role::default), "reviewer", Some("mistral/mistral-5-flash".into()), Some("high".into()), Some("at_most".into()));
+        let (role, choices) = roles.member("reviewer");
+        assert_eq!(choices, ["low", "high"]);
+        // What the lead asks counts when it is allowed; else the effort set for the role.
+        assert_eq!(effort_picked(Some("low"), &role, &choices).as_deref(), Some("low"));
+        assert_eq!(effort_picked(Some("max"), &role, &choices).as_deref(), Some("high"));
+        assert_eq!(effort_picked(None, &role, &choices).as_deref(), Some("high"));
+        set_role(roles.integrator.get_or_insert_with(Role::default), "integrator", Some("mistral/mistral-5-flash".into()), None, Some("auto".into()));
+        assert_eq!(roles.member("integrator").1, ["low", "high", "max"]);
     }
 }

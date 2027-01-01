@@ -837,8 +837,8 @@ impl Console {
                         self.ask_scope(role, model, None);
                     } else {
                         // The developer's effort is picked by the lead, task by task: none chosen leaves it free.
-                        let (mut efforts, mut items) = if role == "developer" {
-                            (vec![Some("auto".to_string())], vec![(self.both("Automatique", "Automatic").to_string(), self.both("le chef choisit l'effort de chaque tâche", "the lead picks the effort of each task").to_string())])
+                        let (mut efforts, mut items) = if matches!(role.as_str(), "developer" | "reviewer" | "integrator") {
+                            (vec![Some("auto".to_string())], vec![(self.both("Automatique", "Automatic").to_string(), self.both("le chef choisit l'effort à chaque travail", "the lead picks the effort for each piece of work").to_string())])
                         } else {
                             (vec![None], vec![(self.both("Par défaut", "Default").to_string(), self.both("celui du modèle", "the model's own").to_string())])
                         };
@@ -853,13 +853,13 @@ impl Console {
             }
             (Pending::RoleEffort { role, model, efforts }, Answer::Picked(at)) => match efforts.get(at).cloned().flatten() {
                 // An effort chosen for the developer: always that one, or a bound for the lead.
-                Some(effort) if role == "developer" && effort != "auto" => {
+                Some(effort) if matches!(role.as_str(), "developer" | "reviewer" | "integrator") && effort != "auto" => {
                     let items = vec![
                         (self.both("Toujours cet effort", "Always this effort").to_string(), effort.clone()),
                         (self.both("Au plus cet effort", "At most this effort").to_string(), self.both("le chef peut en prendre un plus bas", "the lead may pick a lower one").to_string()),
                         (self.both("Au moins cet effort", "At least this effort").to_string(), self.both("le chef peut en prendre un plus haut", "the lead may pick a higher one").to_string()),
                     ];
-                    let title = format!("developer · {effort} : {}", self.both("comment le chef doit-il le prendre ?", "how is the lead to take it?"));
+                    let title = format!("{role} · {effort} : {}", self.both("comment le chef doit-il le prendre ?", "how is the lead to take it?"));
                     self.ask(Dialog::Pick { title, items }, Pending::RoleMode { role, model, effort });
                 }
                 effort => self.ask_scope(role, model, effort),

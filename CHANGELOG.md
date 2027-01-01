@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.0 (2027-01-01)
+
+- The lead now picks, for each delegation, the efforts of the reviewer and
+  of the integrator too, where the user leaves it to it: `effort_mode`
+  (`only`, `at_most`, `at_least`, `auto`) holds for `developer`, `reviewer`
+  and `integrator`. Replies of `role_list` and `role_set` give `efforts` for
+  the three. A reviewer or an integrator set without an effort is `auto`.
+
 ## 0.11.0 (2027-01-01)
 
 - The effort of the developer can be meant four ways, since it is the lead

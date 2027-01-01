@@ -68,6 +68,11 @@ struct Plan {
     checks: Vec<String>,
     #[serde(default)]
     criteria: Vec<String>,
+    /// The efforts the lead asks of the reviewer and of the integrator.
+    #[serde(default)]
+    reviewer_effort: Option<String>,
+    #[serde(default)]
+    integrator_effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,14 +105,25 @@ fn delegate_spec(config: &Config, skill_names: &[&str]) -> ToolSpec {
     if !skill_names.is_empty() {
         task["skills"] = json!({"type": "array", "items": {"type": "string", "enum": skill_names}, "description": "Skills the developer must follow for this task"});
     }
+    let mut properties = json!({
+        "tasks": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": task, "required": ["title", "brief"]}},
+        "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that prove the result, run from the working directory"},
+        "criteria": {"type": "array", "items": {"type": "string"}, "description": "What must be true at the end"}
+    });
+    // Where the user left it to the lead: how carefully the work is read afterwards.
+    for (name, field, about) in [
+        ("reviewer", "reviewer_effort", "How carefully the reviewer must read this change: the lowest that will do, higher for subtle logic"),
+        ("integrator", "integrator_effort", "How carefully the integrator must look at the screenshots of this change: the lowest that will do"),
+    ] {
+        let efforts = config.roles.member(name).1;
+        if efforts.len() > 1 {
+            properties[field] = json!({"type": "string", "enum": efforts, "description": about});
+        }
+    }
     ToolSpec {
         name: "delegate",
         description: "Hand the work to developers, then get back their reports, the review, the result of the checks and the diff. Call it alone.",
-        parameters: json!({"type": "object", "properties": {
-            "tasks": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": task, "required": ["title", "brief"]}},
-            "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that prove the result, run from the working directory"},
-            "criteria": {"type": "array", "items": {"type": "string"}, "description": "What must be true at the end"}
-        }, "required": ["tasks"]}),
+        parameters: json!({"type": "object", "properties": properties, "required": ["tasks"]}),
     }
 }
 
@@ -323,7 +339,7 @@ impl Delegation<'_> {
                 return None;
             }
         };
-        let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
+        let effort = crate::config::effort_picked(plan.reviewer_effort.as_deref(), &role, &self.chain.config.roles.member("reviewer").1).map(|e| catalog::fit_effort(&role.model, &e));
         self.sink.event(EventKind::Stage { role: "reviewer".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
         let cwd = &self.chain.tools.cwd;
         let mut input = format!("The user's request:\n{}\n\nThe lead's plan:\n", self.request);
@@ -409,7 +425,7 @@ impl Delegation<'_> {
             told.push_str("Nobody looked at them: no model that reads images is set for the integrator role.\n");
             return told;
         }
-        let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
+        let effort = crate::config::effort_picked(plan.integrator_effort.as_deref(), &role, &config.roles.member("integrator").1).map(|e| catalog::fit_effort(&role.model, &e));
         self.sink.event(EventKind::Stage { role: "integrator".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
         let mut tools = ToolContext { access: Access::Read, asker: None, asks: false, sees: true, ..self.chain.tools.clone() };
         tools.readable.push(session_dir.join("captures"));

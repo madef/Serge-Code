@@ -644,7 +644,7 @@ impl Session {
             let config = self.shared.config.read().unwrap();
             ToolContext { sandbox: self.sandbox(&config), ..ToolContext::new(cwd.clone(), config.allowed_roots(), Access::Full) }
         };
-        let taken = crate::captures::record(&tools, &preview, &self.dir, &CancellationToken::new()).await?;
+        let taken = crate::captures::record(&tools, &preview, &self.dir, None, &CancellationToken::new()).await?;
         let path = format!("/s/{}#v{}", self.id, taken.version);
         if taken.new {
             self.emit(EventKind::Captures { path: path.clone(), pages: taken.shots, version: taken.version });
@@ -941,7 +941,7 @@ impl Session {
 /// becomes the next version, unless the user stopped the work.
 async fn shots_at_the_end(tools: &ToolContext, cancel: &CancellationToken) {
     if let (Some(watch), false) = (&tools.watch, cancel.is_cancelled()) {
-        watch.after_change(tools, cancel).await;
+        watch.after_change(tools, None, cancel).await;
     }
 }
 

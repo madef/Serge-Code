@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.0 (2027-01-01)
+
+- Screenshots: the lead can say, with `pages` and `widths` in a delegation,
+  what the work can alter. Only those are photographed again and shown to
+  the integrator; the others are kept from the last version, which stays
+  whole. An empty list (a document, a script) takes nothing. A command the
+  lead runs to check no longer makes a new version at the end of the turn.
+- The lead is told to turn mechanical work that comes back (a file rebuilt
+  from others) into a script of the project with its skill, written once by
+  a developer and run as a command from then on.
+
 ## 0.12.1 (2027-01-01)
 
 - `role_list` and `role_set` also give, under `efforts.scale`, every effort

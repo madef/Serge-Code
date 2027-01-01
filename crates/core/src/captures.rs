@@ -100,7 +100,42 @@ async fn answers(url: &str) -> bool {
 /// number of screenshots taken.
 /// The application is started like any command of a model: confined when
 /// commands are, and without the keys. `cancel` gives up between two steps.
-async fn take(tools: &crate::tools::ToolContext, preview: &Preview, folder: &Path, cancel: &tokio_util::sync::CancellationToken) -> Result<usize> {
+/// The part of a project's screenshots a change can alter, as the lead said:
+/// the pages and the widths. `None` leaves every one of them in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub pages: Option<Vec<String>>,
+    pub widths: Option<Vec<u32>>,
+}
+
+impl Scope {
+    fn path(page: &str) -> String {
+        if page.starts_with('/') { page.to_string() } else { format!("/{page}") }
+    }
+
+    /// A page the lead named that the project does not show means it did not
+    /// name them as the project does: every page is then taken.
+    fn understood(&self, preview: &Preview) -> bool {
+        self.pages.as_ref().is_none_or(|pages| pages.iter().all(|page| preview.pages.iter().any(|known| Self::path(known) == Self::path(page))))
+            && self.widths.as_ref().is_none_or(|widths| widths.iter().all(|width| preview.widths.contains(width)))
+    }
+
+    pub fn holds(&self, page: &str, width: u32) -> bool {
+        self.pages.as_ref().is_none_or(|pages| pages.iter().any(|named| Self::path(named) == Self::path(page))) && self.widths.as_ref().is_none_or(|widths| widths.contains(&width))
+    }
+
+    /// Nothing the project shows can have changed.
+    pub fn nothing(&self) -> bool {
+        self.pages.as_ref().is_some_and(Vec::is_empty) || self.widths.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// Whether this screenshot, by its file name, is one the change can alter.
+    pub fn holds_file(&self, preview: &Preview, file: &str) -> bool {
+        preview.pages.iter().any(|page| preview.widths.iter().any(|width| file_of(page, *width) == file && self.holds(page, *width)))
+    }
+}
+
+async fn take(tools: &crate::tools::ToolContext, preview: &Preview, folder: &Path, only: Option<&Scope>, cancel: &tokio_util::sync::CancellationToken) -> Result<usize> {
     let project_dir = tools.cwd.as_path();
     tokio::fs::create_dir_all(folder).await?;
     let mut started = None;
@@ -142,10 +177,16 @@ async fn take(tools: &crate::tools::ToolContext, preview: &Preview, folder: &Pat
         let mut opened = false;
         for page in &preview.pages {
             anyhow::ensure!(!cancel.is_cancelled(), "stopped");
+            if only.is_some_and(|scope| !preview.widths.iter().any(|width| scope.holds(page, *width))) {
+                continue;
+            }
             let address = format!("{}{}", url.trim_end_matches('/'), if page.starts_with('/') { page.clone() } else { format!("/{page}") });
             playwright(&session, folder, &[if opened { "goto" } else { "open" }, &address]).await?;
             opened = true;
             for width in &preview.widths {
+                if only.is_some_and(|scope| !scope.holds(page, *width)) {
+                    continue;
+                }
                 let file = folder.join(file_of(page, *width));
                 let filename = format!("--filename={}", file.display());
                 if preview.screen() {
@@ -219,11 +260,25 @@ fn same(one: &Path, other: &Path) -> bool {
 /// Takes the screenshots of the project as it is now, as the next version
 /// of the session. Pages that look exactly as in the last version add none.
 /// A version is whole or is not there: one that fails leaves nothing.
-pub async fn record(tools: &crate::tools::ToolContext, preview: &Preview, session_dir: &Path, cancel: &tokio_util::sync::CancellationToken) -> Result<Taken> {
+///
+/// With `only`, the screenshots the change cannot alter are not taken again:
+/// they are those of the last version, copied. The version is whole all the
+/// same, and only what was named can differ in it.
+pub async fn record(tools: &crate::tools::ToolContext, preview: &Preview, session_dir: &Path, only: Option<&Scope>, cancel: &tokio_util::sync::CancellationToken) -> Result<Taken> {
     static DRAFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let base = session_dir.join("captures");
     let draft = base.join(format!(".draft-{}-{}", std::process::id(), DRAFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let shots = match take(tools, preview, &draft, cancel).await {
+    // The rest can only be copied from a version that has every one of them.
+    let earlier = versions(session_dir).last().map(|last| folder_of(session_dir, *last));
+    let kept: Vec<String> = match (only, &earlier) {
+        (Some(scope), Some(earlier)) if scope.understood(preview) => {
+            let kept: Vec<String> = preview.pages.iter().flat_map(|page| preview.widths.iter().filter(|width| !scope.holds(page, **width)).map(|width| file_of(page, *width))).collect();
+            if kept.iter().all(|file| earlier.join(file).is_file()) { kept } else { Vec::new() }
+        }
+        _ => Vec::new(),
+    };
+    let only = only.filter(|_| !kept.is_empty());
+    let shots = match take(tools, preview, &draft, only, cancel).await {
         Ok(shots) => shots,
         Err(error) => {
             let _ = tokio::fs::remove_dir_all(&draft).await;
@@ -235,6 +290,11 @@ pub async fn record(tools: &crate::tools::ToolContext, preview: &Preview, sessio
         for entry in entries.flatten().filter(|e| !e.file_name().to_string_lossy().ends_with(".png")) {
             let path = entry.path();
             let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        }
+    }
+    if let Some(earlier) = &earlier {
+        for file in &kept {
+            std::fs::copy(earlier.join(file), draft.join(file)).with_context(|| format!("the screenshot {file} of the last version could not be kept"))?;
         }
     }
     let pages = preview.pages.iter().map(|page| (name_of(page), if page.starts_with('/') { page.clone() } else { format!("/{page}") })).collect();
@@ -306,7 +366,7 @@ impl Watch {
         let Some(preview) = crate::preview::of(&self.store, &tools.cwd) else {
             return;
         };
-        match record(tools, &preview, &self.session_dir, cancel).await {
+        match record(tools, &preview, &self.session_dir, None, cancel).await {
             Ok(taken) => self.told(&taken),
             Err(error) => (self.tell)(crate::protocol::EventKind::Notice { text: format!("no screenshots of the project as it was: {error:#}") }),
         }
@@ -320,7 +380,11 @@ impl Watch {
             self.origin(tools, cancel).await;
             *began = true;
         }
-        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A role that may not write (the lead checking with a command) changes
+        // nothing that would be worth a new version.
+        if tools.access == crate::tools::Access::Full {
+            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Called when a model has just said how the project is shown: version 0
@@ -335,12 +399,17 @@ impl Watch {
     /// Called after a change, and at the end of a turn: the next version,
     /// when something may have changed since the last one. Returns it when
     /// the pages do look different.
-    pub async fn after_change(&self, tools: &crate::tools::ToolContext, cancel: &tokio_util::sync::CancellationToken) -> Option<Taken> {
+    /// `only`: what the change can alter, when the lead said so; the rest is
+    /// kept from the last version, and nothing is taken when it is nothing.
+    pub async fn after_change(&self, tools: &crate::tools::ToolContext, only: Option<&Scope>, cancel: &tokio_util::sync::CancellationToken) -> Option<Taken> {
         if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
+        if only.is_some_and(Scope::nothing) {
+            return None;
+        }
         let preview = crate::preview::of(&self.store, &tools.cwd)?;
-        match record(tools, &preview, &self.session_dir, cancel).await {
+        match record(tools, &preview, &self.session_dir, only, cancel).await {
             Ok(taken) if taken.new => {
                 self.told(&taken);
                 Some(taken)
@@ -387,5 +456,19 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(other.path().join("captures/1/after")).unwrap();
         assert_eq!(versions(other.path()), vec![0]);
+    }
+
+    #[test]
+    fn what_the_lead_names_is_what_is_taken_again() {
+        let preview: Preview = toml::from_str("serve = \".\"\npages = [\"/\", \"/?at=anatomie\"]\nwidths = [390, 1440]").unwrap();
+        let mobile = Scope { pages: Some(vec!["/?at=anatomie".into()]), widths: Some(vec![390]) };
+        assert!(mobile.understood(&preview));
+        assert!(mobile.holds("/?at=anatomie", 390) && !mobile.holds("/?at=anatomie", 1440) && !mobile.holds("/", 390));
+        assert!(mobile.holds_file(&preview, &file_of("/?at=anatomie", 390)) && !mobile.holds_file(&preview, &file_of("/", 390)));
+        // A page the project does not show: the lead did not name them as it does, so all are taken.
+        assert!(!Scope { pages: Some(vec!["/anatomie".into()]), widths: None }.understood(&preview));
+        // No page at all: nothing to photograph.
+        assert!(Scope { pages: Some(Vec::new()), widths: None }.nothing());
+        assert!(!Scope::default().nothing() && Scope::default().holds("/", 390));
     }
 }

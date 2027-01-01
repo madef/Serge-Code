@@ -69,6 +69,12 @@ struct Plan {
     #[serde(default)]
     criteria: Vec<String>,
     /// The efforts the lead asks of the reviewer and of the integrator.
+    /// The pages and the widths of the project's screenshots this work can
+    /// alter; absent: any of them.
+    #[serde(default)]
+    pages: Option<Vec<String>>,
+    #[serde(default)]
+    widths: Option<Vec<u32>>,
     #[serde(default)]
     reviewer_effort: Option<String>,
     #[serde(default)]
@@ -108,7 +114,9 @@ fn delegate_spec(config: &Config, skill_names: &[&str]) -> ToolSpec {
     let mut properties = json!({
         "tasks": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": task, "required": ["title", "brief"]}},
         "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that prove the result, run from the working directory"},
-        "criteria": {"type": "array", "items": {"type": "string"}, "description": "What must be true at the end"}
+        "criteria": {"type": "array", "items": {"type": "string"}, "description": "What must be true at the end"},
+        "pages": {"type": "array", "items": {"type": "string"}, "description": "When the project has pages Serge Code photographs: the ones this work can alter, written exactly as the project's preview lists them. Only those are photographed again and looked at; the others are kept as they were. Give an empty list when no page can change (a document, a script, a file no page uses). Leave it out when any page may change, for instance after a change to a shared stylesheet that is not confined to one place."},
+        "widths": {"type": "array", "items": {"type": "integer"}, "description": "The window widths this work can alter, among those of the preview: for instance only the narrowest for a change inside a mobile media query. Leave it out when any width may change."}
     });
     // Where the user left it to the lead: how carefully the work is read afterwards.
     for (name, field, about) in [
@@ -397,13 +405,20 @@ impl Delegation<'_> {
     /// The integrator looks at the version taken after the change, next to
     /// the one before it. Returns what the lead is told: the files, and the
     /// verdict on how the pages look.
-    async fn look(&mut self, plan: &Plan, taken: &crate::captures::Taken, session_dir: &Path) -> String {
+    async fn look(&mut self, plan: &Plan, taken: &crate::captures::Taken, only: Option<&crate::captures::Scope>, session_dir: &Path) -> String {
         let after = crate::captures::folder_of(session_dir, taken.version);
         let before = taken.version.checked_sub(1).map(|earlier| crate::captures::folder_of(session_dir, earlier));
         let pages = crate::captures::index_of(&after).pages;
         let mut files = String::new();
         let mut shots: Vec<String> = std::fs::read_dir(&after).map(|entries| entries.flatten().filter_map(|e| e.file_name().to_str().filter(|n| n.ends_with(".png")).map(str::to_string)).collect()).unwrap_or_default();
         shots.sort();
+        // Only what the change can alter is looked at: the rest was not taken again.
+        if let (Some(scope), Some(preview)) = (only, self.chain.tools.watch.as_ref().and_then(|watch| crate::preview::of(&watch.store, &self.chain.tools.cwd))) {
+            let named: Vec<String> = shots.iter().filter(|shot| scope.holds_file(&preview, shot)).cloned().collect();
+            if !named.is_empty() {
+                shots = named;
+            }
+        }
         for shot in &shots {
             let (name, width) = shot.trim_end_matches(".png").rsplit_once('-').unwrap_or((shot, ""));
             let page = pages.iter().find(|(known, _)| known == name).map(|(_, page)| page.as_str()).unwrap_or(name);
@@ -662,8 +677,10 @@ impl Delegation<'_> {
         // The pages after the change are the next version of the session. The
         // one before was taken by itself, ahead of the first change.
         if let Some(watch) = self.chain.tools.watch.clone() {
-            if let Some(taken) = watch.after_change(&self.chain.tools, &self.chain.cancel).await {
-                visual = self.look(&plan, &taken, &watch.session_dir).await;
+            let only = crate::captures::Scope { pages: plan.pages.clone(), widths: plan.widths.clone() };
+            let only = Some(&only).filter(|scope| scope.pages.is_some() || scope.widths.is_some());
+            if let Some(taken) = watch.after_change(&self.chain.tools, only, &self.chain.cancel).await {
+                visual = self.look(&plan, &taken, only, &watch.session_dir).await;
             }
             if self.stopped() {
                 return "Stopped by the user.".into();

@@ -423,7 +423,7 @@ and `effort_mode`:
 effort and no `effort_mode` is `auto`. The replies of `role_list` and
 `role_set` give `efforts`: for `developer`, `reviewer` and `integrator`, the
 efforts the lead can pick from as things stand, cheapest first
-(`developer_efforts` repeats the first). Each role carries its `effort` and
+(`developer_efforts` repeats the first), and under `scale`, for `lead`, `solo`, `developer`, `reviewer` and `integrator`, every effort the model of the role can be asked for. Each role carries its `effort` and
 `effort_mode`. Each model of `provider_models` and `provider_add` has
 `efforts`, the ones it can be asked for. Nobody picks the effort of the lead,
 of a model working alone or of the summarizer: theirs is always `only`, and

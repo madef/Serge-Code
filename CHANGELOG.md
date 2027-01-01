@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.1 (2027-01-01)
+
+- `role_list` and `role_set` also give, under `efforts.scale`, every effort
+  the model of each role can be asked for: what a screen offers to choose from.
+
 ## 0.12.0 (2027-01-01)
 
 - The lead now picks, for each delegation, the efforts of the reviewer and

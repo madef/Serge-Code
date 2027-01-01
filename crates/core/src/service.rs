@@ -255,7 +255,12 @@ impl Service {
 
     /// The efforts the lead can pick for each role it starts, as things stand.
     fn efforts_of(roles: &crate::config::Roles) -> Value {
-        json!({"developer": roles.developer_choices().1, "reviewer": roles.member("reviewer").1, "integrator": roles.member("integrator").1})
+        // `scale`: every effort the model of each role knows, for a screen that offers them.
+        let scale = |models: &[String]| crate::config::effort_choices(models, &crate::config::Role { effort_mode: Some("auto".into()), ..Default::default() });
+        let one = |role: &crate::config::Role| scale(std::slice::from_ref(&role.model));
+        json!({"developer": roles.developer_choices().1, "reviewer": roles.member("reviewer").1, "integrator": roles.member("integrator").1,
+               "scale": {"developer": scale(&roles.developer_choices().0), "reviewer": one(&roles.member("reviewer").0), "integrator": one(&roles.member("integrator").0),
+                         "lead": one(&roles.lead), "solo": one(&roles.solo_role())}})
     }
 
     /// The models a provider lists, with what the catalogue knows of each.

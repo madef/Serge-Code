@@ -42,6 +42,47 @@ pub struct ToolContext {
     pub frozen: Arc<std::sync::atomic::AtomicBool>,
     /// Keeps the versions of the session's screenshots, when it has a session.
     pub watch: Option<crate::captures::Watch>,
+    /// Arms a wake-up of the session: the `watch` tool, for the role that
+    /// talks to the user.
+    pub waker: Option<Arc<dyn Waker>>,
+    /// Told how far a running command is, when its output counts.
+    pub tell: Option<Tell>,
+}
+
+/// Where the progress of a running command goes: the command, its count,
+/// the seconds it has run.
+#[derive(Clone)]
+pub struct Tell(pub Arc<TellFn>);
+
+type TellFn = dyn Fn(&str, &crate::progress::Tally, u64) + Send + Sync;
+
+impl std::fmt::Debug for Tell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tell")
+    }
+}
+
+/// What the `watch` tool asks: come back to the work later.
+#[derive(Debug, Clone)]
+pub struct WakeRequest {
+    pub reason: String,
+    /// Seconds between two looks.
+    pub every: u64,
+    /// A command that tells when it is time: the session is woken the first
+    /// time it succeeds. Without one, it is woken after `every` seconds.
+    pub command: Option<String>,
+}
+
+/// Arms the wake-ups of a session.
+pub trait Waker: Send + Sync {
+    /// Returns the number of the watch and the seconds before its first look.
+    fn arm(&self, request: WakeRequest) -> Result<(u64, u64), String>;
+}
+
+impl std::fmt::Debug for dyn Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waker")
+    }
 }
 
 /// The confinement of commands: the program that applies it, and where writing stays allowed.
@@ -96,16 +137,18 @@ pub struct ToolOutput {
     pub summary: String,
     /// Images to show the model after the results of the step.
     pub images: Vec<crate::provider::Attachment>,
+    /// The count of tests a command printed, when it printed one.
+    pub tests: Option<crate::progress::Tally>,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>, summary: impl Into<String>) -> Self {
-        Self { ok: true, content: content.into(), summary: summary.into(), images: Vec::new() }
+        Self { ok: true, content: content.into(), summary: summary.into(), images: Vec::new(), tests: None }
     }
 
     pub fn error(message: impl Into<String>) -> Self {
         let message = message.into();
-        Self { ok: false, summary: first_line(&message, 120), content: format!("Error: {message}"), images: Vec::new() }
+        Self { ok: false, summary: first_line(&message, 120), content: format!("Error: {message}"), images: Vec::new(), tests: None }
     }
 }
 
@@ -296,6 +339,17 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
             }, "required": ["question"]}),
         });
     }
+    if ctx.asks && ctx.waker.is_some() {
+        specs.push(ToolSpec {
+            name: "watch",
+            description: "Come back to this work later by yourself, without the user, when something it depends on is not ready yet: a release not published, an image not built, a deployment under way. With `command`, Serge Code runs that shell command every `every_seconds` without calling you, and wakes you the first time it exits with code 0: it costs nothing while it waits, so prefer it whenever a command can tell (curl piped into grep -q, git ls-remote, docker manifest inspect). Try the command once yourself first. Without `command`, you are woken after `every_seconds` and look for yourself. After calling it, end your turn by telling the user what you wait for. When you are woken and it is still too early, call watch again. Serge Code spaces out the looks of a long wait.",
+            parameters: json!({"type": "object", "properties": {
+                "reason": {"type": "string", "description": "What is awaited and what you will do then, in one or two sentences: you read it again when you are woken"},
+                "every_seconds": {"type": "integer", "description": "Seconds between two looks, for example 900"},
+                "command": {"type": "string", "description": "Shell command that exits with code 0 when it is time"}
+            }, "required": ["reason", "every_seconds"]}),
+        });
+    }
     if ctx.sees {
         specs.push(ToolSpec {
             name: "view_image",
@@ -372,6 +426,7 @@ pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
         "ask_user" => format!("question: {}", first_line(args["question"].as_str().unwrap_or(""), 100)),
         "remember" => format!("remember: {}", first_line(args["text"].as_str().unwrap_or(""), 80)),
         "set_preview" => format!("preview: {}", first_line(args["serve"].as_str().or(args["url"].as_str()).unwrap_or(""), 80)),
+        "watch" => format!("watch: {}", first_line(args["reason"].as_str().unwrap_or(""), 100)),
         other => other.to_string(),
     }
 }
@@ -427,6 +482,24 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
     }
     if name == "set_preview" {
         return set_preview(ctx, &args, cancel).await;
+    }
+    if name == "watch" {
+        let (Some(waker), Some(reason)) = (&ctx.waker, text_arg(&args, &["reason"])) else {
+            return ToolOutput::error("missing \"reason\"");
+        };
+        let Some(every) = args["every_seconds"].as_u64().filter(|seconds| *seconds > 0) else {
+            return ToolOutput::error("missing \"every_seconds\"");
+        };
+        let command = text_arg(&args, &["command"]).map(str::to_string).filter(|c| !c.trim().is_empty());
+        // A command is run like any other: not by a role that may not run one.
+        if command.is_some() && (ctx.access == Access::Read || ctx.frozen.load(std::sync::atomic::Ordering::SeqCst)) {
+            return ToolOutput::error("commands are not available to you here: watch without a command, or leave plan mode.");
+        }
+        let with = if command.is_some() { "the command is run" } else { "you are woken" };
+        return match waker.arm(WakeRequest { reason: reason.to_string(), every, command }) {
+            Ok((id, seconds)) => ToolOutput::ok(format!("Watch {id} is set: {with} in {seconds} seconds. End your turn now, telling the user what you wait for."), format!("watch {id}, in {seconds} s")),
+            Err(message) => ToolOutput::error(message),
+        };
     }
     if name == "ask_user" {
         let (Some(asker), Some(question)) = (&ctx.asker, text_arg(&args, &["question"])) else {
@@ -523,7 +596,7 @@ fn folder_to_ask(path: &Path) -> PathBuf {
 impl ToolContext {
     /// A context with nothing but a folder: the starting point of every other.
     pub fn new(cwd: PathBuf, roots: Vec<PathBuf>, access: Access) -> Self {
-        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default(), watch: None }
+        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default(), watch: None, waker: None, tell: None }
     }
 }
 

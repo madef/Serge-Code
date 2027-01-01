@@ -50,7 +50,7 @@ pub enum ToUi {
     Lines(Vec<String>),
     /// The text being written by the model, not yet ended by a line break.
     Partial(String),
-    Status(Status),
+    Status(Box<Status>),
     /// A question of the console itself, or none any more.
     Ask(Option<Dialog>),
     Skills(Vec<(String, String)>),
@@ -76,6 +76,10 @@ pub struct Status {
     pub connected: bool,
     /// A question waits for the user: from the model, or to authorize a folder.
     pub question: Option<Question>,
+    /// How far the command that runs right now is, by the tests it counts.
+    pub progress: Option<String>,
+    /// What another session has to tell: shown at the top until it is read.
+    pub notice: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -469,7 +473,7 @@ impl Tui {
                 if status.question != self.status.question {
                     self.answer_at = None;
                 }
-                self.status = status;
+                self.status = *status;
                 self.refresh_menu();
             }
             ToUi::Ask(dialog) => {
@@ -990,6 +994,12 @@ impl Tui {
             header.push(Span::styled(format!("  ⇄ {host}"), Style::new().fg(GREY)));
         }
         buffer.set_line(area.x, y, &Line::from(header), area.width);
+        // What another session has to tell, at the right of the header.
+        if let Some(notice) = &self.status.notice {
+            let note = format!(" ● {} ", clip(notice, width.saturating_sub(16)));
+            let x = area.x + area.width.saturating_sub(width_of(&note) as u16);
+            buffer.set_line(x, y, &Line::styled(note, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)), area.width);
+        }
         y += 1;
 
         // The conversation.
@@ -1026,7 +1036,7 @@ impl Tui {
                 let seconds = self.since.map(|at| at.elapsed().as_secs()).unwrap_or(0);
                 Line::from(vec![
                     Span::styled(format!(" {spinner} "), Style::new().fg(ACCENT)),
-                    Span::styled(self.say("Au travail", "Working"), Style::new().fg(TEXT)),
+                    Span::styled(self.status.progress.clone().map(|progress| clip(&progress, width.saturating_sub(40))).unwrap_or_else(|| self.say("Au travail", "Working").to_string()), Style::new().fg(TEXT)),
                     Span::styled(format!(" · {seconds} s · "), Style::new().fg(GREY)),
                     Span::styled(self.say("Échap pour interrompre", "Esc to interrupt"), Style::new().fg(FAINT)),
                 ])

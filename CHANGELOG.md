@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.0 (2027-01-01)
+
+- Watches: a model that depends on something not ready yet (a version to be
+  published, an image being built) arms a watch with its new `watch` tool and
+  ends its turn. The service wakes the session by itself when a command it
+  runs without any model succeeds, or after a delay; no console has to stay
+  open, and a restart of the service keeps the watches. A long wait is looked
+  at less and less often (`[watch] slow_down`). `/watch` lists them,
+  `/watch cancel N` gives one up; requests `watch_list` and `watch_cancel`,
+  events `watching`, `woke`, `unwatched`.
+- Notifications: the service keeps what happened in every session (a turn
+  done or failed, a question asked) and tells the screens that ask, whatever
+  session they follow. The console shows it at the top right, and
+  `/notifications` lists them; choosing one opens its session. Request
+  `notifications`, message `notification`.
+- Progress of the tests: while a command runs, the count its test runner
+  prints is read (cargo, PHPUnit, pytest, Playwright, Jest, Vitest, Go, TAP)
+  and shown on the working line, "42 / 300 · 1 failed". The result of the
+  command and of a check keeps the final count and the names of the failed
+  tests. Message `progress`, field `tests` of `tool_result` and `check`.
+- `/usage` is another name of `/cost`.
+
 ## 0.8.0 (2026-12-31)
 
 - New request `attachment`: a file joined to a message is read back from the

@@ -89,6 +89,24 @@ pub struct Config {
     pub context: ContextLimits,
     pub site: Site,
     pub commands: Commands,
+    pub watch: Watches,
+}
+
+/// How the watches of the sessions wait.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Watches {
+    /// True: a wait that lasts is looked at less and less often (every two
+    /// minutes at most after half an hour, every five after an hour, every
+    /// quarter of an hour after six hours, every hour after a day, twice a
+    /// day after a week). False: always as often as the model asked.
+    pub slow_down: bool,
+}
+
+impl Default for Watches {
+    fn default() -> Self {
+        Self { slow_down: true }
+    }
 }
 
 /// How the commands run by models are confined.
@@ -195,6 +213,7 @@ impl Default for Config {
             context: ContextLimits::default(),
             site: Site::default(),
             commands: Commands::default(),
+            watch: Watches::default(),
         }
     }
 }

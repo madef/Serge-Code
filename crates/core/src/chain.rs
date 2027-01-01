@@ -307,7 +307,7 @@ impl Delegation<'_> {
             }
             let arguments = json!({"command": command, "timeout_seconds": 900}).to_string();
             let output = tools::run(&self.chain.tools, "run_command", &arguments, &self.chain.cancel).await;
-            self.sink.event(EventKind::Check { command: command.clone(), ok: output.ok, summary: output.summary.clone() });
+            self.sink.event(EventKind::Check { command: command.clone(), ok: output.ok, summary: output.summary.clone(), tests: output.tests.clone() });
             results.push(CheckResult { command: command.clone(), ok: output.ok, output: output.content });
         }
         results
@@ -775,7 +775,7 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         if report.starts_with("Error:") {
             // Refused before any work: shown, sent back to the lead, and not
             // counted. A lead that cannot get it right is stopped all the same.
-            sink.event(EventKind::ToolResult { call_id: calls[index].id.clone(), ok: false, summary: tools::first_line(&report, 160) });
+            sink.event(EventKind::ToolResult { call_id: calls[index].id.clone(), ok: false, summary: tools::first_line(&report, 160), tests: None });
             refused += 1;
             if refused > 6 {
                 answer_handoff(history, &calls, index, report);

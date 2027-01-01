@@ -9,7 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use serge_code_core::client::{connect_or_start, Client, Events};
 use serge_code_core::config::Paths;
 use serge_code_core::i18n::{t, Lang, Msg};
-use serge_code_core::protocol::{EndReason, EventKind, Mode, RequestBody, ServerMessage, SessionInfo, Upload};
+use serge_code_core::protocol::{EndReason, EventKind, Mode, Notification, RequestBody, ServerMessage, SessionInfo, Upload};
 use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -74,6 +74,8 @@ enum Pending {
     PairName,
     /// The first line is "a new session"; the others are these.
     PickSession(Vec<SessionInfo>),
+    /// The sessions the notifications listed come from.
+    PickNotification(Vec<String>),
     PickProject(Vec<PathBuf>),
     PickDevice(Vec<String>),
     /// Authorize the folder, then send the message that was waiting.
@@ -164,6 +166,49 @@ struct Console {
     swap: Option<(Client, Events, String, String)>,
     /// How to reach the service again when the connection drops.
     link: Link,
+    /// The last notification of the service this screen knows of.
+    told: u64,
+    /// What other sessions told since the notifications were last read.
+    unread: Vec<Notification>,
+    /// The watches last listed by /watch: the session and the number of each.
+    watched: Vec<(String, u64)>,
+}
+
+/// "done" and the like, in the words of the user.
+fn told_word(lang: Lang, what: &str) -> &'static str {
+    match (what, lang) {
+        ("done", Lang::Fr) => "terminé",
+        ("done", Lang::En) => "done",
+        ("failed", Lang::Fr) => "en échec",
+        ("failed", Lang::En) => "failed",
+        ("asking", Lang::Fr) => "pose une question",
+        ("asking", Lang::En) => "asks a question",
+        (_, Lang::Fr) => "du nouveau",
+        (_, Lang::En) => "news",
+    }
+}
+
+fn told_title(notification: &Notification) -> String {
+    if notification.title.is_empty() { notification.session.clone() } else { notification.title.chars().take(40).collect() }
+}
+
+/// "il y a 5 min", "2 h ago".
+fn ago(lang: Lang, milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    let span = match seconds {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3600),
+        s => format!("{} j", s / 86_400),
+    };
+    match lang {
+        Lang::Fr => format!("il y a {span}"),
+        Lang::En => format!("{} ago", span.replace(" j", " d")),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -449,6 +494,8 @@ impl Console {
 
     /// Opens a session on this screen and replays what it has lived.
     async fn load(&mut self, info: SessionInfo) -> Result<()> {
+        // What this session had to tell is read by opening it.
+        self.unread.retain(|n| n.session != info.id);
         self.leave_session().await;
         self.clear();
         self.renderer.replay_until = info.last_seq;
@@ -638,6 +685,14 @@ impl Console {
                 Some(info) => self.load(info).await?,
                 None => self.say(Msg::NewSession),
             },
+            (Pending::PickNotification(from), Answer::Picked(at)) => {
+                if let Some(id) = from.get(at).filter(|id| Some(*id) != self.session.as_ref()) {
+                    match sessions(&self.client).await?.into_iter().find(|s| &s.id == id) {
+                        Some(info) => self.load(info).await?,
+                        None => self.say(Msg::SessionGone),
+                    }
+                }
+            }
             (Pending::PickProject(projects), Answer::Picked(at)) => {
                 if let Some(path) = projects.get(at).cloned() {
                     self.change_folder(path).await;
@@ -807,9 +862,15 @@ impl Console {
             host: self.remote.clone(),
             connected,
             question: self.renderer.asked().map(|(text, options)| crate::tui::Question { text, options }),
+            progress: self.renderer.progress.clone(),
+            notice: match self.unread.as_slice() {
+                [] => None,
+                [one] => Some(format!("{} : {} · /notifications", told_title(one), told_word(self.lang, &one.what))),
+                many => Some(format!("{} notifications · /notifications", many.len())),
+            },
         };
         if self.shown.0 != status {
-            let _ = screen.send(ToUi::Status(status.clone()));
+            let _ = screen.send(ToUi::Status(Box::new(status.clone())));
             self.shown.0 = status;
         }
         if self.shown.1 != self.renderer.partial() {
@@ -831,6 +892,7 @@ impl Console {
         self.client = client;
         self.renderer.resync();
         self.expecting = false;
+        self.follow_news(false).await;
         if let Some(session) = self.session.clone() {
             let attached = self.client.request(RequestBody::Attach { session, after_seq: self.renderer.last_seq }).await;
             if matches!(&attached, Err(error) if error.to_string().starts_with("unknown_session")) {
@@ -1012,7 +1074,70 @@ impl Console {
                 }
             }
             "stop" => self.stop().await?,
-            "cost" => {
+            "notifications" => {
+                let reply = self.client.request(RequestBody::Notifications { after: None, follow: None }).await?;
+                let mut all: Vec<Notification> = serde_json::from_value(reply["notifications"].clone()).unwrap_or_default();
+                self.told = all.last().map(|n| n.number).unwrap_or(self.told);
+                self.unread.clear();
+                all.reverse();
+                let now = now_ms();
+                let lines: Vec<(String, String)> = all
+                    .iter()
+                    .map(|n| (format!("{} · {}", told_title(n), told_word(self.lang, &n.what)), format!("{} · {}", ago(self.lang, now.saturating_sub(n.time)), n.text)))
+                    .collect();
+                if lines.is_empty() {
+                    self.out.line(if self.lang == Lang::Fr { "Aucune notification." } else { "No notification." });
+                } else if self.out.screen().is_some() {
+                    let title = if self.lang == Lang::Fr { "Notifications (Entrée ouvre la session, Échap ferme)" } else { "Notifications (Enter opens the session, Esc closes)" };
+                    self.ask(Dialog::Pick { title: title.into(), items: lines }, Pending::PickNotification(all.iter().map(|n| n.session.clone()).collect()));
+                } else {
+                    for (label, about) in lines {
+                        self.out.line(&format!("{label} · {about}"));
+                    }
+                }
+            }
+            "watch" => match (argument, parts.next().and_then(|n| n.parse::<usize>().ok())) {
+                (Some("cancel"), Some(at)) => match self.watched.get(at.wrapping_sub(1)).cloned() {
+                    Some((session, watch)) => {
+                        let reply = self.client.request(RequestBody::WatchCancel { session, watch }).await?;
+                        let gone = reply["cancelled"].as_bool().unwrap_or(false);
+                        self.out.line(match (gone, self.lang) {
+                            (true, Lang::Fr) => "Attente abandonnée.",
+                            (true, Lang::En) => "Watch given up.",
+                            (false, Lang::Fr) => "Cette attente n'existe plus.",
+                            (false, Lang::En) => "This watch no longer exists.",
+                        });
+                    }
+                    None => self.out.line(if self.lang == Lang::Fr { "Pas d'attente à ce numéro : /watch les liste." } else { "No watch with this number: /watch lists them." }),
+                },
+                (Some("cancel"), None) => self.out.line("/watch cancel N"),
+                _ => {
+                    let reply = self.client.request(RequestBody::WatchList).await?;
+                    let now = reply["now"].as_u64().unwrap_or_else(now_ms);
+                    let watches = reply["watches"].as_array().cloned().unwrap_or_default();
+                    self.watched = watches.iter().map(|w| (w["session"].as_str().unwrap_or("").to_string(), w["number"].as_u64().unwrap_or(0))).collect();
+                    if watches.is_empty() {
+                        self.out.line(if self.lang == Lang::Fr { "Aucune session n'attend quoi que ce soit." } else { "No session is waiting for anything." });
+                    }
+                    for (index, watch) in watches.iter().enumerate() {
+                        let title = watch["title"].as_str().filter(|t| !t.is_empty()).or(watch["session"].as_str()).unwrap_or("");
+                        let next = crate::render::lasted(watch["due"].as_u64().unwrap_or(now).saturating_sub(now) / 1000);
+                        let since = crate::render::lasted(now.saturating_sub(watch["since"].as_u64().unwrap_or(now)) / 1000);
+                        let looks = watch["looks"].as_u64().unwrap_or(0);
+                        let head = match self.lang {
+                            Lang::Fr => format!("{}. {title} · prochain regard dans {next} · attend depuis {since} · {looks} regard(s)", index + 1),
+                            Lang::En => format!("{}. {title} · next look in {next} · waiting for {since} · {looks} look(s)", index + 1),
+                        };
+                        self.out.line(&head);
+                        self.out.line(&format!("{}   {}", if self.paint == Paint::Tags { crate::tui::DIM } else { "" }, watch["reason"].as_str().unwrap_or("")));
+                        if let Some(command) = watch["command"].as_str() {
+                            let last = watch["last"].as_str().map(|l| format!(" → {l}")).unwrap_or_default();
+                            self.out.line(&format!("{}   $ {command}{last}", if self.paint == Paint::Tags { crate::tui::DIM } else { "" }));
+                        }
+                    }
+                }
+            },
+            "cost" | "usage" => {
                 let line = self.renderer.cost_line();
                 self.out.line(&line);
                 for line in self.renderer.turn_cost_lines() {
@@ -1482,9 +1607,48 @@ impl Console {
         Ok(false)
     }
 
+    /// Asks the service to tell this screen what happens in every session.
+    /// `fresh`: a first connection, where what is already kept is the past;
+    /// otherwise what was missed meanwhile counts as unread.
+    async fn follow_news(&mut self, fresh: bool) {
+        let after = if fresh { None } else { Some(self.told) };
+        let Ok(reply) = self.client.request(RequestBody::Notifications { after, follow: Some(true) }).await else {
+            return;
+        };
+        let kept: Vec<Notification> = serde_json::from_value(reply["notifications"].clone()).unwrap_or_default();
+        if fresh {
+            self.told = kept.last().map(|n| n.number).unwrap_or(0);
+            self.unread.clear();
+        } else {
+            for notification in kept {
+                self.notified(notification);
+            }
+        }
+    }
+
+    /// A session has something to tell. The one on the screen tells it there.
+    fn notified(&mut self, notification: Notification) {
+        if notification.number <= self.told {
+            return;
+        }
+        self.told = notification.number;
+        if Some(&notification.session) == self.session.as_ref() {
+            return;
+        }
+        // Without a full screen there is no banner: the line itself tells.
+        if self.out.screen().is_none() {
+            self.out.line(&format!("● {} : {} · {}", told_title(&notification), told_word(self.lang, &notification.what), notification.text));
+        }
+        self.unread.push(notification);
+    }
+
     fn render(&mut self, message: &ServerMessage) {
         let ours = match message {
-            ServerMessage::Event { session, .. } | ServerMessage::Delta { session, .. } => Some(session) == self.session.as_ref(),
+            ServerMessage::Event { session, .. } | ServerMessage::Delta { session, .. } | ServerMessage::Progress { session, .. } => Some(session) == self.session.as_ref(),
+            ServerMessage::Notification { notification } => {
+                self.notified(notification.clone());
+                false
+            }
             ServerMessage::Reply { .. } => false,
         };
         if !ours {
@@ -1555,8 +1719,12 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
         pending_worktree: false,
         swap: None,
         link,
+        told: 0,
+        unread: Vec::new(),
+        watched: Vec::new(),
     };
     console.greet(&status, remote);
+    console.follow_news(true).await;
     console.sessions_here().await;
     let (mut input_open, mut leaving) = (true, false);
     loop {
@@ -1576,6 +1744,7 @@ async fn screen(paths: Paths, client: Client, mut events: Events, remote: Option
             match console.client.request(RequestBody::Status).await {
                 Ok(status) => {
                     console.greet(&status, Some(host));
+                    console.follow_news(true).await;
                     console.sessions_here().await;
                 }
                 Err(error) => console.failed(&error),

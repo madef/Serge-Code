@@ -3,7 +3,7 @@
 use serde_json::Value;
 use serge_code_core::client::{Client, Events};
 use serge_code_core::config::{Config, Paths, SendMode};
-use serge_code_core::protocol::{EndReason, EventKind, RequestBody, ServerMessage, Upload, Usage};
+use serge_code_core::protocol::{EndReason, EventKind, Notification, RequestBody, ServerMessage, Upload, Usage};
 use serge_code_core::provider::scripted::Scripted;
 use serge_code_core::provider::{ChatResponse, Message, Providers, ToolCall};
 use serge_code_core::service::{bind, Service};
@@ -677,4 +677,129 @@ async fn a_reporter_tells_the_last_exchange_without_entering_the_conversation() 
     let texts: Vec<String> = requests[3].messages.iter().map(|m| serde_json::to_string(m).unwrap()).collect();
     assert_eq!(texts.len(), 4, "system, question, answer, new question");
     assert!(!texts.iter().any(|text| text.contains("Report")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_wakes_the_session_when_its_command_succeeds_and_tells_who_was_elsewhere() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![
+        call("watch", r#"{"reason":"The file ready appears; then say so.","every_seconds":1,"command":"test -f ready && echo here"}"#),
+        say("I wait for the file."),
+        say("The file is there."),
+    ]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    // A screen that follows no session is told what happens in all of them.
+    let (elsewhere, mut told) = Client::connect(&paths.socket).await.unwrap();
+    assert_eq!(elsewhere.request(RequestBody::Notifications { after: None, follow: Some(true) }).await.unwrap()["notifications"], serde_json::json!([]));
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "tell me when it is ready".into(), go: None, attachments: vec![] }).await.unwrap();
+    let seen = until_turn_end(&mut events).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Watching { watch } if watch.number == 1 && watch.every == 1 && watch.command.is_some())));
+    assert_eq!(client.request(RequestBody::ListSessions).await.unwrap()["sessions"][0]["watching"], 1);
+    // The command is run without any model, and fails: the session sleeps on.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let listed = client.request(RequestBody::WatchList).await.unwrap();
+    assert_eq!(listed["watches"][0]["session"], id.as_str());
+    assert!(listed["watches"][0]["looks"].as_u64().unwrap() >= 1);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    // A turn that ends on a wait is no news.
+    assert!(told.try_recv().is_err());
+    std::fs::write(project.path().join("ready"), "").unwrap();
+    let seen = until_turn_end(&mut events).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Woke { number: 1, output: Some(output), .. } if output.contains("here"))));
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text == "The file is there.")));
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert!(matches!(requests[2].messages.last().unwrap(), Message::User { content, .. } if content.contains("Automatic wake-up") && content.contains("The file ready appears") && content.contains("now succeeds")));
+    }
+    assert_eq!(client.request(RequestBody::WatchList).await.unwrap()["watches"], serde_json::json!([]));
+    let news = loop {
+        match tokio::time::timeout(Duration::from_secs(5), told.recv()).await.unwrap().unwrap() {
+            ServerMessage::Notification { notification } => break notification,
+            _ => continue,
+        }
+    };
+    assert_eq!((news.number, news.session.as_str(), news.what.as_str(), news.text.as_str()), (1, id.as_str(), "done", "The file is there."));
+    // It is kept for a screen that connects later.
+    let kept: Vec<Notification> = serde_json::from_value(client.request(RequestBody::Notifications { after: None, follow: None }).await.unwrap()["notifications"].clone()).unwrap();
+    assert_eq!(kept, vec![news]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_watch_wakes_after_its_delay_and_another_is_given_up() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![
+        call("watch", r#"{"reason":"Look again.","every_seconds":1}"#),
+        say("Waiting."),
+        call("watch", r#"{"reason":"Still nothing, look again.","every_seconds":3600}"#),
+        say("Still waiting."),
+    ]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "watch it".into(), go: None, attachments: vec![] }).await.unwrap();
+    until_turn_end(&mut events).await;
+    // One second later the session starts a turn by itself, and arms again.
+    let seen = until_turn_end(&mut events).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Woke { number: 1, output: None, .. })));
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Watching { watch } if watch.number == 2)));
+    assert!(matches!(seen.last().unwrap().1, EventKind::TurnEnded { reason: EndReason::Done, .. }));
+    assert_eq!(client.request(RequestBody::WatchCancel { session: id.clone(), watch: 2 }).await.unwrap()["cancelled"], true);
+    assert_eq!(client.request(RequestBody::WatchCancel { session: id.clone(), watch: 2 }).await.unwrap()["cancelled"], false);
+    assert_eq!(client.request(RequestBody::WatchList).await.unwrap()["watches"], serde_json::json!([]));
+}
+
+#[test]
+fn a_long_wait_is_looked_at_less_and_less_often() {
+    use serge_code_core::session::paced;
+    assert_eq!(paced(60, 10 * 60, true), 60);
+    assert_eq!(paced(60, 45 * 60, true), 120);
+    assert_eq!(paced(60, 2 * 3600, true), 300);
+    assert_eq!(paced(60, 30 * 3600, true), 3600);
+    assert_eq!(paced(60, 8 * 24 * 3600, true), 12 * 3600);
+    // What was asked is never made shorter, and the slowing down can be turned off.
+    assert_eq!(paced(86_400, 2 * 3600, true), 86_400);
+    assert_eq!(paced(60, 8 * 24 * 3600, false), 60);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tests_a_command_counts_are_told_while_it_runs_and_kept_at_its_end() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let command = r#"{"command":"echo 'running 2 tests'; echo 'test a ... ok'; sleep 0.6; echo 'test b ... FAILED'; exit 101"}"#;
+    let provider = Arc::new(Scripted::new(vec![call("run_command", command), say("One test fails.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "run the tests".into(), go: None, attachments: vec![] }).await.unwrap();
+    let (mut progress, mut result) = (Vec::new(), None);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), events.recv()).await.unwrap().unwrap() {
+            ServerMessage::Progress { session, tests, .. } => {
+                assert_eq!(session, id);
+                progress.push(tests);
+            }
+            ServerMessage::Event { event, .. } => match event.kind {
+                EventKind::ToolResult { tests, ok, .. } => result = Some((ok, tests)),
+                EventKind::TurnEnded { .. } => break,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    // Seen on the way: one test out of two done, before the command ended.
+    assert!(progress.iter().any(|tests| tests.done == 1 && tests.total == Some(2) && tests.failed == 0), "{progress:?}");
+    let (ok, tests) = result.unwrap();
+    let tests = tests.unwrap();
+    assert!(!ok);
+    assert_eq!((tests.done, tests.total, tests.failed, tests.failures), (2, Some(2), 1, vec!["b".to_string()]));
 }

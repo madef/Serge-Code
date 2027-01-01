@@ -2,7 +2,7 @@ use super::{clip, first_line, text_arg, ToolContext, ToolOutput};
 use serde_json::Value;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
@@ -19,12 +19,38 @@ fn kill_group(pid: Option<u32>) {
     }
 }
 
-async fn drain(mut reader: impl AsyncRead + Unpin, sink: Arc<Mutex<Vec<u8>>>) {
+/// Counts the tests of a running command and tells the screens, not more
+/// than a few times a second.
+struct Counting {
+    reader: crate::progress::Reader,
+    tell: Option<super::Tell>,
+    command: String,
+    started: Instant,
+    told: Option<Instant>,
+}
+
+impl Counting {
+    fn feed(&mut self, stream: usize, bytes: &[u8]) {
+        if !self.reader.feed(stream, bytes) {
+            return;
+        }
+        let (Some(tell), Some(tally)) = (&self.tell, self.reader.tally()) else {
+            return;
+        };
+        if self.told.is_none_or(|told| told.elapsed() >= Duration::from_millis(300)) {
+            self.told = Some(Instant::now());
+            (tell.0)(&self.command, &tally, self.started.elapsed().as_secs());
+        }
+    }
+}
+
+async fn drain(mut reader: impl AsyncRead + Unpin, sink: Arc<Mutex<Vec<u8>>>, counting: Arc<Mutex<Counting>>, stream: usize) {
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                counting.lock().unwrap().feed(stream, &chunk[..n]);
                 let mut sink = sink.lock().unwrap();
                 if sink.len() < MAX_CAPTURE {
                     sink.extend_from_slice(&chunk[..n]);
@@ -79,9 +105,10 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
     };
     let pid = child.id();
     let output = Arc::new(Mutex::new(Vec::new()));
+    let counting = Arc::new(Mutex::new(Counting { reader: Default::default(), tell: ctx.tell.clone(), command: first_line(command, 100), started: Instant::now(), told: None }));
     let readers = [
-        tokio::spawn(drain(child.stdout.take().expect("stdout"), output.clone())),
-        tokio::spawn(drain(child.stderr.take().expect("stderr"), output.clone())),
+        tokio::spawn(drain(child.stdout.take().expect("stdout"), output.clone(), counting.clone(), 0)),
+        tokio::spawn(drain(child.stderr.take().expect("stderr"), output.clone(), counting.clone(), 1)),
     ];
     enum End {
         Exit(Option<i32>),
@@ -106,22 +133,33 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
     let text = String::from_utf8_lossy(&output.lock().unwrap()).to_string();
     let text = clip(text.trim_end());
     let last = text.lines().last().map(|l| first_line(l, 100)).unwrap_or_default();
-    match end {
+    // A line without its end is read too: the command is over.
+    let tests = {
+        let mut counting = counting.lock().unwrap();
+        counting.tell = None;
+        counting.feed(0, b"\n");
+        counting.feed(1, b"\n");
+        counting.reader.tally()
+    };
+    let output = match end {
         End::Exit(Some(0)) => ToolOutput::ok(format!("exit code 0\n{text}"), format!("ok {last}").trim().to_string()),
         End::Exit(code) => ToolOutput {
             ok: false,
             content: format!("exit code {}\n{text}", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown (killed by a signal)".into())),
             summary: format!("exit {} {last}", code.unwrap_or(-1)).trim().to_string(),
             images: Vec::new(),
+            tests: None,
         },
         End::Timeout => ToolOutput {
             ok: false,
             content: format!("The command was stopped after {} seconds without finishing. Output so far:\n{text}", timeout.as_secs()),
             summary: format!("stopped after {} s", timeout.as_secs()),
             images: Vec::new(),
+            tests: None,
         },
-        End::Stopped => ToolOutput { ok: false, content: format!("The user stopped the command. Output so far:\n{text}"), summary: "stopped by the user".into(), images: Vec::new() },
-    }
+        End::Stopped => ToolOutput { ok: false, content: format!("The user stopped the command. Output so far:\n{text}"), summary: "stopped by the user".into(), images: Vec::new(), tests: None },
+    };
+    ToolOutput { tests, ..output }
 }
 
 #[cfg(test)]

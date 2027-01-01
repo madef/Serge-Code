@@ -53,6 +53,14 @@ pub const COMMANDS: &[Command] = &[
         ],
     },
     Command { name: "cost", usage: "", about: ("coût de la session", "cost of the session") , subs: &[] },
+    Command { name: "usage", usage: "", about: ("coût de la session (comme /cost)", "cost of the session (same as /cost)"), subs: &[] },
+    Command { name: "notifications", usage: "", about: ("ce qui s'est passé dans les sessions : en choisir une l'ouvre", "what happened in the sessions: picking one opens it"), subs: &[] },
+    Command {
+        name: "watch",
+        usage: "[cancel N]",
+        about: ("ce que les sessions attendent pour reprendre seules", "what the sessions wait for to go on by themselves"),
+        subs: &[Sub { name: "cancel", usage: "N", about: ("abandonne l'attente numéro N de la liste", "gives up watch number N of the list") }],
+    },
     Command {
         name: "report",
         usage: "[N|all] [QUESTION]",

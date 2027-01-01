@@ -250,7 +250,7 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
                 role: None,
             });
             let output = tools::run(&turn.tools, &call.name, &call.arguments, &turn.cancel).await;
-            sink.event(EventKind::ToolResult { call_id: call.id.clone(), ok: output.ok, summary: output.summary.clone() });
+            sink.event(EventKind::ToolResult { call_id: call.id.clone(), ok: output.ok, summary: output.summary.clone(), tests: output.tests.clone() });
             history.push(Message::Tool { tool_call_id: call.id.clone(), name: call.name.clone(), content: output.content });
             images.extend(output.images);
         }

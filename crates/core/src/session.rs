@@ -7,12 +7,12 @@ use crate::catalog;
 use crate::config::{Config, Paths, RoleOverrides, Roles};
 use crate::journal::{now_ms, Journal};
 use crate::prompt::system_prompt;
-use crate::protocol::{EndReason, Event, EventKind, Joined, Mode, RoleUsage, ServerMessage, SessionInfo, Upload, Usage};
+use crate::protocol::{EndReason, Event, EventKind, Joined, Mode, RoleUsage, ServerMessage, SessionInfo, Upload, Usage, Watch};
 use crate::provider::{media_type_of, Attachment, Message, Providers};
 use crate::skills;
-use crate::tools::{Access, Asker, ToolContext};
+use crate::tools::{Access, Asker, Tell, ToolContext, WakeRequest, Waker};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::oneshot;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ pub struct Shared {
     pub paths: Paths,
     pub config: RwLock<Config>,
     pub providers: RwLock<Providers>,
+    /// What the sessions have to tell whoever was not looking.
+    pub news: crate::news::News,
 }
 
 pub struct Session {
@@ -63,6 +65,39 @@ struct Inner {
     context_tokens: u64,
     /// The models chosen for this session, over those of its project and the general ones.
     roles: RoleOverrides,
+    /// The wake-ups the session armed for itself.
+    watches: Vec<Watch>,
+    next_watch: u64,
+    /// The watches whose command is being run right now.
+    looking: HashSet<u64>,
+    /// In a turn a watch started: when the wait it carries on began.
+    woken_since: Option<u64>,
+    /// The turn under way armed a watch: its end is a wait, not an answer.
+    armed: bool,
+}
+
+/// A watch that starts a turn, with what its command printed.
+struct Wake {
+    watch: Watch,
+    output: Option<String>,
+}
+
+/// The seconds before the next look of a wait that has lasted `waited`
+/// seconds: what the model asked, or more when the wait is long and looks
+/// are spaced out.
+pub fn paced(asked: u64, waited: u64, slow_down: bool) -> u64 {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 3600;
+    let least = match waited {
+        _ if !slow_down => 0,
+        w if w >= 7 * 24 * HOUR => 12 * HOUR,
+        w if w >= 24 * HOUR => HOUR,
+        w if w >= 6 * HOUR => 15 * MINUTE,
+        w if w >= HOUR => 5 * MINUTE,
+        w if w >= 30 * MINUTE => 2 * MINUTE,
+        _ => 0,
+    };
+    asked.max(least).max(1)
 }
 
 /// What a screen answered to a question.
@@ -109,7 +144,7 @@ impl Session {
         if mode != Mode::Auto {
             journal.append(EventKind::ModeChanged { mode })?;
         }
-        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, questions: HashMap::new(), next_question: 1, context_tokens: 0, roles: RoleOverrides::default() };
+        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, questions: HashMap::new(), next_question: 1, context_tokens: 0, roles: RoleOverrides::default(), watches: Vec::new(), next_watch: 1, looking: HashSet::new(), woken_since: None, armed: false };
         Ok(Self::build(shared, id, dir, inner))
     }
 
@@ -119,7 +154,7 @@ impl Session {
         let mut journal = Journal::open(&dir.join("journal.jsonl"))?;
         let (mut cwd, mut title, mut mode) = (PathBuf::new(), String::new(), Mode::Auto);
         let mut queue: Vec<Waiting> = Vec::new();
-        let (mut next_id, mut next_question, mut open_turn) = (1, 1, false);
+        let (mut next_id, mut next_question, mut next_watch, mut open_turn) = (1, 1, 1, false);
         for event in journal.events() {
             match &event.kind {
                 EventKind::SessionCreated { cwd: c, title: t } => {
@@ -145,6 +180,7 @@ impl Session {
                 }
                 EventKind::TurnEnded { .. } => open_turn = false,
                 EventKind::Question { id, .. } => next_question = next_question.max(id + 1),
+                EventKind::Watching { watch } => next_watch = next_watch.max(watch.number + 1),
                 _ => {}
             }
         }
@@ -167,7 +203,10 @@ impl Session {
             history.push(Message::Assistant { content: "[The service stopped while I was working on this. What appears above was done; what was still to do was not. I will check where things stand before going on.]".into(), tool_calls: Vec::new(), raw: None });
         }
         let roles = std::fs::read_to_string(dir.join("roles.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0, roles };
+        // The watches armed before the service stopped go on: one whose time
+        // has passed meanwhile fires at once.
+        let watches: Vec<Watch> = std::fs::read_to_string(dir.join("watches.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0, roles, watches, next_watch, looking: HashSet::new(), woken_since: None, armed: false };
         Ok(Self::build(shared, id, dir.to_path_buf(), inner))
     }
 
@@ -200,6 +239,7 @@ impl Session {
             working: inner.running.is_some(),
             asking: !inner.questions.is_empty(),
             queued: inner.queue.len(),
+            watching: inner.watches.len(),
             last_seq: inner.journal.last_seq(),
             updated: inner.journal.events().last().map(|e| e.time).unwrap_or_else(now_ms),
         }
@@ -353,8 +393,124 @@ impl Session {
         inner.next_question += 1;
         let (answer, waiting) = oneshot::channel();
         inner.questions.insert(id, (answer, path.is_some()));
+        self.shared.news.publish(&self.id, &inner.title, "asking", &text);
         self.emit_locked(&mut inner, EventKind::Question { id, text, path, options });
         waiting
+    }
+
+    fn save_watches(&self, inner: &Inner) {
+        let saved = serde_json::to_vec(&inner.watches).map_err(anyhow::Error::from).and_then(|text| crate::config::write_whole(&self.dir.join("watches.json"), &text, true));
+        if let Err(error) = saved {
+            tracing::error!("session {}: cannot save its watches: {error:#}", self.id);
+        }
+    }
+
+    /// The wake-ups this session waits for.
+    pub fn watches(&self) -> Vec<Watch> {
+        self.inner.lock().unwrap().watches.clone()
+    }
+
+    /// Arms a wake-up. Returns its number and the seconds before its first look.
+    fn arm(&self, request: WakeRequest) -> (u64, u64) {
+        let slow_down = self.shared.config.read().unwrap().watch.slow_down;
+        let mut inner = self.inner.lock().unwrap();
+        let now = now_ms();
+        // Armed again by the turn a watch started, the wait goes on: it
+        // keeps its beginning, and so the pace it had come down to.
+        let since = inner.woken_since.unwrap_or(now);
+        let seconds = paced(request.every, now.saturating_sub(since) / 1000, slow_down);
+        let number = inner.next_watch;
+        inner.next_watch += 1;
+        let watch = Watch { number, reason: request.reason, command: request.command, every: request.every, since, due: now + seconds * 1000, looks: 0, last: None };
+        inner.watches.push(watch.clone());
+        inner.armed = true;
+        self.save_watches(&inner);
+        self.emit_locked(&mut inner, EventKind::Watching { watch });
+        (number, seconds)
+    }
+
+    /// Gives up a watch. Returns false when there is none with this number.
+    pub fn unwatch(&self, number: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let before = inner.watches.len();
+        inner.watches.retain(|w| w.number != number);
+        if inner.watches.len() == before {
+            return false;
+        }
+        self.save_watches(&inner);
+        self.emit_locked(&mut inner, EventKind::Unwatched { number });
+        true
+    }
+
+    /// Called by the service every second: looks whether a watch is due. A
+    /// session at work is left alone; its watches wait for the turn to end.
+    pub(crate) fn tick(self: &Arc<Self>) {
+        let now = now_ms();
+        let due = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.running.is_some() {
+                return;
+            }
+            let Some(watch) = inner.watches.iter().find(|w| w.due <= now && !inner.looking.contains(&w.number)).cloned() else {
+                return;
+            };
+            if watch.command.is_some() {
+                inner.looking.insert(watch.number);
+            }
+            watch
+        };
+        let Some(command) = due.command.clone() else {
+            self.wake(Wake { watch: due, output: None });
+            return;
+        };
+        // The command that tells when it is time is run without any model.
+        let session = self.clone();
+        tokio::spawn(async move {
+            let tools = {
+                let config = session.shared.config.read().unwrap();
+                ToolContext { sandbox: session.sandbox(&config), ..ToolContext::new(session.cwd(), config.allowed_roots(), Access::ReadAndRun) }
+            };
+            let arguments = json!({"command": command, "timeout_seconds": 300}).to_string();
+            let output = crate::tools::run(&tools, "run_command", &arguments, &CancellationToken::new()).await;
+            session.looked(due.number, output);
+        });
+    }
+
+    /// What the command of a watch showed: time to wake the session, or wait on.
+    fn looked(self: &Arc<Self>, number: u64, output: crate::tools::ToolOutput) {
+        let slow_down = self.shared.config.read().unwrap().watch.slow_down;
+        let woken = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.looking.remove(&number);
+            // Given up while its command was running.
+            let Some(watch) = inner.watches.iter_mut().find(|w| w.number == number) else {
+                return;
+            };
+            let now = now_ms();
+            watch.looks += 1;
+            watch.last = Some(output.summary.clone());
+            watch.due = now + paced(watch.every, now.saturating_sub(watch.since) / 1000, slow_down) * 1000;
+            let woken = output.ok.then(|| watch.clone());
+            self.save_watches(&inner);
+            woken
+        };
+        if let Some(watch) = woken {
+            self.wake(Wake { watch, output: Some(output.content) });
+        }
+    }
+
+    /// Starts the turn of a watch. When it cannot start (the user took the
+    /// session meanwhile, its model is not reachable), the watch stays and
+    /// looks again later.
+    fn wake(self: &Arc<Self>, wake: Wake) {
+        let number = wake.watch.number;
+        if !self.start(Some(wake)) {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(watch) = inner.watches.iter_mut().find(|w| w.number == number) {
+                watch.due = watch.due.max(now_ms() + 60_000);
+                self.save_watches(&inner);
+            }
+        }
     }
 
     /// A file joined to a message, as it was received; an image may be asked
@@ -576,13 +732,19 @@ impl Session {
     /// nothing to start, or when a turn is already running: the queue then
     /// starts by itself when that turn ends.
     pub fn go(self: &Arc<Self>) -> bool {
+        self.start(None)
+    }
+
+    /// Starts a turn: on the queued messages, or on a watch that is due (and
+    /// then on whatever was queued too).
+    fn start(self: &Arc<Self>, wake: Option<Wake>) -> bool {
         let (work, history) = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.queue.is_empty() {
+            if inner.queue.is_empty() && wake.is_none() {
                 return false;
             }
             if inner.running.is_some() {
-                inner.go_again = true;
+                inner.go_again |= wake.is_none();
                 return false;
             }
             let mut config = self.shared.config.read().unwrap().clone();
@@ -620,6 +782,13 @@ impl Session {
                 readable,
                 skills: found.clone(),
                 asker: Some(Arc::new(Screens(self.clone()))),
+                waker: Some(Arc::new(Screens(self.clone()))),
+                tell: Some(Tell(Arc::new({
+                    let (live, id) = (self.live.clone(), self.id.clone());
+                    move |command, tests, seconds| {
+                        let _ = live.send(ServerMessage::Progress { session: id.clone(), command: command.to_string(), tests: tests.clone(), seconds });
+                    }
+                }))),
                 sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true),
                 asks: true,
                 sandbox: self.sandbox(&config),
@@ -636,6 +805,23 @@ impl Session {
             for waiting in queued {
                 texts.push(skills::expand(&found, &waiting.text).unwrap_or(waiting.text));
                 attachments.extend(waiting.attachments);
+            }
+            inner.armed = false;
+            inner.woken_since = None;
+            if let Some(Wake { watch, output }) = wake {
+                // The watch has done its work: the turn it starts may arm another.
+                inner.watches.retain(|w| w.number != watch.number);
+                self.save_watches(&inner);
+                inner.woken_since = Some(watch.since);
+                let told = match (&watch.command, &output) {
+                    (Some(command), Some(output)) => format!("The command `{command}` now succeeds. What it printed:\n{output}"),
+                    _ => format!("The {} seconds you asked for have passed (the wait began {} seconds ago).", watch.every, now_ms().saturating_sub(watch.since) / 1000),
+                };
+                texts.push(format!(
+                    "[Automatic wake-up: the user did not write this and may not be there. You set watch {} for this: {}\n{told}\nGo on with what you planned. If it is still too early, call watch again and end your turn in one line.]",
+                    watch.number, watch.reason
+                ));
+                self.emit_locked(&mut inner, EventKind::Woke { number: watch.number, reason: watch.reason, output: output.map(|o| crate::tools::first_line(o.trim_start_matches("exit code 0").trim(), 300)).filter(|o| !o.is_empty()) });
             }
             inner.history.push(Message::User { content: texts.join("\n\n"), attachments });
             let mode = inner.mode;
@@ -718,6 +904,31 @@ impl Session {
                 };
             }
             self.emit_locked(&mut inner, EventKind::TurnEnded { reason, usage, cost_usd, by_role });
+            // Whoever was not looking is told: the answer, or what went wrong.
+            // A turn the user stopped, or one that ends on a wait, tells nothing.
+            let turn = inner.journal.events().iter().rev().skip(1).take_while(|event| !matches!(event.kind, EventKind::TurnStarted { .. }));
+            let told = match reason {
+                EndReason::Done if !inner.armed => turn
+                    .clone()
+                    .find_map(|event| match &event.kind {
+                        EventKind::AssistantText { text } | EventKind::Report { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .map(|text| ("done", text)),
+                EndReason::Error | EndReason::StepLimit => {
+                    let error = turn.clone().find_map(|event| match &event.kind {
+                        EventKind::Error { message } => Some(message.clone()),
+                        _ => None,
+                    });
+                    Some(("failed", error.unwrap_or_else(|| "the work paused on its limit of steps".into())))
+                }
+                _ => None,
+            };
+            if let Some((what, text)) = told {
+                self.shared.news.publish(&self.id, &inner.title, what, &text);
+            }
+            inner.armed = false;
+            inner.woken_since = None;
             std::mem::take(&mut inner.go_again) && !inner.queue.is_empty() && reason == EndReason::Done
         };
         if again {
@@ -766,6 +977,12 @@ impl Asker for Screens {
             Ok(Reply::Text(text)) => Some(text),
             _ => None,
         }
+    }
+}
+
+impl Waker for Screens {
+    fn arm(&self, request: WakeRequest) -> Result<(u64, u64), String> {
+        Ok(self.0.arm(request))
     }
 }
 

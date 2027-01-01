@@ -295,6 +295,9 @@ An error is a short code, sometimes followed by `: detail`.
 | `provider_key` | `name`, `key` | Replaces the key of a provider; its models and the roles stay. The key is tried first: error `key_refused` if the provider refuses it, and the earlier one is kept. Maybe `warning` when it could not be tried (provider not reached). Errors `unknown_provider`, `empty_key` |
 | `provider_remove` | `name` | |
 | `site_set` | `bind`?, `port`?, `public_url`? | `enabled`, `listening`, `bind`, `port`, `public_url`, `local_only`; local clients only. Without a field, the state of the follow-up site; with one, moves it or records its public address (`""` forgets it) |
+| `notifications` | `after`?, `follow`? | `notifications`: what happened in the sessions, oldest first, after number `after` (all those kept, the last 500, when absent). `follow: true` also sends the next ones to this client as they come, `follow: false` stops that. See Notifications |
+| `watch_list` | | `watches`: the watches of every session, soonest first (each a watch, with the `session` and its `title`), and `now`, the host's time in milliseconds. See Watches |
+| `watch_cancel` | `session`, `watch` | `cancelled`: false when the session has no watch of that number |
 | `remote_status` | | `open`, `port`, `bind`, `addresses` (what a device can be given: the recorded public address first, then the ones the port listens on), `local_only` (true when only the host itself can reach the port), `max_devices`, `fingerprint`, `pairing`, `devices` |
 | `remote_open` | `bind`?, `port`?, `address`? | `open`, `port`, `bind`, `addresses`, `local_only`; local clients only. The three fields move the port or record the public address (`""` forgets it) and are kept |
 | `remote_close` | | local clients only |
@@ -303,7 +306,8 @@ An error is a short code, sometimes followed by `: detail`.
 | `shutdown` | | local clients only |
 
 A session description: `id`, `title`, `cwd`, `mode`, `working`, `asking` (a
-question waits for the user), `queued`, `last_seq`, `updated`.
+question waits for the user), `queued`, `watching` (how many watches it has
+armed), `last_seq`, `updated`.
 
 `send` with `go: true` starts the work at once; with `go: false` it only
 queues the message; without `go` the host's `[console] send` setting decides.
@@ -426,14 +430,17 @@ rebuilds the whole display, which is how several screens show the same thing.
 | `turn_started` | `messages`, `model`, `mode` | Work starts on these queued message ids |
 | `assistant_text` | `text` | Text for the user, complete |
 | `tool_call` | `call_id`, `name`, `summary`, `role`? | A model uses a tool; `role` names the member of the team (`developer`, `reviewer`, `integrator`, `reporter`), absent for the lead or the single model |
-| `tool_result` | `call_id`, `ok`, `summary` | |
+| `tool_result` | `call_id`, `ok`, `summary`, `tests`? | `tests`: the count of tests the command printed, when it printed one. See Progress of a command |
 | `delegated` | `tasks`, `checks`?, `criteria`? | The lead hands the work out. Each task: `title`, `brief` (what the developer is asked, word for word), `files`?, `model`, `effort`?, `skills`? |
 | `changes` | `stat` | The files a delegation changed, as `git diff --stat` lists them |
 | `stage` | `role`, `title`, `model`, `effort`? | A member of the team starts: `developer`, `reviewer`, `integrator`, `reporter` |
 | `report` | `text`, `model`, `exchanges` | The report a reporter wrote, complete, in Markdown: see Reports |
 | `agent_text` | `role`, `text` | Text of a team member other than the lead: detail |
 | `review` | `approved`, `remarks` | The verdict of the reviewer, or of the integrator on the screenshots |
-| `check` | `command`, `ok`, `summary` | A project command run to check the work |
+| `check` | `command`, `ok`, `summary`, `tests`? | A project command run to check the work; `tests` as for `tool_result` |
+| `watching` | `watch` | The session armed a watch: it will take its work up again by itself. See Watches |
+| `woke` | `number`, `reason`, `output`? | A watch woke the session: a turn starts without a message of the user (`turn_started` follows, with no `messages`). `output`: the first line of what the command printed |
+| `unwatched` | `number` | A watch was given up with `watch_cancel` |
 | `spent` | `role`, `model`, `usage`, `cost_usd`? | one request to a model came back; add them up since `turn_started` for the cost so far, by role if wanted. `turn_ended` then gives the account that counts |
 | `turn_ended` | `reason`, `usage`, `cost_usd`?, `by_role`? | `reason`: `done`, `stopped`, `error`, `step_limit` |
 | `mode_changed` | `mode` | |
@@ -478,6 +485,81 @@ with the same events, so a client that follows turns already follows it:
 A report is not part of the conversation: no model of the session ever reads
 it, and reports are left out of later reports. A turn with an empty
 `messages` list is a report, not an exchange.
+
+### Progress of a command
+
+While a command runs, Serge Code reads its output and looks for the counts
+the common test runners print (cargo, PHPUnit, pytest, Playwright, Jest,
+Vitest, Go, TAP, and the `[5/300]` of build tools). When it finds one, it
+tells the clients attached to the session, a few times a second at most:
+
+```json
+{"type":"progress","session":"46dae286","command":"vendor/bin/phpunit","tests":{"done":63,"total":300,"failed":1},"seconds":42}
+```
+
+`tests` is `done`, `total` (absent when the runner does not announce it),
+`failed`, and `failures`, the names of the failed tests as far as the output
+gives them (50 at most; `failed` itself is never cut). `seconds` is the time
+since the command started. Like deltas, progress messages are not part of the
+journal and are never replayed: a client shows the last one until the next
+`tool_result`, `check` or `turn_ended` of the session, which carries the final
+count in its own `tests` field. A command that counts nothing sends nothing.
+
+### Watches
+
+A model that depends on something not ready yet (a version to be published,
+an image being built) arms a watch with its `watch` tool and ends its turn.
+The service then wakes the session by itself, with no client connected and
+across its own restarts:
+
+- a watch with a `command` runs that command every `every` seconds, without
+  calling any model, and wakes the session the first time it exits with
+  code 0;
+- a watch without a command wakes the session after `every` seconds; the
+  model looks for itself and arms another watch if it is still too early.
+
+A watch is `number` (per session, from 1), `reason` (what is awaited and what
+is to be done then, in the model's words), `command`?, `every` (seconds, as
+asked), `since` (when the wait began: a watch armed by the turn another watch
+started keeps the beginning of the first), `due` (the next look), `looks`,
+`last`? (what the last look showed, one line); times are Unix milliseconds.
+
+A long wait is looked at less often: whatever was asked, at most every two
+minutes after half an hour, every five minutes after an hour, every quarter
+of an hour after six hours, every hour after a day, twice a day after a week.
+`[watch] slow_down = false` in the host's configuration turns that off. There
+is no limit to how long a watch may last; `watch_cancel` ends one.
+
+A watch that is due while the session works waits for the end of the turn.
+The turn it starts is an ordinary one: it can be stopped, it costs what its
+requests cost, and its end is told like any other.
+
+### Notifications
+
+The service keeps what happened in every session, for whoever was not
+looking: a client that follows another session, or none. A notification is
+`number` (from 1, in order, for the whole service), `time`, `session`,
+`title` (of the session), `what` and `text` (the answer, the error or the
+question, 300 characters at most):
+
+| `what` | When |
+| --- | --- |
+| `done` | A turn ended and its answer is there. Not told for a turn that ends on a watch: the session only waits |
+| `failed` | A turn ended on an error, or on its limit of steps |
+| `asking` | A question waits for the user |
+
+A turn the user stopped tells nothing. After `notifications` with
+`follow: true`, each new one comes as:
+
+```json
+{"type":"notification","number":12,"time":1798640000000,"session":"46dae286","title":"Update PHP","what":"done","text":"PHP 8.5.2 is in the image and the 312 tests pass."}
+```
+
+A client keeps the highest `number` it has shown and, after a reconnection,
+asks again with `after` set to it: nothing is lost and nothing comes twice.
+Whether a notification deserves the user's attention is the client's choice
+(one about the session on the screen usually does not). New values of `what`
+may be added: show an unknown one as plain news.
 
 ### Text being written
 

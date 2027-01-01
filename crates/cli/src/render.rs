@@ -59,6 +59,33 @@ pub struct Renderer {
     waiting: Vec<Asked>,
     /// Address of the follow-up site, as this screen must show it.
     pub site: Option<String>,
+    /// How far the command that runs right now is, by the tests it counts.
+    pub progress: Option<String>,
+}
+
+/// "12 s", "1 min 12", "2 h 05".
+pub fn lasted(seconds: u64) -> String {
+    match seconds {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 => format!("{} min {:02}", s / 60, s % 60),
+        s => format!("{} h {:02}", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// "42 / 300 · 1 échec": the count of tests a command printed.
+pub fn tests_line(lang: Lang, tests: &serge_code_core::protocol::Tally) -> String {
+    let mut line = match tests.total {
+        Some(total) => format!("{} / {total}", tests.done),
+        None => format!("{} tests", tests.done),
+    };
+    if tests.failed > 0 {
+        line.push_str(&match (lang, tests.failed) {
+            (Lang::Fr, 1) => " · 1 échec".to_string(),
+            (Lang::Fr, n) => format!(" · {n} échecs"),
+            (Lang::En, n) => format!(" · {n} failed"),
+        });
+    }
+    line
 }
 
 impl Renderer {
@@ -87,6 +114,7 @@ impl Renderer {
             question: None,
             waiting: Vec::new(),
             site: None,
+            progress: None,
         }
     }
 
@@ -138,6 +166,17 @@ impl Renderer {
         if !self.partial.is_empty() {
             out.push(std::mem::take(&mut self.partial));
         }
+    }
+
+    /// The count of tests of a command that ended, and the ones that failed.
+    fn tests(&self, tests: &serge_code_core::protocol::Tally, indent: &str) -> Vec<String> {
+        let mut lines = vec![self.dim(&format!("{indent}{}", tests_line(self.lang, tests)))];
+        lines.extend(tests.failures.iter().map(|name| self.dim(&format!("{indent}  ✗ {name}"))));
+        let unnamed = tests.failed.saturating_sub(tests.failures.len() as u64);
+        if unnamed > 0 && !tests.failures.is_empty() {
+            lines.push(self.dim(&format!("{indent}  … +{unnamed}")));
+        }
+        lines
     }
 
     /// What the running turn cost so far, one line per role; empty between turns.
@@ -204,9 +243,18 @@ impl Renderer {
                 }
                 return out;
             }
+            ServerMessage::Progress { command, tests, seconds, .. } => {
+                self.progress = Some(format!("$ {command} · {} · {}", tests_line(self.lang, tests), lasted(*seconds)));
+                return out;
+            }
+            // Told by the console, whatever session is on the screen.
+            ServerMessage::Notification { .. } => return out,
             ServerMessage::Event { event, .. } => event,
         };
         self.last_seq = self.last_seq.max(event.seq);
+        if matches!(event.kind, EventKind::ToolResult { .. } | EventKind::Check { .. } | EventKind::TurnEnded { .. }) {
+            self.progress = None;
+        }
         let replay = event.seq <= self.replay_until;
         match &event.kind {
             EventKind::SessionCreated { .. } | EventKind::TitleChanged { .. } => {}
@@ -302,11 +350,33 @@ impl Renderer {
                 self.flush(&mut out);
                 out.push(self.dim(&format!("  · {summary}")));
             }
-            EventKind::ToolResult { ok, summary, .. } => {
+            EventKind::ToolResult { ok, summary, tests, .. } => {
                 if !ok {
                     out.push(self.dim(&format!("    ✗ {summary}")));
                 }
+                if let Some(tests) = tests {
+                    out.extend(self.tests(tests, "    "));
+                }
             }
+            EventKind::Watching { watch } => {
+                self.flush(&mut out);
+                let every = lasted(watch.every);
+                let how = match (&watch.command, self.lang) {
+                    (Some(command), Lang::Fr) => format!("$ {command} · toutes les {every}"),
+                    (Some(command), Lang::En) => format!("$ {command} · every {every}"),
+                    (None, Lang::Fr) => format!("réveil dans {every}"),
+                    (None, Lang::En) => format!("wakes in {every}"),
+                };
+                out.push(self.dim(&format!("  ◷ watch {} · {how} · {}", watch.number, watch.reason)));
+            }
+            EventKind::Woke { number, reason, output } => {
+                self.flush(&mut out);
+                out.push(self.dim(&format!("◷ watch {number} · {} · {reason}", if self.lang == Lang::Fr { "réveil" } else { "woke" })));
+                if let Some(output) = output.as_ref().filter(|o| !o.trim().is_empty()) {
+                    out.push(self.dim(&format!("    {output}")));
+                }
+            }
+            EventKind::Unwatched { number } => out.push(self.dim(&format!("  ◷ watch {number} · {}", if self.lang == Lang::Fr { "abandonnée" } else { "given up" }))),
             EventKind::Stage { role, title, model, effort } => {
                 self.flush(&mut out);
                 let mut line = format!("◆ {} · {model}", self.role(role));
@@ -362,9 +432,12 @@ impl Renderer {
                     }
                 }
             }
-            EventKind::Check { command, ok, summary } => {
+            EventKind::Check { command, ok, summary, tests } => {
                 let line = if *ok { format!("  ✓ $ {command}") } else { format!("  ✗ $ {command} — {summary}") };
                 out.push(self.dim(&line));
+                if let Some(tests) = tests {
+                    out.extend(self.tests(tests, "    "));
+                }
             }
             EventKind::TurnEnded { reason, usage, cost_usd, by_role } => {
                 // Whatever the journal says, a turn that ended waits for nothing.
@@ -502,7 +575,7 @@ mod tests {
         let stage = EventKind::Stage { role: "developer".into(), title: "1/2 Corriger le total".into(), model: "mistral/mistral-5-flash".into(), effort: Some("high".into()) };
         assert_eq!(r.handle(&event(1, stage)), ["◆ développeur · mistral/mistral-5-flash (high) · 1/2 Corriger le total"]);
         assert_eq!(r.handle(&event(2, EventKind::AgentText { role: "developer".into(), text: "\nChanged a.py.\nRan tests.".into() })), ["    Changed a.py."]);
-        assert_eq!(r.handle(&event(3, EventKind::Check { command: "make test".into(), ok: false, summary: "exit 2".into() })), ["  ✗ $ make test — exit 2"]);
+        assert_eq!(r.handle(&event(3, EventKind::Check { command: "make test".into(), ok: false, summary: "exit 2".into(), tests: None })), ["  ✗ $ make test — exit 2"]);
         let review = r.handle(&event(4, EventKind::Review { approved: false, remarks: vec!["a.py: off by one".into()] }));
         assert_eq!(review, ["  ✗ relecture : à reprendre", "    - a.py: off by one"]);
         assert_eq!(r.handle(&event(5, EventKind::Review { approved: true, remarks: vec![] })), ["  ✓ relecture : accord"]);
@@ -550,8 +623,8 @@ mod tests {
     fn a_failed_tool_shows_but_a_successful_one_stays_quiet() {
         let mut r = Renderer::new(Lang::En, false);
         assert_eq!(r.handle(&event(1, EventKind::ToolCall { call_id: "c".into(), name: "grep".into(), summary: "grep x".into(), role: None })), ["  · grep x"]);
-        assert!(r.handle(&event(2, EventKind::ToolResult { call_id: "c".into(), ok: true, summary: "3 matches".into() })).is_empty());
-        assert_eq!(r.handle(&event(3, EventKind::ToolResult { call_id: "c".into(), ok: false, summary: "exit 1".into() })), ["    ✗ exit 1"]);
+        assert!(r.handle(&event(2, EventKind::ToolResult { call_id: "c".into(), ok: true, summary: "3 matches".into(), tests: None })).is_empty());
+        assert_eq!(r.handle(&event(3, EventKind::ToolResult { call_id: "c".into(), ok: false, summary: "exit 1".into(), tests: None })), ["    ✗ exit 1"]);
     }
 
     #[test]
@@ -569,5 +642,17 @@ mod tests {
         // Replayed from the journal, without the text having streamed: printed whole.
         let mut again = Renderer::new(Lang::En, false);
         assert_eq!(again.handle(&event(1, EventKind::Report { text: "# Report\nAll good.".into(), model: "m".into(), exchanges: 1 }))[..2], ["# Report", "All good."]);
+    }
+
+    #[test]
+    fn the_tests_of_a_command_show_while_it_runs_and_at_its_end() {
+        use serge_code_core::protocol::Tally;
+        let mut r = Renderer::new(Lang::En, false);
+        r.handle(&ServerMessage::Progress { session: "s".into(), command: "cargo test".into(), tests: Tally { done: 42, total: Some(300), failed: 1, failures: vec![] }, seconds: 72 });
+        assert_eq!(r.progress.as_deref(), Some("$ cargo test · 42 / 300 · 1 failed · 1 min 12"));
+        let tests = Some(Tally { done: 300, total: Some(300), failed: 1, failures: vec!["a::b".into()] });
+        let lines = r.handle(&event(1, EventKind::Check { command: "cargo test".into(), ok: false, summary: "exit 101".into(), tests }));
+        assert_eq!(lines, ["  ✗ $ cargo test — exit 101", "    300 / 300 · 1 failed", "      ✗ a::b"]);
+        assert!(r.progress.is_none());
     }
 }

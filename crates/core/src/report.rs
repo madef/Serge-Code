@@ -224,7 +224,7 @@ fn tell(number: usize, of: usize, exchange: &Exchange, all: &[Event], legacy: &m
                     *calls.by_tool.entry(name.clone()).or_default() += 1;
                 }
             }
-            EventKind::ToolResult { call_id, ok, summary } => {
+            EventKind::ToolResult { call_id, ok, summary, .. } => {
                 if detail.each_call {
                     out.push_str(&format!("      → {}{summary}\n", if *ok { "" } else { "FAILED: " }));
                 } else if !ok {
@@ -260,7 +260,16 @@ fn tell(number: usize, of: usize, exchange: &Exchange, all: &[Event], legacy: &m
                     out.push_str(&format!("    - {}\n", shorten(remark, detail.cap)));
                 }
             }
-            EventKind::Check { command, ok, summary } => out.push_str(&format!("{at}check $ {command} → {}\n", if *ok { "passed".to_string() } else { format!("FAILED: {summary}") })),
+            EventKind::Watching { watch } => out.push_str(&format!(
+                "{at}watch {} set, a look every {} s{}: {}\n",
+                watch.number,
+                watch.every,
+                watch.command.as_ref().map(|c| format!(" with $ {c}")).unwrap_or_default(),
+                watch.reason
+            )),
+            EventKind::Woke { number, reason, .. } => out.push_str(&format!("{at}watch {number} woke the session: {reason}\n")),
+            EventKind::Unwatched { number } => out.push_str(&format!("{at}watch {number} was given up\n")),
+            EventKind::Check { command, ok, summary, .. } => out.push_str(&format!("{at}check $ {command} → {}\n", if *ok { "passed".to_string() } else { format!("FAILED: {summary}") })),
             EventKind::Changes { stat } => out.push_str(&format!("{at}files changed by this delegation:\n{}\n", indent(stat))),
             EventKind::Captures { pages, version, .. } => out.push_str(&format!("{at}Serge Code photographed the pages: version {version} of the session, {pages} screenshot(s)\n")),
             EventKind::Compacted { tokens } => out.push_str(&format!("{at}the conversation was too long ({tokens} tokens) and was replaced by its summary\n")),
@@ -354,7 +363,7 @@ mod tests {
             EventKind::Queued { id: 1, text: "Redo the home page, more elegant".into(), attachments: vec![] },
             EventKind::TurnStarted { messages: vec![1], model: "a/big".into(), mode: Mode::Auto },
             EventKind::ToolCall { call_id: "c1".into(), name: "read_file".into(), summary: "read index.html".into(), role: None },
-            EventKind::ToolResult { call_id: "c1".into(), ok: true, summary: "40 lines".into() },
+            EventKind::ToolResult { call_id: "c1".into(), ok: true, summary: "40 lines".into(), tests: None },
             EventKind::Delegated {
                 tasks: vec![Brief { title: "Restyle".into(), brief: "Change the colours of index.html only.".into(), files: vec!["index.html".into()], model: "a/small".into(), effort: Some("high".into()), skills: vec![] }],
                 checks: vec!["test -f index.html".into()],
@@ -362,9 +371,9 @@ mod tests {
             },
             EventKind::Stage { role: "developer".into(), title: "Restyle".into(), model: "a/small".into(), effort: Some("high".into()) },
             EventKind::ToolCall { call_id: "c2".into(), name: "edit_file".into(), summary: "edit index.html".into(), role: Some("developer".into()) },
-            EventKind::ToolResult { call_id: "c2".into(), ok: false, summary: "old_string not found".into() },
+            EventKind::ToolResult { call_id: "c2".into(), ok: false, summary: "old_string not found".into(), tests: None },
             EventKind::AgentText { role: "developer".into(), text: "Colours changed.".into() },
-            EventKind::Check { command: "test -f index.html".into(), ok: true, summary: String::new() },
+            EventKind::Check { command: "test -f index.html".into(), ok: true, summary: String::new(), tests: None },
             EventKind::Stage { role: "reviewer".into(), title: String::new(), model: "a/small".into(), effort: None },
             EventKind::Review { approved: false, remarks: vec!["index.html: the title is cut".into()] },
             EventKind::Changes { stat: " index.html | 4 ++--\n".into() },
@@ -434,7 +443,7 @@ mod tests {
         let mut kinds = vec![EventKind::Queued { id: 1, text: "go".into(), attachments: vec![] }, EventKind::TurnStarted { messages: vec![1], model: "a/big".into(), mode: Mode::Auto }];
         for index in 0..300 {
             kinds.push(EventKind::ToolCall { call_id: format!("c{index}"), name: "read_file".into(), summary: format!("read file-number-{index}.txt"), role: None });
-            kinds.push(EventKind::ToolResult { call_id: format!("c{index}"), ok: index != 7, summary: "12 lines".into() });
+            kinds.push(EventKind::ToolResult { call_id: format!("c{index}"), ok: index != 7, summary: "12 lines".into(), tests: None });
         }
         kinds.push(EventKind::AssistantText { text: "word ".repeat(4000) });
         kinds.push(ended(0.1));

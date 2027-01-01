@@ -86,7 +86,8 @@ impl Service {
     pub fn new(paths: Paths, config: Config, providers: Providers) -> Result<Arc<Self>> {
         crate::secrets::learn(&paths, &config);
         std::fs::create_dir_all(paths.sessions_dir())?;
-        let shared = Arc::new(Shared { paths, config: RwLock::new(config), providers: RwLock::new(providers) });
+        let news = crate::news::News::load(paths.data_dir.join("notifications.jsonl"));
+        let shared = Arc::new(Shared { paths, config: RwLock::new(config), providers: RwLock::new(providers), news });
         let mut sessions = BTreeMap::new();
         for entry in std::fs::read_dir(shared.paths.sessions_dir())?.flatten() {
             if !entry.path().is_dir() {
@@ -122,8 +123,17 @@ impl Service {
                 tracing::error!("remote access could not be opened: {error:#}");
             }
         }
+        // The watches of the sessions: each is looked at when its time comes,
+        // whether a screen is connected or not.
+        let mut second = tokio::time::interval(std::time::Duration::from_secs(1));
+        second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = second.tick() => {
+                    for session in self.sessions() {
+                        session.tick();
+                    }
+                }
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
                         // Only the account that runs the service talks to it.
@@ -541,6 +551,50 @@ impl Service {
                 Ok(json!({"projects": crate::remote::projects(&roots)}))
             }
             RequestBody::SiteSet { bind, port, public_url } => crate::site::set(self, bind, port, public_url).await,
+            RequestBody::Notifications { after, follow } => {
+                let (kept, mut live) = self.shared.news.follow(after.unwrap_or(0));
+                const FOLLOW: &str = "\u{0}notifications";
+                match follow {
+                    Some(true) => {
+                        let out = out.clone();
+                        let task = tokio::spawn(async move {
+                            loop {
+                                match live.recv().await {
+                                    Ok(notification) => push(&out, &ServerMessage::Notification { notification }),
+                                    // Far behind: the screen asks again for what it missed.
+                                    Err(RecvError::Lagged(_)) => {}
+                                    Err(RecvError::Closed) => break,
+                                }
+                            }
+                        });
+                        if let Some(old) = follows.insert(FOLLOW.into(), task) {
+                            old.abort();
+                        }
+                    }
+                    Some(false) => {
+                        if let Some(old) = follows.remove(FOLLOW) {
+                            old.abort();
+                        }
+                    }
+                    None => {}
+                }
+                Ok(json!({"notifications": kept}))
+            }
+            RequestBody::WatchList => {
+                let mut watches: Vec<Value> = Vec::new();
+                for session in self.sessions() {
+                    let info = session.info();
+                    for watch in session.watches() {
+                        let mut entry = serde_json::to_value(&watch)?;
+                        entry["session"] = json!(info.id);
+                        entry["title"] = json!(info.title);
+                        watches.push(entry);
+                    }
+                }
+                watches.sort_by_key(|w| w["due"].as_u64());
+                Ok(json!({"watches": watches, "now": crate::journal::now_ms()}))
+            }
+            RequestBody::WatchCancel { session, watch } => Ok(json!({"cancelled": self.session(&session)?.unwatch(watch)})),
             RequestBody::RemoteStatus => crate::remote::host::status(self),
             RequestBody::RemoteOpen { bind, port, address } => crate::remote::host::open(self, true, crate::remote::host::Listen { bind, port, address }).await,
             RequestBody::RemoteClose => crate::remote::host::close(self),

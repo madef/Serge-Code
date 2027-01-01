@@ -2,6 +2,7 @@
 //! document per line. Remote screens will carry the same messages inside an
 //! encrypted channel.
 
+pub use crate::progress::Tally;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -141,6 +142,19 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         public_url: Option<String>,
     },
+    /// What happened in the sessions while nobody looked: the notifications
+    /// after number `after` (all those kept when absent). `follow`: true sends
+    /// the next ones to this screen as they come, false stops that.
+    Notifications {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow: Option<bool>,
+    },
+    /// The watches of every session: what each waits for, and its next look.
+    WatchList,
+    /// Gives up a watch of a session.
+    WatchCancel { session: String, watch: u64 },
     RemoteStatus,
     /// Opens the remote port. Local screens only, like the three below.
     /// `bind` and `port` move it; `address` records the address devices are
@@ -203,6 +217,62 @@ pub enum ServerMessage {
     },
     /// Text being written by a model. Not journaled: the full text follows as an event.
     Delta { session: String, text: String },
+    /// How far a running command is, by the count of tests it prints. Not
+    /// journaled: the result of the command follows as an event.
+    Progress {
+        session: String,
+        command: String,
+        tests: Tally,
+        /// Seconds since the command started.
+        seconds: u64,
+    },
+    /// Something happened in a session, whether this screen follows it or not.
+    /// Sent to the screens that asked for it with `notifications`.
+    Notification {
+        #[serde(flatten)]
+        notification: Notification,
+    },
+}
+
+/// What a session has to tell somebody who was not looking.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Notification {
+    /// Numbered from 1, in order, for the whole service.
+    pub number: u64,
+    /// Unix time in milliseconds.
+    pub time: u64,
+    pub session: String,
+    /// The title of the session when it happened.
+    pub title: String,
+    /// "done": a turn ended and the answer is there. "failed": it ended on
+    /// an error or on its limit of steps. "asking": a question waits for the user.
+    pub what: String,
+    /// The answer, the error or the question, cut short.
+    pub text: String,
+}
+
+/// A wake-up a session armed for itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Watch {
+    pub number: u64,
+    /// What is awaited and what is to be done then, in the model's words.
+    pub reason: String,
+    /// The command that tells when it is time; none for a plain delay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Seconds between two looks, as the model asked.
+    pub every: u64,
+    /// When the wait began, Unix time in milliseconds: a wait taken up again
+    /// after a wake-up keeps its beginning.
+    pub since: u64,
+    /// The next look, Unix time in milliseconds.
+    pub due: u64,
+    /// Looks made so far.
+    #[serde(default)]
+    pub looks: u64,
+    /// What the last look showed, in one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -268,7 +338,14 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
     },
-    ToolResult { call_id: String, ok: bool, summary: String },
+    ToolResult {
+        call_id: String,
+        ok: bool,
+        summary: String,
+        /// The count of tests the command printed, when it printed one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tests: Option<Tally>,
+    },
     /// A member of the team starts working: "lead", "developer", "reviewer".
     Stage {
         role: String,
@@ -295,7 +372,26 @@ pub enum EventKind {
     AgentText { role: String, text: String },
     Review { approved: bool, remarks: Vec<String> },
     /// A command of the project run to check the work.
-    Check { command: String, ok: bool, summary: String },
+    Check {
+        command: String,
+        ok: bool,
+        summary: String,
+        /// The count of tests the command printed, when it printed one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tests: Option<Tally>,
+    },
+    /// The session armed a wake-up: it will take its work up again by itself.
+    Watching { watch: Watch },
+    /// A watch is over without having woken the session: the user gave it up.
+    Unwatched { number: u64 },
+    /// A watch woke the session: a turn starts without a message of the user.
+    /// `output`: what the command that told so printed.
+    Woke {
+        number: u64,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
     /// What one request to a model cost, told as the turn runs. The sum since
     /// `turn_started` is the cost so far; `turn_ended` gives the final account.
     Spent {
@@ -408,6 +504,9 @@ pub struct SessionInfo {
     #[serde(default)]
     pub asking: bool,
     pub queued: usize,
+    /// Watches armed: the session will take its work up again by itself.
+    #[serde(default)]
+    pub watching: usize,
     pub last_seq: u64,
     pub updated: u64,
 }

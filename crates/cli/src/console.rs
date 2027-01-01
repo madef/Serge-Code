@@ -1185,6 +1185,18 @@ impl Console {
                     }
                 }
             },
+            "test" => match self.session.clone() {
+                Some(session) => {
+                    let reply = self.client.request(RequestBody::Test { session }).await?;
+                    if reply["asked"].as_bool() == Some(true) {
+                        let line = self.both("Ce projet ne dit pas encore comment il se teste : un modèle cherche ses commandes et les note dans .serge-code/project.toml.", "This project does not say yet how it is tested: a model looks for its commands and writes them in .serge-code/project.toml.").to_string();
+                        self.out.line(&line);
+                    }
+                    self.expecting = true;
+                }
+                // No session yet: the message opens one, and the service takes it for the command.
+                None => self.message("/test".to_string()).await?,
+            },
             "cost" | "usage" => {
                 let line = self.renderer.cost_line();
                 self.out.line(&line);

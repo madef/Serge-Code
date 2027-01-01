@@ -61,6 +61,10 @@ pub enum RequestBody {
     Worktree { session: String },
     /// Takes screenshots of the project's pages now, for the follow-up site.
     Capture { session: String },
+    /// Runs the tests of the project, as its `.serge-code/project.toml`
+    /// lists them, without any model. When it lists none, a model is asked
+    /// to find them, write them there and run them.
+    Test { session: String },
     /// Starts a reporter: a model that reads the record of the last
     /// exchanges of the session and tells who did what, and what it cost.
     /// `exchanges`: how many of the last ones (1 when absent, 0 for all);

@@ -401,6 +401,10 @@ impl Service {
                     bail!("empty_message");
                 }
                 let session = self.session(&session)?;
+                // `/test` typed as a message, from a screen that has no such command of its own.
+                if text.trim() == "/test" && attachments.is_empty() {
+                    return session.test();
+                }
                 let go = go.unwrap_or_else(|| self.shared.config.read().unwrap().console.send == SendMode::Direct);
                 let id = session.send(text, attachments, go)?;
                 Ok(json!({"id": id, "started": go}))
@@ -409,6 +413,7 @@ impl Service {
             RequestBody::Diff { session } => self.session(&session)?.diff(),
             RequestBody::Attachment { session, message, index, max_side } => self.session(&session)?.attachment(message, index, max_side),
             RequestBody::Worktree { session } => Ok(json!({"cwd": self.session(&session)?.worktree()?})),
+            RequestBody::Test { session } => self.session(&session)?.test(),
             RequestBody::Capture { session } => {
                 let session = self.session(&session)?;
                 session.capture().await

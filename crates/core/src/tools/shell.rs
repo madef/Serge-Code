@@ -82,6 +82,67 @@ pub fn launcher(ctx: &ToolContext) -> tokio::process::Command {
     launcher
 }
 
+/// Read by bash before the command: `tail`, `head` and `grep` used as the
+/// filter of a pipe also write what they receive where Serge Code reads
+/// it, so that the count of tests shows as it comes even when the command
+/// only keeps its last lines. Nothing else changes: same output, same exit
+/// code, and the scripts the command starts do not see any of this.
+const TAP: &str = r#"unset BASH_ENV
+if [ -n "$SERGE_CODE_TAP" ]; then
+  __serge_code_tap() {
+    local filter=$1
+    shift
+    if [ -p /dev/stdin ]; then
+      tee -a "$SERGE_CODE_TAP" 2>/dev/null | command "$filter" "$@"
+      return "${PIPESTATUS[1]}"
+    fi
+    command "$filter" "$@"
+  }
+  tail() { __serge_code_tap tail "$@"; }
+  head() { __serge_code_tap head "$@"; }
+  grep() { __serge_code_tap grep "$@"; }
+  egrep() { __serge_code_tap egrep "$@"; }
+fi
+"#;
+
+/// Where the file above is kept, written once.
+fn tap_script() -> Option<std::path::PathBuf> {
+    static SCRIPT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    SCRIPT
+        .get_or_init(|| {
+            let file = dirs::cache_dir()?.join("serge-code").join("tap.sh");
+            std::fs::create_dir_all(file.parent()?).ok()?;
+            std::fs::write(&file, TAP).ok()?;
+            Some(file)
+        })
+        .clone()
+}
+
+/// Follows the file a command's filters copy their input to.
+async fn follow(tap: std::path::PathBuf, counting: Arc<Mutex<Counting>>, over: CancellationToken) {
+    let mut read = 0u64;
+    loop {
+        let ended = over.is_cancelled();
+        if let Ok(mut file) = tokio::fs::File::open(&tap).await {
+            use tokio::io::AsyncSeekExt;
+            if file.seek(std::io::SeekFrom::Start(read)).await.is_ok() {
+                let mut fresh = Vec::new();
+                if file.read_to_end(&mut fresh).await.is_ok() && !fresh.is_empty() {
+                    read += fresh.len() as u64;
+                    counting.lock().unwrap().feed(crate::progress::Reader::CAUGHT, &fresh);
+                }
+            }
+        }
+        if ended {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            _ = over.cancelled() => {}
+        }
+    }
+}
+
 pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationToken) -> ToolOutput {
     let Some(command) = text_arg(args, &["command", "cmd"]) else {
         return ToolOutput::error("missing \"command\"");
@@ -89,6 +150,14 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
     // A day at most: beyond, a number is a mistake, and the wait could not be computed.
     let timeout = Duration::from_secs(args["timeout_seconds"].as_u64().filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT).min(86_400));
     let mut launcher = launcher(ctx);
+    // A file in memory the command's filters copy their input to; only when
+    // somebody follows the count, and where a confined command may write.
+    static TAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tap = ctx.tell.as_ref().and(tap_script()).map(|script| {
+        let tap = std::path::PathBuf::from(format!("/dev/shm/serge-code-tap-{}-{}", std::process::id(), TAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        launcher.env("BASH_ENV", script).env("SERGE_CODE_TAP", &tap);
+        tap
+    });
     let mut child = match launcher
         .arg("-c")
         .arg(command)
@@ -110,6 +179,8 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
         tokio::spawn(drain(child.stdout.take().expect("stdout"), output.clone(), counting.clone(), 0)),
         tokio::spawn(drain(child.stderr.take().expect("stderr"), output.clone(), counting.clone(), 1)),
     ];
+    let over = CancellationToken::new();
+    let following = tap.clone().map(|tap| tokio::spawn(follow(tap, counting.clone(), over.clone())));
     enum End {
         Exit(Option<i32>),
         Timeout,
@@ -129,6 +200,14 @@ pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationT
         if tokio::time::timeout(Duration::from_secs(2), &mut reader).await.is_err() {
             reader.abort();
         }
+    }
+    // What the filters caught is read to its end before the count is closed.
+    over.cancel();
+    if let Some(following) = following {
+        let _ = tokio::time::timeout(Duration::from_secs(2), following).await;
+    }
+    if let Some(tap) = &tap {
+        let _ = std::fs::remove_file(tap);
     }
     let text = String::from_utf8_lossy(&output.lock().unwrap()).to_string();
     let text = clip(text.trim_end());
@@ -179,6 +258,29 @@ mod tests {
         let failed = run_command(&ctx, &json!({"command": "echo no; exit 3"}), &CancellationToken::new()).await;
         assert!(!failed.ok);
         assert!(failed.content.starts_with("exit code 3"));
+    }
+
+    #[tokio::test]
+    async fn the_count_of_tests_shows_as_it_comes_through_a_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_context(dir.path());
+        type Seen = Vec<(u64, Option<u64>)>;
+        let told: Arc<Mutex<Seen>> = Arc::default();
+        let seen = told.clone();
+        ctx.tell = Some(crate::tools::Tell(Arc::new(move |_, tests, _| seen.lock().unwrap().push((tests.done, tests.total)))));
+        let command = "(echo 'running 3 tests'; echo 'test a ... ok'; sleep 0.7; echo 'test b ... ok'; echo 'test c ... FAILED'; exit 101) 2>&1 | tail -2";
+        let out = run_command(&ctx, &json!({"command": command}), &CancellationToken::new()).await;
+        // What the model reads is what tail kept, and the code is tail's, as without Serge Code.
+        assert!(out.ok && out.content.ends_with("test b ... ok\ntest c ... FAILED"), "{}", out.content);
+        assert!(!out.content.contains("test a"));
+        // Seen on the way, before the end; and the whole count at the end, nothing twice.
+        assert!(told.lock().unwrap().contains(&(1, Some(3))), "{:?}", told.lock().unwrap());
+        let tests = out.tests.unwrap();
+        assert_eq!((tests.done, tests.total, tests.failed), (3, Some(3), 1));
+        // A filter that reads a file, and a failing one, behave as ever.
+        std::fs::write(dir.path().join("f.txt"), "one\ntwo\n").unwrap();
+        let out = run_command(&ctx, &json!({"command": "tail -1 f.txt; echo x | grep -q y"}), &CancellationToken::new()).await;
+        assert!(!out.ok && out.content.contains("exit code 1") && out.content.contains("two"), "{}", out.content);
     }
 
     #[tokio::test]

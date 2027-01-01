@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.0 (2027-01-01)
+
+- `/test` runs the tests of the project without any model: the commands the
+  project lists under `[tests]` in `.serge-code/project.toml`, one after the
+  other, with the count of tests as it comes and a `check` for each. It costs
+  nothing; the model is told what they showed with the next message. A
+  project that lists none has a model find them and write them there.
+  Request `test`; a message that is exactly `/test` does the same.
+- The count of tests now shows as it comes even when a model pipes its test
+  command into `tail`, `head` or `grep`, which they do in spite of being told
+  not to: what those filters receive is read on the way. The output the
+  model gets and the exit code do not change.
+
 ## 0.13.1 (2027-01-01)
 
 - The models are told not to pipe a test or build command into `tail`,

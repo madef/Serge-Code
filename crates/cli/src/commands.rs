@@ -52,6 +52,7 @@ pub const COMMANDS: &[Command] = &[
             Sub { name: "auto", usage: "", about: ("travaille librement dans les dossiers autorisés", "works freely in the authorized folders") },
         ],
     },
+    Command { name: "test", usage: "", about: ("lance les tests du projet, sans modèle ; la première fois, un modèle les trouve et les note dans le projet", "runs the tests of the project, without a model; the first time, a model finds them and writes them in the project"), subs: &[] },
     Command { name: "cost", usage: "", about: ("coût de la session", "cost of the session") , subs: &[] },
     Command { name: "usage", usage: "", about: ("coût de la session (comme /cost)", "cost of the session (same as /cost)"), subs: &[] },
     Command { name: "notifications", usage: "", about: ("ce qui s'est passé dans les sessions : en choisir une l'ouvre", "what happened in the sessions: picking one opens it"), subs: &[] },

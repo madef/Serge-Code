@@ -282,6 +282,7 @@ An error is a short code, sometimes followed by `: detail`.
 | `authorize_folder` | `path` | `added`, `path` |
 | `diff` | `session` | `status` (short Git status), `diff` (against the last commit) |
 | `worktree` | `session` | `cwd`: the session now works in a Git worktree of its own |
+| `test` | `session` | Runs the tests of the project, the `commands` of the `[tests]` section of its `.serge-code/project.toml`, one after the other and without any model: `started`, `commands`. It is a turn like another (`turn_started`, a `check` event for each command, `progress` while one runs, a closing `assistant_text`, `turn_ended` at no cost) and can be stopped. What it showed is told to the model with the user's next message. When the project lists no command: `asked`, and a model is asked to find them, write them there and run them. A message whose text is exactly `/test` does the same, for a client without a command of its own |
 | `capture` | `session` | `path`, `pages`, `version`, `new`: the pages photographed now as the next version of the session; `new` is false when they look exactly as in the last version, and `version` is then that one |
 | `report` | `session`, `exchanges`?, `question`? | `started`, `exchanges` (how many the report covers), `model`. Starts a reporter on the last `exchanges` exchanges (1 when absent, 0 for all): see Reports. Errors: `busy` while the session works, `nothing_to_report` before its first finished exchange |
 | `provider_list` | | `providers` (`name`, `kind`, `base_url`, `has_key`, `models`), `kinds` |

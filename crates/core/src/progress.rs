@@ -55,8 +55,13 @@ pattern!(TAP, r"^(not ok|ok) (\d+)\b\s*-?\s*(.*)$");
 /// Reads the output of one command, as it comes.
 #[derive(Debug, Default)]
 pub struct Reader {
-    /// What each stream (output, errors) left unfinished: a line is read whole.
-    partial: [Vec<u8>; 2],
+    /// What each stream (output, errors, and what was caught before a filter)
+    /// left unfinished: a line is read whole.
+    partial: [Vec<u8>; 3],
+    /// How many times each line came, caught before a filter such as `tail`
+    /// and on the output: what the filter lets through comes on both, in
+    /// either order, and is counted once.
+    came: std::collections::HashMap<String, (u32, u32)>,
     seen: bool,
     done: u64,
     total: Option<u64>,
@@ -65,8 +70,11 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// Takes a piece of what the command wrote on `stream` (0 or 1). True
-    /// when the count changed.
+    /// The stream of what a command wrote before one of its filters.
+    pub const CAUGHT: usize = 2;
+
+    /// Takes a piece of what the command wrote on `stream` (0, 1, or
+    /// `CAUGHT`). True when the count changed.
     pub fn feed(&mut self, stream: usize, bytes: &[u8]) -> bool {
         let before = (self.seen, self.done, self.total, self.failed());
         let mut pending = std::mem::take(&mut self.partial[stream]);
@@ -75,7 +83,17 @@ impl Reader {
         // A runner that redraws its line ends it with a carriage return.
         while let Some(end) = pending[start..].iter().position(|b| *b == b'\n' || *b == b'\r') {
             let line = String::from_utf8_lossy(&pending[start..start + end]).to_string();
-            self.line(&line);
+            let (caught, printed) = self.came.entry(line.clone()).or_default();
+            let fresh = if stream == Self::CAUGHT {
+                *caught += 1;
+                *caught > *printed
+            } else {
+                *printed += 1;
+                *printed > *caught
+            };
+            if fresh {
+                self.line(&line);
+            }
             start += end + 1;
         }
         // A line that never ends is not kept for ever.
@@ -270,6 +288,20 @@ mod tests {
         assert!(reader.feed(0, b"sts\x1b[0m\ntest a ... ok\n"));
         assert!(reader.feed(1, b"[3/9] Compiling\r"));
         assert_eq!(reader.tally().unwrap().total, Some(9));
+    }
+
+    #[test]
+    fn what_a_filter_lets_through_is_not_counted_a_second_time() {
+        let mut reader = Reader::default();
+        // Caught before `| tail -3`: every line, as the tests run.
+        assert!(reader.feed(Reader::CAUGHT, b"running 4 tests\ntest a ... ok\ntest b ... ok\n"));
+        assert_eq!(reader.tally().unwrap().done, 2);
+        reader.feed(Reader::CAUGHT, b"test c ... FAILED\n");
+        // Then what tail printed; a line may even be printed before it is read as caught.
+        reader.feed(0, b"test b ... ok\ntest c ... FAILED\ntest d ... ok\n");
+        reader.feed(Reader::CAUGHT, b"test d ... ok\n");
+        let tally = reader.tally().unwrap();
+        assert_eq!((tally.done, tally.total, tally.failed), (4, Some(4), 1));
     }
 
     #[test]

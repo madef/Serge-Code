@@ -171,6 +171,11 @@ pub fn set_language(name: &'static str) {
     let _ = LANGUAGE.set(name);
 }
 
+/// The language of the user's interface, when the service was told.
+pub fn language() -> Option<&'static str> {
+    LANGUAGE.get().copied()
+}
+
 const INTEGRATOR: &str = "You are the integrator in a team of coding agents: the one who looks at the pages. \
 Developers changed a web page; screenshots of its pages are given to you as they are now, with the ones of the version before, at several window widths. \
 Look at every 'now' screenshot with view_image, and at the 'before' one when you need to compare. \

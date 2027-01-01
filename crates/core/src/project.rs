@@ -11,6 +11,16 @@ pub struct Project {
     pub site: SitePage,
     /// The models this project wants for its roles, over the general ones.
     pub roles: crate::config::RoleOverrides,
+    pub tests: Tests,
+}
+
+/// How the whole of the project is tested: what `/test` runs, without a model.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Tests {
+    /// Shell commands run from the project's folder, in order: formatter,
+    /// linter, unit tests, end-to-end tests.
+    pub commands: Vec<String>,
 }
 
 /// How to see the application: where it answers, and which pages to follow.

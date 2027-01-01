@@ -70,6 +70,9 @@ struct Inner {
     next_watch: u64,
     /// The watches whose command is being run right now.
     looking: HashSet<u64>,
+    /// What `/test` found since the model last spoke: told to it with the
+    /// next message, so that it knows without having run anything.
+    tested: Option<String>,
     /// In a turn a watch started: when the wait it carries on began.
     woken_since: Option<u64>,
     /// The turn under way armed a watch: its end is a wait, not an answer.
@@ -144,7 +147,7 @@ impl Session {
         if mode != Mode::Auto {
             journal.append(EventKind::ModeChanged { mode })?;
         }
-        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, questions: HashMap::new(), next_question: 1, context_tokens: 0, roles: RoleOverrides::default(), watches: Vec::new(), next_watch: 1, looking: HashSet::new(), woken_since: None, armed: false };
+        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, questions: HashMap::new(), next_question: 1, context_tokens: 0, roles: RoleOverrides::default(), watches: Vec::new(), next_watch: 1, looking: HashSet::new(), woken_since: None, armed: false, tested: None };
         Ok(Self::build(shared, id, dir, inner))
     }
 
@@ -206,7 +209,7 @@ impl Session {
         // The watches armed before the service stopped go on: one whose time
         // has passed meanwhile fires at once.
         let watches: Vec<Watch> = std::fs::read_to_string(dir.join("watches.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0, roles, watches, next_watch, looking: HashSet::new(), woken_since: None, armed: false };
+        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0, roles, watches, next_watch, looking: HashSet::new(), woken_since: None, armed: false, tested: None };
         Ok(Self::build(shared, id, dir.to_path_buf(), inner))
     }
 
@@ -654,6 +657,90 @@ impl Session {
         Ok(json!({"path": path, "pages": taken.shots, "version": taken.version, "new": taken.new}))
     }
 
+    /// `/test`: runs the tests the project lists, one command after the
+    /// other, without any model: it costs nothing, and the count of tests
+    /// shows as it comes. A project that lists none has a model find them.
+    pub fn test(self: &Arc<Self>) -> Result<Value> {
+        let commands = crate::project::Project::load(&self.cwd()).tests.commands;
+        if commands.is_empty() {
+            let asked = "/test was asked, and this project does not say yet how it is tested. Find every command that checks it (formatter, linter, static analysis, unit tests, end-to-end tests), from its own files (Cargo.toml, package.json, composer.json, Makefile, the CI configuration). Try each one once. Then write them, in the order they should run, in .serge-code/project.toml, as:\n\n[tests]\ncommands = [\"first command\", \"second command\"]\n\nEach command runs with bash from the project's folder: put in it whatever it needs (a `cd`, a PATH), and no pipe that would hold its output back. Keep the other sections of that file as they are. Then tell the user what /test will run from now on, and what each command showed.";
+            self.send(asked.into(), Vec::new(), true)?;
+            return Ok(json!({"asked": true, "started": true}));
+        }
+        let (tools, cancel) = {
+            let mut inner = self.inner.lock().unwrap();
+            anyhow::ensure!(inner.running.is_none(), "busy: wait for the work in progress to end");
+            let mut config = self.shared.config.read().unwrap().clone();
+            crate::project::Project::load(&inner.cwd).roles.apply(&mut config.roles);
+            inner.roles.apply(&mut config.roles);
+            let model = if config.chain.team { config.roles.lead.model.clone() } else { config.roles.solo_role().model };
+            let tools = ToolContext {
+                sandbox: self.sandbox(&config),
+                tell: Some(self.teller()),
+                ..ToolContext::new(inner.cwd.clone(), config.allowed_roots(), Access::ReadAndRun)
+            };
+            let mode = inner.mode;
+            self.emit_locked(&mut inner, EventKind::TurnStarted { messages: Vec::new(), model, mode });
+            let cancel = CancellationToken::new();
+            inner.running = Some(cancel.clone());
+            (tools, cancel)
+        };
+        let reply = json!({"started": true, "commands": commands});
+        let session = self.clone();
+        let work = tokio::spawn(async move {
+            let mut told = String::from("[Since your last answer the user ran the tests of the project with /test. What they showed:");
+            let (mut passed, mut run) = (0, 0);
+            for command in &commands {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let arguments = json!({"command": command, "timeout_seconds": 3600}).to_string();
+                let output = crate::tools::run(&tools, "run_command", &arguments, &cancel).await;
+                session.emit(EventKind::Check { command: command.clone(), ok: output.ok, summary: output.summary.clone(), tests: output.tests.clone() });
+                run += 1;
+                passed += usize::from(output.ok);
+                let count = output.tests.as_ref().map(|tests| format!(" ({})", crate::progress::brief(tests))).unwrap_or_default();
+                if output.ok {
+                    told.push_str(&format!("\n- $ {command} → passed{count}"));
+                } else {
+                    // The end of what a failed command printed: what is needed to fix it.
+                    let tail: String = output.content.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
+                    told.push_str(&format!("\n- $ {command} → FAILED{count}:\n{tail}"));
+                }
+            }
+            told.push(']');
+            let stopped = cancel.is_cancelled();
+            let french = crate::prompt::language() == Some("French");
+            let text = match (french, stopped, passed == run) {
+                (true, true, _) => format!("Tests arrêtés : {passed} commande(s) réussie(s) sur {run} lancée(s), {} prévue(s).", commands.len()),
+                (false, true, _) => format!("Tests stopped: {passed} of the {run} commands run passed, out of {} planned.", commands.len()),
+                (true, false, true) => format!("Tests : les {run} commandes passent."),
+                (false, false, true) => format!("Tests: all {run} commands pass."),
+                (true, false, false) => format!("Tests : {} commande(s) en échec sur {run}.", run - passed),
+                (false, false, false) => format!("Tests: {} of {run} commands failed.", run - passed),
+            };
+            session.emit(EventKind::AssistantText { text });
+            session.inner.lock().unwrap().tested = Some(told);
+            session.finish(None, if stopped { EndReason::Stopped } else { EndReason::Done }, Vec::new());
+        });
+        let session = self.clone();
+        tokio::spawn(async move {
+            if work.await.is_err() {
+                session.emit(EventKind::Error { message: "the tests broke down on an internal error".into() });
+                session.finish(None, EndReason::Error, Vec::new());
+            }
+        });
+        Ok(reply)
+    }
+
+    /// Where the progress of a running command goes: the screens of the session.
+    fn teller(&self) -> Tell {
+        let (live, id) = (self.live.clone(), self.id.clone());
+        Tell(Arc::new(move |command, tests, seconds| {
+            let _ = live.send(ServerMessage::Progress { session: id.clone(), command: command.to_string(), tests: tests.clone(), seconds });
+        }))
+    }
+
     /// Starts a reporter on the last `exchanges` exchanges of the session (1
     /// when absent, 0 for all): a model that took no part in the work reads
     /// their record and tells who did what. It runs like a turn, can be
@@ -783,12 +870,7 @@ impl Session {
                 skills: found.clone(),
                 asker: Some(Arc::new(Screens(self.clone()))),
                 waker: Some(Arc::new(Screens(self.clone()))),
-                tell: Some(Tell(Arc::new({
-                    let (live, id) = (self.live.clone(), self.id.clone());
-                    move |command, tests, seconds| {
-                        let _ = live.send(ServerMessage::Progress { session: id.clone(), command: command.to_string(), tests: tests.clone(), seconds });
-                    }
-                }))),
+                tell: Some(self.teller()),
                 sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true),
                 asks: true,
                 sandbox: self.sandbox(&config),
@@ -822,6 +904,9 @@ impl Session {
                     watch.number, watch.reason
                 ));
                 self.emit_locked(&mut inner, EventKind::Woke { number: watch.number, reason: watch.reason, output: output.map(|o| crate::tools::first_line(o.trim_start_matches("exit code 0").trim(), 300)).filter(|o| !o.is_empty()) });
+            }
+            if let Some(tested) = inner.tested.take() {
+                texts.insert(0, tested);
             }
             inner.history.push(Message::User { content: texts.join("\n\n"), attachments });
             let mode = inner.mode;

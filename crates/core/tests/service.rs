@@ -803,3 +803,47 @@ async fn the_tests_a_command_counts_are_told_while_it_runs_and_kept_at_its_end()
     assert!(!ok);
     assert_eq!((tests.done, tests.total, tests.failed, tests.failures), (2, Some(2), 1, vec!["b".to_string()]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tests_a_project_lists_run_without_a_model_and_are_told_to_it_afterwards() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join(".serge-code")).unwrap();
+    std::fs::write(project.path().join(".serge-code/project.toml"), "[tests]\ncommands = [\"echo 'running 1 test'; echo 'test a ... ok'\", \"echo broken; exit 3\"]\n").unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![say("I see the second command fails.")]));
+    start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    // Typed as a message, it is the command all the same.
+    let reply = client.request(RequestBody::Send { session: id.clone(), text: "/test".into(), go: None, attachments: vec![] }).await.unwrap();
+    assert_eq!(reply["started"], true);
+    let seen = until_turn_end(&mut events).await;
+    let checks: Vec<(bool, bool)> = seen.iter().filter_map(|(_, kind)| match kind { EventKind::Check { ok, tests, .. } => Some((*ok, tests.is_some())), _ => None }).collect();
+    assert_eq!(checks, [(true, true), (false, false)]);
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text == "Tests: 1 of 2 commands failed.")));
+    assert!(matches!(seen.last().unwrap().1, EventKind::TurnEnded { reason: EndReason::Done, cost_usd: Some(cost), .. } if cost == 0.0));
+    // No model was called; the next message tells it what the tests showed.
+    assert_eq!(provider.requests.lock().unwrap().len(), 0);
+    client.request(RequestBody::Send { session: id.clone(), text: "what now?".into(), go: None, attachments: vec![] }).await.unwrap();
+    until_turn_end(&mut events).await;
+    let requests = provider.requests.lock().unwrap();
+    assert!(matches!(requests[0].messages.last().unwrap(), Message::User { content, .. } if content.contains("ran the tests of the project with /test") && content.contains("→ passed (1 / 1)") && content.contains("→ FAILED") && content.contains("broken") && content.ends_with("what now?")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_that_lists_no_test_has_a_model_find_them() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let provider = Arc::new(Scripted::new(vec![say("From now on /test runs cargo test.")]));
+    start(&paths, config(project.path(), SendMode::Queue), provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    assert_eq!(client.request(RequestBody::Test { session: id.clone() }).await.unwrap()["asked"], true);
+    until_turn_end(&mut events).await;
+    let requests = provider.requests.lock().unwrap();
+    assert!(matches!(requests[0].messages.last().unwrap(), Message::User { content, .. } if content.contains("[tests]") && content.contains(".serge-code/project.toml")));
+}

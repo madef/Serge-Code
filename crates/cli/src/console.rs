@@ -88,6 +88,8 @@ enum Pending {
     ProviderAddress(String),
     ProviderKey { name: String, kind: String, base_url: Option<String> },
     ProviderNewKey(String),
+    /// The token of a connector, typed hidden.
+    McpToken(String),
     ProviderModels { name: String, ids: Vec<String> },
     ProviderRemove(String),
     RoleRole(Vec<String>),
@@ -797,6 +799,10 @@ impl Console {
                 };
                 self.out.line(&line);
             }
+            (Pending::McpToken(name), Answer::Text(token)) if !token.is_empty() => {
+                let reply = self.client.request(RequestBody::McpSet { name, confirm: None, enabled: None, token: Some(token), trust: None, untrust: None }).await?;
+                self.out.line(&crate::mcp::line(self.lang, &reply));
+            }
             (Pending::ProviderModels { name, ids }, Answer::Chosen(chosen)) => {
                 let kept: Vec<String> = chosen.into_iter().filter_map(|at| ids.get(at).cloned()).collect();
                 let line = format!("{} {}", t(self.lang, Msg::ModelsKept), kept.join(", "));
@@ -1428,6 +1434,87 @@ impl Console {
                 let path = if path.is_absolute() { path } else { self.cwd.join(path) };
                 let reply = self.client.request(RequestBody::AuthorizeFolder { path }).await?;
                 self.out.line(&format!("{} {}", t(self.lang, Msg::Authorized), reply["path"].as_str().unwrap_or("")));
+            }
+            "mcp" | "connectors" => {
+                let (name, third) = (parts.next(), parts.next());
+                let set = |name: &str, confirm: Option<String>, enabled: Option<bool>, trust: Option<String>, untrust: Option<String>| RequestBody::McpSet { name: name.to_string(), confirm, enabled, token: None, trust, untrust };
+                match (argument, name) {
+                    (None, _) => {
+                        let reply = self.client.request(RequestBody::McpList).await?;
+                        let connectors = reply["connectors"].as_array().cloned().unwrap_or_default();
+                        if connectors.is_empty() {
+                            self.out.line(self.both("Aucun connecteur. Pour en ajouter un : /mcp add NOM ADRESSE", "No connector. To add one: /mcp add NAME ADDRESS"));
+                        }
+                        for connector in &connectors {
+                            self.out.line(&crate::mcp::line(self.lang, connector));
+                        }
+                        self.out.line(&format!("{}{}", crate::tui::DIM, crate::commands::pick(self.lang, crate::mcp::HELP)));
+                    }
+                    (Some("add"), Some(name)) if third.is_some() => {
+                        let reply = self.client.request(RequestBody::McpAdd { name: name.to_string(), url: third.unwrap_or("").to_string(), token: None, confirm: None }).await?;
+                        self.out.line(&crate::mcp::line(self.lang, &reply));
+                        if reply["state"] == "sign_in" {
+                            self.out.line(&format!("{} /mcp signin {name} · /mcp token {name}", self.both("Ce serveur veut savoir qui l'appelle :", "This server wants to know who calls:")));
+                        }
+                    }
+                    (Some("signin" | "login"), Some(name)) => {
+                        let reply = self.client.request(RequestBody::McpSignIn { name: name.to_string(), redirect: third.map(str::to_string) }).await?;
+                        for line in crate::mcp::sign_in(self.lang, &reply) {
+                            self.out.line(&line);
+                        }
+                    }
+                    (Some("finish"), Some(address)) => {
+                        let reply = self.client.request(RequestBody::McpFinish { callback: address.to_string() }).await?;
+                        self.out.line(&crate::mcp::line(self.lang, &reply["connector"]));
+                    }
+                    (Some("token"), Some(name)) => {
+                        let title = format!("{} {name}", self.both("Jeton du connecteur", "Token of the connector"));
+                        let detail = vec![self.both("Colle-le ici : il ne s'affiche pas. Il est envoyé tel quel au serveur.", "Paste it here: it is not shown. It is sent to the server as it is.").to_string()];
+                        self.ask(Dialog::Text { title, detail, secret: true }, Pending::McpToken(name.to_string()));
+                    }
+                    (Some("tools"), Some(name)) => {
+                        let reply = self.client.request(RequestBody::McpList).await?;
+                        let found = reply["connectors"].as_array().into_iter().flatten().find(|c| c["name"] == name).cloned();
+                        match found {
+                            Some(connector) => {
+                                self.out.line(&crate::mcp::line(self.lang, &connector));
+                                for line in crate::mcp::tools(self.lang, &connector) {
+                                    self.out.line(&line);
+                                }
+                            }
+                            None => self.out.line(&format!("{} {name}", self.both("Connecteur inconnu :", "Unknown connector:"))),
+                        }
+                    }
+                    (Some("confirm"), Some(name)) if third.is_some() => {
+                        let reply = self.client.request(set(name, third.map(str::to_string), None, None, None)).await?;
+                        self.out.line(&crate::mcp::line(self.lang, &reply));
+                    }
+                    (Some(word @ ("trust" | "untrust")), Some(name)) if third.is_some() => {
+                        let tool = third.map(str::to_string);
+                        let request = if word == "trust" { set(name, None, None, tool, None) } else { set(name, None, None, None, tool) };
+                        let reply = self.client.request(request).await?;
+                        for line in crate::mcp::tools(self.lang, &reply) {
+                            self.out.line(&line);
+                        }
+                    }
+                    (Some(word @ ("on" | "off")), Some(name)) => {
+                        let reply = self.client.request(set(name, None, Some(word == "on"), None, None)).await?;
+                        self.out.line(&crate::mcp::line(self.lang, &reply));
+                    }
+                    (Some("refresh"), Some(name)) => {
+                        let reply = self.client.request(RequestBody::McpRefresh { name: name.to_string() }).await?;
+                        self.out.line(&crate::mcp::line(self.lang, &reply));
+                    }
+                    (Some("signout" | "logout"), Some(name)) => {
+                        self.client.request(RequestBody::McpSignOut { name: name.to_string() }).await?;
+                        self.out.line(self.both("Connexion oubliée.", "Sign-in forgotten."));
+                    }
+                    (Some("remove"), Some(name)) => {
+                        self.client.request(RequestBody::McpRemove { name: name.to_string() }).await?;
+                        self.out.line(self.both("Connecteur retiré.", "Connector removed."));
+                    }
+                    _ => self.out.line(crate::commands::pick(self.lang, crate::mcp::HELP)),
+                }
             }
             "provider" | "providers" => match (argument, parts.next()) {
                 (Some("key"), Some(name)) => {

@@ -115,7 +115,7 @@ it takes, `@` proposes files to attach, and what cannot be undone asks for
 confirmation. Command names are in English: `/new`, `/sessions`, `/load N`,
 `/remove`, `/go`, `/unqueue N`, `/mode [plan|auto]`, `/stop`, `/cost`,
 `/report`, `/copy`, `/skills`, `/projects`, `/cd`, `/folders`, `/authorize`, `/diff`,
-`/worktree`, `/commit`, `/mr`, `/providers`, `/models`, `/model`, `/site`,
+`/worktree`, `/commit`, `/mr`, `/providers`, `/mcp`, `/models`, `/model`, `/site`,
 `/captures`, `/remote`, `/connect`, `/help`, `/quit`.
 
 `/report` asks a model that took no part in the work to read the record of

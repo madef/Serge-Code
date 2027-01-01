@@ -97,6 +97,53 @@ pub enum RequestBody {
         #[serde(default)]
         max_side: Option<u32>,
     },
+    /// The connectors: MCP servers whose tools the model that talks to the
+    /// user is offered, with their state and their tools.
+    McpList,
+    /// Adds a connector, or replaces the one of that name, and lists its
+    /// tools. `token`: sent to the server as it is, for one that does not
+    /// let sign in. `confirm`: "writes" (the default), "always" or "never".
+    McpAdd {
+        name: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+    },
+    McpRemove { name: String },
+    /// Changes how a connector is used: when the user is asked, whether it
+    /// is in use, its token, and the tools never asked about (`trust`) or
+    /// asked about again (`untrust`).
+    McpSet {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trust: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        untrust: Option<String>,
+    },
+    /// Starts signing in to a connector: answers with the page to open in a
+    /// browser. `redirect`: where the server sends the browser back, when it
+    /// is not the configured address; what arrives there is handed to
+    /// `mcp_finish`.
+    McpSignIn {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        redirect: Option<String>,
+    },
+    /// Ends a sign-in: `callback` is the address the browser was sent back
+    /// to, whole or only its parameters.
+    McpFinish { callback: String },
+    /// Forgets the tokens signing in left.
+    McpSignOut { name: String },
+    /// Lists the tools of a connector again.
+    McpRefresh { name: String },
     /// Replaces the key of a provider; its models and the roles stay as they are.
     ProviderKey { name: String, key: String },
     ProviderRemove { name: String },

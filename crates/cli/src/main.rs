@@ -2,6 +2,7 @@
 
 mod commands;
 mod console;
+mod mcp;
 mod render;
 mod tui;
 
@@ -63,6 +64,11 @@ enum Command {
         #[command(subcommand)]
         action: ProviderAction,
     },
+    /// Connectors: MCP servers whose tools the lead is given
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpAction>,
+    },
     /// Remote access to this machine: status, open, close, pair, revoke
     Remote {
         #[command(subcommand)]
@@ -98,6 +104,94 @@ enum Command {
         #[command(subcommand)]
         action: FolderAction,
     },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// List the connectors and their tools
+    List,
+    /// Add a connector and list its tools
+    Add {
+        name: String,
+        /// The address of the MCP server, https://…
+        url: String,
+        /// Ask for a token (typed hidden) instead of signing in
+        #[arg(long)]
+        token: bool,
+        /// When agreement is asked before a tool: writes (default), always, never
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Sign in to the server of a connector with a browser
+    SignIn {
+        name: String,
+        /// Where the server sends the browser back, when not the configured address
+        #[arg(long)]
+        redirect: Option<String>,
+    },
+    /// End a sign-in with the address the browser arrived at
+    Finish { address: String },
+    /// Forget what signing in left
+    SignOut { name: String },
+    /// When agreement is asked before a tool: writes, always, never
+    Confirm { name: String, confirm: String },
+    /// Remove a connector
+    Remove { name: String },
+}
+
+async fn mcp(action: Option<McpAction>, paths: &Paths) -> Result<()> {
+    let (client, _events) = connect_or_start(paths).await?;
+    let lang = Lang::detect(client.request(RequestBody::Status).await?["language"].as_str());
+    let fr = lang == Lang::Fr;
+    match action.unwrap_or(McpAction::List) {
+        McpAction::List => {
+            let listing = client.request(RequestBody::McpList).await?;
+            for connector in listing["connectors"].as_array().into_iter().flatten() {
+                println!("{}", mcp::line(lang, connector));
+                for line in mcp::tools(lang, connector) {
+                    println!("{line}");
+                }
+            }
+        }
+        McpAction::Add { name, url, token, confirm } => {
+            let token = if token { Some(ask_secret(if fr { "Jeton (masqué) : " } else { "Token (hidden): " })?) } else { None };
+            let reply = client.request(RequestBody::McpAdd { name: name.clone(), url, token, confirm }).await?;
+            println!("{}", mcp::line(lang, &reply));
+            if reply["state"] == "sign_in" {
+                println!("{} serge-code mcp sign-in {name}", if fr { "Ce serveur veut savoir qui l'appelle :" } else { "This server wants to know who calls:" });
+            }
+        }
+        McpAction::SignIn { name, redirect } => {
+            let reply = client.request(RequestBody::McpSignIn { name: name.clone(), redirect }).await?;
+            println!("{}", if fr { "Ouvre cette page dans un navigateur et connecte-toi :" } else { "Open this page in a browser and sign in:" });
+            println!("{}", reply["url"].as_str().unwrap_or(""));
+            // Ends by itself when the browser is on this machine; from
+            // elsewhere, the address it ends on is pasted here.
+            let pasted = ask(if fr { "Adresse où le navigateur est arrivé (Entrée si la page a dit que c'est fait) : " } else { "Address the browser arrived at (Enter if the page said it is done): " })?;
+            if !pasted.is_empty() {
+                client.request(RequestBody::McpFinish { callback: pasted }).await?;
+            }
+            let listing = client.request(RequestBody::McpList).await?;
+            if let Some(connector) = listing["connectors"].as_array().into_iter().flatten().find(|c| c["name"] == name.as_str()) {
+                println!("{}", mcp::line(lang, connector));
+            }
+        }
+        McpAction::Finish { address } => {
+            let reply = client.request(RequestBody::McpFinish { callback: address }).await?;
+            println!("{}", mcp::line(lang, &reply["connector"]));
+        }
+        McpAction::SignOut { name } => {
+            client.request(RequestBody::McpSignOut { name }).await?;
+        }
+        McpAction::Confirm { name, confirm } => {
+            let reply = client.request(RequestBody::McpSet { name, confirm: Some(confirm), enabled: None, token: None, trust: None, untrust: None }).await?;
+            println!("{}", mcp::line(lang, &reply));
+        }
+        McpAction::Remove { name } => {
+            client.request(RequestBody::McpRemove { name }).await?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -419,6 +513,7 @@ async fn main() -> Result<()> {
         Some(Command::SandboxExec { write, program }) => sandbox_exec(write, program),
         Some(Command::Service { action }) => service(action, &paths).await,
         Some(Command::Provider { action }) => provider(action, &paths).await,
+        Some(Command::Mcp { action }) => mcp(action, &paths).await,
         Some(Command::Connect { address, token, name }) => console::run_remote(paths, address, token, name, cli.plan).await,
         Some(Command::Remote { action }) => {
             let (client, _events) = connect_or_start(&paths).await?;

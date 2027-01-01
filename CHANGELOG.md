@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.15.0 (2027-01-01)
+
+- Connectors: Serge Code speaks to MCP servers (Streamable HTTP) and hands
+  their tools to the model that talks to the user, the lead or a model
+  working alone, as `mcp__<connector>__<tool>`. The other roles are not
+  offered them; in plan mode only the tools marked read-only are.
+- A server is reached without anything, with a token, or by signing in
+  (OAuth 2.1 with registration and PKCE). The browser need not be on the
+  host: the address it ends on is handed back with `mcp_finish`. Tokens are
+  renewed by themselves, kept in `connectors.json` for the owner only, and
+  hidden like the API keys.
+- The user is asked before a tool that may change something (`confirm`:
+  `writes`, `always`, `never`), and can answer "do not ask again for this
+  tool".
+- `/mcp` in the console, `serge-code mcp` in a terminal, and the requests
+  `mcp_list`, `mcp_add`, `mcp_set`, `mcp_sign_in`, `mcp_finish`,
+  `mcp_sign_out`, `mcp_refresh`, `mcp_remove` for every client, remote ones
+  included. `[mcp] redirect` is the return address of a sign-in.
+- Not done: servers started as a local program (stdio), and the images a
+  tool returns.
+
 ## 0.14.1 (2027-01-01)
 
 - The lead can remember. It was offered the `remember` tool and refused when

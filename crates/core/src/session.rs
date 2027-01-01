@@ -27,6 +27,8 @@ pub struct Shared {
     pub providers: RwLock<Providers>,
     /// What the sessions have to tell whoever was not looking.
     pub news: crate::news::News,
+    /// The connectors: MCP servers whose tools the lead is offered.
+    pub mcp: Arc<crate::mcp::Hub>,
 }
 
 pub struct Session {
@@ -877,6 +879,7 @@ impl Session {
                 frozen: self.frozen.clone(),
                 memory_dir: Some(self.shared.paths.config_dir.join("memory")),
                 watch: Some(self.watch()),
+                mcp: Some(self.shared.mcp.clone()),
                 ..ToolContext::new(inner.cwd.clone(), roots.clone(), Access::of(inner.mode))
             };
             let queued: Vec<Waiting> = std::mem::take(&mut inner.queue);

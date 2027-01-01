@@ -295,6 +295,14 @@ An error is a short code, sometimes followed by `: detail`.
 | `attachment` | `session`, `message`, `index`?, `max_side`? | `name`, `media_type`, `data` (base64): the `index`-th file (from 0) joined to the message `message` (the `id` of its `queued` event), read back from the host. With `max_side`, an image larger than that comes smaller, as a JPEG: for a thumbnail. Error `unknown_attachment` |
 | `provider_key` | `name`, `key` | Replaces the key of a provider; its models and the roles stay. The key is tried first: error `key_refused` if the provider refuses it, and the earlier one is kept. Maybe `warning` when it could not be tried (provider not reached). Errors `unknown_provider`, `empty_key` |
 | `provider_remove` | `name` | |
+| `mcp_list` | | `connectors` (see Connectors), `confirms` (`writes`, `always`, `never`), `redirect` (the return address the host uses when a sign-in names none) |
+| `mcp_add` | `name`, `url`, `token`?, `confirm`? | The connector as in `mcp_list`, its tools listed. Replaces the connector of that name. Errors `bad_name`, `bad_url` (the address starts with `https://`), `bad_confirm`. The token travels inside the encrypted channel, is stored on the host and never comes back |
+| `mcp_set` | `name`, `confirm`?, `enabled`?, `token`?, `trust`?, `untrust`? | The connector. `trust` names a tool the user is no longer asked about, `untrust` one to ask about again. Error `unknown_connector` |
+| `mcp_sign_in` | `name`, `redirect`? | `url` (the page to open in a browser), `redirect` (where the server will send the browser back). Errors `no_sign_in` (the server only takes a token), `registration_refused` (the server does not accept this return address), `port_taken` |
+| `mcp_finish` | `callback` | `name`, `connector`. `callback` is the address the browser was sent back to, whole or only its parameters. Errors `unknown_sign_in`, `sign_in_refused` |
+| `mcp_sign_out` | `name` | Forgets the tokens and the registration |
+| `mcp_refresh` | `name` | The connector, its tools listed again |
+| `mcp_remove` | `name` | |
 | `site_set` | `bind`?, `port`?, `public_url`? | `enabled`, `listening`, `bind`, `port`, `public_url`, `local_only`; local clients only. Without a field, the state of the follow-up site; with one, moves it or records its public address (`""` forgets it) |
 | `notifications` | `after`?, `follow`? | `notifications`: what happened in the sessions, oldest first, after number `after` (all those kept, the last 500, when absent). `follow: true` also sends the next ones to this client as they come, `follow: false` stops that. See Notifications |
 | `watch_list` | | `watches`: the watches of every session, soonest first (each a watch, with the `session` and its `title`), and `now`, the host's time in milliseconds. See Watches |
@@ -380,6 +388,53 @@ offers; `models_set` keeps the ones chosen; `role_set` then gives a model to
 a role, for the session, the project or everything. That is the whole path
 from "no key" to "this session runs on that model", and all of it is open
 to a paired device.
+
+### Connectors
+
+A connector is an MCP server (Streamable HTTP) whose tools are offered to
+the model that talks to the user, the lead or a model working alone, beside
+Serge Code's own tools, under the name `mcp__<connector>__<tool>`. The
+developers, the reviewer and the integrator are not offered them. In plan
+mode only the tools their server marks as read-only are offered.
+
+A connector in `mcp_list`:
+
+```json
+{"name": "bud", "url": "https://admin.example.org/mcp", "state": "ready",
+ "auth": "oauth", "confirm": "writes", "enabled": true, "error": "",
+ "tools": [{"name": "publish", "title": "Publish", "description": "Publishes a service.",
+            "read_only": false, "trusted": false}]}
+```
+
+`state` is `ready`, `sign_in` (the server refused the call: it wants a
+sign-in or a token), `error` (with `error`) or `off`. `auth` is `none`,
+`token` or `oauth`. `description` is the first line of the tool's own.
+
+Before a call the user may be asked, by an ordinary question (see
+Questions) with three options: yes, yes and never ask again for this tool,
+no. `confirm` says when: `writes` (the default) before a tool that is not
+marked read-only, `always` before every tool, `never`. A tool answered
+"never ask again" becomes `trusted`.
+
+Signing in, for a server that speaks OAuth 2.1 and lets an application
+register by itself:
+
+1. `mcp_sign_in` with the `name`, and a `redirect` when the client has its
+   own return address. The host reads the cards of the server, registers,
+   and answers with the `url` to open in a browser.
+2. The user signs in. The server sends the browser to the return address
+   with `code` and `state`.
+3. When the return address is a page of the host itself
+   (`http://127.0.0.1:PORT/…`, the default), the host serves it and ends
+   the sign-in alone, which only works for a browser on the host. In every
+   other case the client sends what the browser arrived at with
+   `mcp_finish`: a phone client gives as `redirect` an address it can catch
+   (an app link, or a page that sends the browser to a port the app
+   listens on), and hands the address it caught.
+
+The code is useless without the verifier, which never leaves the host; the
+tokens never leave it either. A server that does not let sign in takes a
+`token`, given with `mcp_add` or `mcp_set`.
 
 ### Modes
 

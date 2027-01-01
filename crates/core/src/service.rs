@@ -87,7 +87,8 @@ impl Service {
         crate::secrets::learn(&paths, &config);
         std::fs::create_dir_all(paths.sessions_dir())?;
         let news = crate::news::News::load(paths.data_dir.join("notifications.jsonl"));
-        let shared = Arc::new(Shared { paths, config: RwLock::new(config), providers: RwLock::new(providers), news });
+        let mcp = crate::mcp::Hub::load(&paths);
+        let shared = Arc::new(Shared { paths, config: RwLock::new(config), providers: RwLock::new(providers), news, mcp });
         let mut sessions = BTreeMap::new();
         for entry in std::fs::read_dir(shared.paths.sessions_dir())?.flatten() {
             if !entry.path().is_dir() {
@@ -119,6 +120,9 @@ impl Service {
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
         crate::site::start(&self).await;
         tokio::spawn(self.clone().learn_contexts());
+        // The servers may have changed their tools since they were last listed.
+        let hub = self.shared.mcp.clone();
+        tokio::spawn(async move { hub.refresh_all().await });
         if self.shared.config.read().unwrap().remote.open {
             if let Err(error) = crate::remote::host::open(&self, false, Default::default()).await {
                 tracing::error!("remote access could not be opened: {error:#}");
@@ -419,6 +423,37 @@ impl Service {
                 session.capture().await
             }
             RequestBody::Report { session, exchanges, question } => self.session(&session)?.report(exchanges, question),
+            RequestBody::McpList => {
+                let mut listed = self.shared.mcp.describe();
+                listed["redirect"] = json!(self.shared.config.read().unwrap().mcp.redirect);
+                Ok(listed)
+            }
+            RequestBody::McpAdd { name, url, token, confirm } => self.shared.mcp.add(&name, &url, token, confirm).await.map_err(anyhow::Error::msg),
+            RequestBody::McpRemove { name } => self.shared.mcp.remove(&name).map(|_| Value::Null).map_err(anyhow::Error::msg),
+            RequestBody::McpSet { name, confirm, enabled, token, trust, untrust } => {
+                let hub = &self.shared.mcp;
+                for (tool, trusted) in [(trust, true), (untrust, false)] {
+                    if let Some(tool) = tool {
+                        hub.trust(&name, &tool, trusted).map_err(anyhow::Error::msg)?;
+                    }
+                }
+                hub.set(&name, confirm, enabled, token).await.map_err(anyhow::Error::msg)
+            }
+            RequestBody::McpSignIn { name, redirect } => {
+                let redirect = redirect.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| self.shared.config.read().unwrap().mcp.redirect.clone());
+                let page = self.shared.mcp.sign_in(&name, &redirect).await.map_err(anyhow::Error::msg)?;
+                Ok(json!({"url": page, "redirect": redirect}))
+            }
+            RequestBody::McpFinish { callback } => {
+                let name = self.shared.mcp.finish(&callback).await.map_err(anyhow::Error::msg)?;
+                let connector = self.shared.mcp.list().into_iter().find(|c| c.name == name).map(|c| c.described());
+                Ok(json!({"name": name, "connector": connector}))
+            }
+            RequestBody::McpSignOut { name } => self.shared.mcp.sign_out(&name).map(|_| Value::Null).map_err(anyhow::Error::msg),
+            RequestBody::McpRefresh { name } => {
+                self.shared.mcp.refresh(&name).await;
+                self.shared.mcp.list().into_iter().find(|c| c.name == name).map(|c| c.described()).with_context(|| format!("unknown_connector: {name}"))
+            }
             RequestBody::ProviderList => {
                 let config = self.shared.config.read().unwrap();
                 let providers: Vec<Value> = config

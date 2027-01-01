@@ -93,6 +93,14 @@ mêmes partout ; ce que la console répond suit la langue de la machine.
 
 | Commande | Argument | Ce qu'elle fait |
 | --- | --- | --- |
+| `/mcp` | | Les connecteurs : des serveurs MCP dont le chef (ou le modèle seul) reçoit les outils, en plus des siens. La liste dit l'état de chacun |
+| `/mcp add NOM ADRESSE` | un nom, l'adresse `https://…` du serveur | Ajoute un connecteur et lit la liste de ses outils. Un serveur qui veut savoir qui l'appelle demande ensuite `/mcp signin` ou `/mcp token` |
+| `/mcp signin NOM` | | Donne la page à ouvrir dans un navigateur pour se connecter. Sur la machine de Serge Code la connexion se termine seule ; depuis un autre appareil, copier l'adresse où le navigateur est arrivé et la donner avec `/mcp finish ADRESSE` |
+| `/mcp token NOM` | | Donne un jeton, saisi masqué, à un serveur qui ne propose pas de connexion |
+| `/mcp tools NOM` | | Les outils du connecteur : lecture, modifie, ou sans question |
+| `/mcp confirm NOM writes\|always\|never` | | Quand l'accord est demandé avant un appel : avant ce qui modifie (par défaut), avant chaque outil, jamais |
+| `/mcp trust NOM OUTIL`, `/mcp untrust NOM OUTIL` | | Ne plus demander pour cet outil, ou redemander |
+| `/mcp on NOM`, `/mcp off NOM`, `/mcp refresh NOM`, `/mcp signout NOM`, `/mcp remove NOM` | | Remettre en service, éteindre, relire les outils, oublier la connexion, retirer |
 | `/providers` | | Liste les fournisseurs |
 | `/providers key NOM` | nom du fournisseur | Remplace sa clé, saisie masquée ; ses modèles et les rôles ne changent pas. Une clé que le fournisseur refuse n’est pas gardée |
 | `/providers retirer NOM` | nom du fournisseur | Retire un fournisseur. L'ajout se fait par `serge-code provider add`, pour que la clé soit saisie masquée |

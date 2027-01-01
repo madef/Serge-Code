@@ -92,6 +92,14 @@ everywhere; what the console answers follows the language of the machine.
 
 | Command | Argument | What it does |
 | --- | --- | --- |
+| `/mcp` | | The connectors: MCP servers whose tools the lead (or the single model) is given, beside its own. The list tells how each one is |
+| `/mcp add NAME ADDRESS` | a name, the `https://…` address of the server | Adds a connector and reads the list of its tools. A server that wants to know who calls then asks for `/mcp signin` or `/mcp token` |
+| `/mcp signin NAME` | | Gives the page to open in a browser to sign in. On Serge Code's own machine signing in ends by itself; from another device, copy the address the browser arrived at and give it with `/mcp finish ADDRESS` |
+| `/mcp token NAME` | | Gives a token, typed hidden, to a server that does not offer to sign in |
+| `/mcp tools NAME` | | The tools of the connector: reads, changes, or never asked |
+| `/mcp confirm NAME writes\|always\|never` | | When agreement is asked before a call: before what changes something (the default), before every tool, never |
+| `/mcp trust NAME TOOL`, `/mcp untrust NAME TOOL` | | No longer ask for this tool, or ask again |
+| `/mcp on NAME`, `/mcp off NAME`, `/mcp refresh NAME`, `/mcp signout NAME`, `/mcp remove NAME` | | Put back in use, turn off, list the tools again, forget the sign-in, remove |
 | `/providers` | | Lists the providers |
 | `/providers key NAME` | name of the provider | Replaces its key, typed hidden; its models and the roles do not change. A key the provider refuses is not kept |
 | `/providers remove NAME` | name of the provider | Removes a provider. Adding one is done with `serge-code provider add`, so that the key is typed hidden |

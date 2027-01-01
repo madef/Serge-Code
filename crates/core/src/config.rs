@@ -90,6 +90,23 @@ pub struct Config {
     pub site: Site,
     pub commands: Commands,
     pub watch: Watches,
+    pub mcp: Mcp,
+}
+
+/// How Serge Code signs in to the connectors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mcp {
+    /// Where a server sends the browser back once the user has signed in,
+    /// when whoever asks names no other address. An address of this machine
+    /// (`http://127.0.0.1:PORT/…`) is served by Serge Code itself.
+    pub redirect: String,
+}
+
+impl Default for Mcp {
+    fn default() -> Self {
+        Self { redirect: "http://127.0.0.1:4783/callback".into() }
+    }
 }
 
 /// How the watches of the sessions wait.
@@ -214,6 +231,7 @@ impl Default for Config {
             site: Site::default(),
             commands: Commands::default(),
             watch: Watches::default(),
+            mcp: Mcp::default(),
         }
     }
 }

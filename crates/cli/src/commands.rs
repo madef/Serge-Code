@@ -103,6 +103,26 @@ pub const COMMANDS: &[Command] = &[
         subs: &[Sub { name: "key", usage: "NAME", about: ("remplace la clé d'un fournisseur", "replaces the key of a provider") }, Sub { name: "remove", usage: "NAME", about: ("retire un fournisseur", "removes a provider") }, Sub { name: "add", usage: "", about: ("explique comment en ajouter un", "explains how to add one") }],
     },
     Command {
+        name: "mcp",
+        usage: "[add NAME ADDRESS | signin NAME | …]",
+        about: ("connecteurs : serveurs MCP dont le chef reçoit les outils", "connectors: MCP servers whose tools the lead is given"),
+        subs: &[
+            Sub { name: "add", usage: "NAME ADDRESS", about: ("ajoute un connecteur et liste ses outils", "adds a connector and lists its tools") },
+            Sub { name: "signin", usage: "NAME", about: ("se connecter au serveur par un navigateur", "sign in to the server with a browser") },
+            Sub { name: "finish", usage: "ADDRESS", about: ("termine la connexion avec l'adresse où le navigateur est arrivé", "ends the sign-in with the address the browser arrived at") },
+            Sub { name: "token", usage: "NAME", about: ("donne un jeton au lieu de se connecter", "gives a token instead of signing in") },
+            Sub { name: "tools", usage: "NAME", about: ("les outils du connecteur", "the tools of the connector") },
+            Sub { name: "confirm", usage: "NAME writes|always|never", about: ("quand l'accord est demandé avant un outil", "when agreement is asked before a tool") },
+            Sub { name: "trust", usage: "NAME TOOL", about: ("ne plus demander pour cet outil", "no longer ask for this tool") },
+            Sub { name: "untrust", usage: "NAME TOOL", about: ("redemander pour cet outil", "ask again for this tool") },
+            Sub { name: "on", usage: "NAME", about: ("remet le connecteur en service", "puts the connector back in use") },
+            Sub { name: "off", usage: "NAME", about: ("éteint le connecteur sans l'oublier", "turns the connector off without forgetting it") },
+            Sub { name: "refresh", usage: "NAME", about: ("relit la liste de ses outils", "lists its tools again") },
+            Sub { name: "signout", usage: "NAME", about: ("oublie la connexion", "forgets the sign-in") },
+            Sub { name: "remove", usage: "NAME", about: ("retire le connecteur", "removes the connector") },
+        ],
+    },
+    Command {
         name: "site",
         usage: "[--bind IP] [--port N] [--public-url URL]",
         about: ("site de suivi : où il est ; avec options, le déplacer ou le publier", "follow-up site: where it is; with options, move or publish it"),
@@ -210,7 +230,7 @@ fn following(command: &Command, words: &[&str]) -> &'static [Sub] {
     match (command.name, words.first().copied()) {
         ("remote", Some("open")) => REMOTE_OPEN,
         ("remote", Some(_)) => &[],
-        ("mode" | "providers", Some(_)) => &[],
+        ("mode" | "providers" | "mcp", Some(_)) => &[],
         // After a role comes a model, which only the service knows.
         ("model", Some(_)) if words.len() == 1 => &[],
         ("model", Some(_)) => &command.subs[5..],

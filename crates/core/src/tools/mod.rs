@@ -50,6 +50,9 @@ pub struct ToolContext {
     /// What the model wrote down for itself with the `note` tool: given back
     /// word for word when its conversation is replaced by a summary.
     pub notes: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The connectors whose tools are offered beside Serge Code's own: to the
+    /// role that talks to the user, and to no other.
+    pub mcp: Option<Arc<crate::mcp::Hub>>,
 }
 
 /// Where the progress of a running command goes: the command, its count,
@@ -403,7 +406,87 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
             },
         );
     }
+    for offered in connector_tools(ctx) {
+        specs.push(ToolSpec { name: keep(&offered.name), description: keep(&format!("[connector {}] {}", offered.connector, offered.tool.description)), parameters: offered.tool.schema });
+    }
     specs
+}
+
+/// The tools of the connectors this role is offered. Who may only read is
+/// offered only the ones their server marks as read-only.
+fn connector_tools(ctx: &ToolContext) -> Vec<crate::mcp::Offered> {
+    let Some(hub) = ctx.mcp.as_ref().filter(|_| ctx.asks) else {
+        return Vec::new();
+    };
+    hub.offered().into_iter().filter(|offered| ctx.access != Access::Read || offered.tool.read_only).collect()
+}
+
+/// A tool is named and described by texts that live as long as the program:
+/// those of a connector are kept once, however often they are offered.
+fn keep(text: &str) -> &'static str {
+    static KEPT: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap();
+    let kept = kept.get_or_insert_with(Default::default);
+    match kept.get(text) {
+        Some(known) => known,
+        None => {
+            let leaked: &'static str = Box::leak(text.to_string().into_boxed_str());
+            kept.insert(leaked);
+            leaked
+        }
+    }
+}
+
+/// Calls a tool of a connector, after asking the user when the connector
+/// wants it asked.
+async fn connector_call(ctx: &ToolContext, name: &str, args: &Value) -> ToolOutput {
+    let Some(hub) = ctx.mcp.as_ref().filter(|_| ctx.asks) else {
+        return ToolOutput::error("the connectors are not available to you here.");
+    };
+    let Some(offered) = hub.find(name) else {
+        return ToolOutput::error(format!("unknown tool \"{name}\": the connector may have been removed or turned off"));
+    };
+    if !offered.tool.read_only {
+        if ctx.access == Access::Read {
+            return ToolOutput::error("this tool may change something: it is not available in plan mode.");
+        }
+        if ctx.frozen.load(std::sync::atomic::Ordering::SeqCst) {
+            return ToolOutput::error("the user just switched to plan mode: nothing more may be changed. Say what is done and what remains to be done.");
+        }
+    }
+    if hub.asks(&offered) {
+        let Some(asker) = &ctx.asker else {
+            return ToolOutput::error("this tool needs the user's agreement, and there is nobody to ask here.");
+        };
+        let french = crate::prompt::language() == Some("French");
+        let (yes, always, no) = if french { ("Oui", "Oui, et ne plus demander pour cet outil", "Non") } else { ("Yes", "Yes, and do not ask again for this tool", "No") };
+        let shown = first_line(&args.to_string(), 600);
+        let question = if french {
+            format!("Le connecteur {} veut appeler « {} » avec {shown}. D'accord ?", offered.connector, offered.tool.name)
+        } else {
+            format!("The connector {} wants to call \"{}\" with {shown}. Agreed?", offered.connector, offered.tool.name)
+        };
+        match asker.ask(&question, &[yes.to_string(), always.to_string(), no.to_string()]).await {
+            Some(answer) if answer == yes => {}
+            Some(answer) if answer == always => {
+                if let Err(error) = hub.trust(&offered.connector, &offered.tool.name, true) {
+                    tracing::error!("the agreement could not be kept: {error}");
+                }
+            }
+            Some(answer) if answer == no => return ToolOutput::error("the user refused this call."),
+            // Anything else is the user's own words: the call is not made, and the model reads them.
+            Some(answer) => return ToolOutput::error(format!("the user did not agree to this call and answered: {answer}")),
+            None => return ToolOutput::error("the user did not answer: the work was stopped"),
+        }
+    }
+    match hub.call(&offered, args).await {
+        Ok((text, false)) => {
+            let summary = format!("ok {}", first_line(text.trim(), 100));
+            ToolOutput::ok(clip(&text), summary)
+        }
+        Ok((text, true)) => ToolOutput::error(clip(&text)),
+        Err(error) => ToolOutput::error(error),
+    }
 }
 
 pub(crate) fn text_arg<'a>(args: &'a Value, names: &[&str]) -> Option<&'a str> {
@@ -438,7 +521,10 @@ pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
         "set_preview" => format!("preview: {}", first_line(args["serve"].as_str().or(args["url"].as_str()).unwrap_or(""), 80)),
         "watch" => format!("watch: {}", first_line(args["reason"].as_str().unwrap_or(""), 100)),
         "note" => format!("note: {}", first_line(args["text"].as_str().unwrap_or(""), 100)),
-        other => other.to_string(),
+        other => match other.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+            Some((connector, tool)) => format!("{connector}: {tool} {}", first_line(&args.to_string(), 100)),
+            None => other.to_string(),
+        },
     }
 }
 
@@ -460,6 +546,9 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
         Ok(args) => args,
         Err(message) => return ToolOutput::error(message),
     };
+    if name.starts_with("mcp__") {
+        return connector_call(ctx, name, &args).await;
+    }
     let allowed = match name {
         "edit_file" | "write_file" => ctx.access == Access::Full,
         // The lead writes no file but is the one the user states a rule to:
@@ -619,7 +708,7 @@ fn folder_to_ask(path: &Path) -> PathBuf {
 impl ToolContext {
     /// A context with nothing but a folder: the starting point of every other.
     pub fn new(cwd: PathBuf, roots: Vec<PathBuf>, access: Access) -> Self {
-        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default(), watch: None, waker: None, tell: None, notes: Arc::default() }
+        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default(), watch: None, waker: None, tell: None, notes: Arc::default(), mcp: None }
     }
 }
 

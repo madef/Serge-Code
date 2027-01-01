@@ -9,6 +9,7 @@ pub mod client;
 pub mod config;
 pub mod i18n;
 pub mod journal;
+pub mod mcp;
 pub mod news;
 pub mod preview;
 pub mod progress;

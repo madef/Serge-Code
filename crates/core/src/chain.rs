@@ -549,6 +549,12 @@ impl Delegation<'_> {
         if !plan.criteria.is_empty() {
             input.push_str(&format!("\nWhat must be true at the end:\n{}\n", bullet(&plan.criteria)));
         }
+        // What the user added while the developers worked is part of what
+        // was asked: a reviewer that does not know it refuses the right work.
+        let passed = self.chain.mail.as_ref().map(|mail| mail.passed.lock().unwrap().clone()).unwrap_or_default();
+        if !passed.is_empty() {
+            input.push_str(&format!("\nWhile the developers worked, the user changed what is asked; where it differs from the plan above, this is what counts:\n{}\n", bullet(&passed)));
+        }
         if !checks.is_empty() {
             input.push_str("\nChecks run after the change:\n");
             for check in checks {

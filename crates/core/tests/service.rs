@@ -296,6 +296,8 @@ async fn a_precision_is_passed_on_to_the_developers_at_work() {
     // The developer reads it after its command; the lead learns it with the report.
     assert_eq!(last_user(&requests[3]), "[The user adds, while you work:\nThe wall must be blue.\n]");
     assert!(last_tool(&requests[5]).contains("the user wrote: blue, please — passed on as: The wall must be blue."), "{}", last_tool(&requests[5]));
+    // The reviewer judges the work against what the user added too.
+    assert!(last_user(&requests[4]).contains("the user changed what is asked") && last_user(&requests[4]).contains("The wall must be blue."));
 }
 
 #[tokio::test(flavor = "multi_thread")]

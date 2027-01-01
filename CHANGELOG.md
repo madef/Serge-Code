@@ -9,6 +9,8 @@
   interrupts the delegation so that the lead plans again, or keeps the
   message for after; before a large change it asks the user whether to
   take it now or after. New event `interjected`.
+- The reviewer is told what the user added during the work: it judges
+  against that too, not against the first plan alone.
 - No more limit on the delegations of one turn: a turn that needed a fifth
   one stopped there, its work unfinished. `[chain] max_delegations` is
   gone; a file that still names it is read as before.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.1 (2027-01-01)
+
+- The models are told not to pipe a test or build command into `tail`,
+  `head` or `grep`: the pipe held the output back until the end, so the
+  count of tests never showed while the command ran.
+- A command that only says it ran no test shows no count.
+
 ## 0.13.0 (2027-01-01)
 
 - Screenshots: the lead can say, with `pages` and `widths` in a delegation,

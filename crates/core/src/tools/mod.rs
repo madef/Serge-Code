@@ -395,7 +395,7 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
         specs.push(
             ToolSpec {
                 name: "run_command",
-                description: "Run a shell command with bash in the working directory and return its output and exit code. Use it for tests, builds, linters and Git. The command cannot read the keyboard.",
+                description: "Run a shell command with bash in the working directory and return its output and exit code. Use it for tests, builds, linters and Git. The command cannot read the keyboard. Do not pipe a test or build command into tail, head or grep to shorten what it prints: a long output is already cut for you, keeping its beginning and its end, and the user follows the count of tests as it comes, which a pipe holds back until the command is over.",
                 parameters: json!({"type": "object", "properties": {
                     "command": {"type": "string"},
                     "timeout_seconds": {"type": "integer", "description": "Default 120"}

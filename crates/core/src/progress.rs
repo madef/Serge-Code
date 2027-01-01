@@ -192,7 +192,8 @@ impl Reader {
 
     /// The count so far; none when the output never showed one.
     pub fn tally(&self) -> Option<Tally> {
-        self.seen.then(|| Tally { done: self.total.map_or(self.done, |total| self.done.min(total)), total: self.total, failed: self.failed(), failures: self.failures.clone() })
+        // "running 0 tests" and nothing else is not a count worth showing.
+        (self.seen && (self.done > 0 || self.total.is_some_and(|total| total > 0))).then(|| Tally { done: self.total.map_or(self.done, |total| self.done.min(total)), total: self.total, failed: self.failed(), failures: self.failures.clone() })
     }
 }
 
@@ -274,5 +275,6 @@ mod tests {
     #[test]
     fn a_command_that_counts_nothing_has_no_progress() {
         assert_eq!(read("Compiling serge v1\nFinished in 3 s\nok\n"), None);
+        assert_eq!(read("running 0 tests\n\ntest result: ok. 0 passed\n"), None);
     }
 }

@@ -46,8 +46,8 @@ not been tried with a real key yet.
   Ollama, or any OpenAI-compatible service; `serge-code provider add` asks
   where the key comes from, the key, then which models to keep.
 - **Git.** `/diff`, `/commit`, `/mr` (GitHub or GitLab), and `/worktree` to
-  give a session its own worktree. Tasks on different files are given to
-  developers at the same time.
+  give a session its own worktree. The tasks of a delegation are done in
+  order; the lead may have independent ones done at the same time.
 - **Confined commands**, when asked for: with `isolation = "landlock"`, a
   command run by a model reads everything but writes only in the authorized
   folders.

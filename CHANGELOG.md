@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.1 (2027-01-01)
+
+- The tasks of a delegation are done one after the other, in the order the
+  lead gives, unless it sets `parallel`. They used to run at the same time
+  as soon as they named different files, while the lead was told they ran
+  in order: a task that built, committed and pushed a release ran beside
+  the task that wrote the code, and the release held none of it.
+
 ## 0.16.0 (2027-01-01)
 
 A delivery went wrong: a reviewer refused good work three times, a test was

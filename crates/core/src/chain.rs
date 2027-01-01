@@ -64,6 +64,10 @@ struct Plan {
     #[serde(default)]
     title: Option<String>,
     tasks: Vec<Task>,
+    /// Asked by the lead: the tasks do not need one another and may be done
+    /// at the same time.
+    #[serde(default)]
+    parallel: bool,
     #[serde(default)]
     checks: Vec<String>,
     #[serde(default)]
@@ -112,7 +116,8 @@ fn delegate_spec(config: &Config, skill_names: &[&str]) -> ToolSpec {
         task["skills"] = json!({"type": "array", "items": {"type": "string", "enum": skill_names}, "description": "Skills the developer must follow for this task"});
     }
     let mut properties = json!({
-        "tasks": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": task, "required": ["title", "brief"]}},
+        "tasks": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": task, "required": ["title", "brief"]}, "description": "Done one after the other, in this order: a task finds in the files what the ones before it did"},
+        "parallel": {"type": "boolean", "description": "True only when no task needs what another one writes: the tasks are then done at the same time, each on the files it names, which must all differ. Never true when a task builds, tests, commits or delivers the work of another: it would run before that work exists. Default false."},
         "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that prove the result, run from the working directory"},
         "criteria": {"type": "array", "items": {"type": "string"}, "description": "What must be true at the end"},
         "pages": {"type": "array", "items": {"type": "string"}, "description": "When the project has pages Serge Code photographs: the ones this work can alter, written exactly as the project's preview lists them. Only those are photographed again and looked at; the others are kept as they were. Give an empty list when no page can change (a document, a script, a file no page uses). Leave it out when any page may change, for instance after a change to a shared stylesheet that is not confined to one place."},
@@ -669,8 +674,10 @@ impl Delegation<'_> {
         let outline: Vec<String> = plan.tasks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t.title)).collect();
 
         let mut workers: Vec<Worker> = Vec::new();
-        // Tasks that name different files are done at the same time; the others one after the other.
-        let together = total > 1 && disjoint(&plan.tasks);
+        // One after the other, in the order given, so that a task finds what
+        // the ones before it did. At the same time only when the lead says
+        // that no task needs another, and each names files of its own.
+        let together = total > 1 && plan.parallel && disjoint(&plan.tasks);
         // Who gets each task: the model and the effort the lead asked for, when they are among the choices.
         let given: Vec<(String, Option<String>)> = plan
             .tasks
@@ -710,6 +717,9 @@ impl Delegation<'_> {
             }
             if total > 1 {
                 brief.push_str(&format!("\nThe whole work is split into these tasks; you do only number {}:\n{}\n", index + 1, outline.join("\n")));
+            }
+            if total > 1 && !together && index > 0 {
+                brief.push_str("\nThe tasks before yours are finished: their work is in the files, not committed unless one of them was asked to commit.\n");
             }
             if together {
                 brief.push_str("\nOther developers work at the same time on the other tasks: touch only the files of your task.\n");
@@ -1245,7 +1255,7 @@ mod tests {
     async fn tasks_on_different_files_are_done_at_the_same_time() {
         let dir = repo();
         // Each developer waits a second: together they take one second, not two.
-        let plan = r#"{"tasks":[{"title":"A","brief":"wait","files":["a.txt"]},{"title":"B","brief":"wait","files":["b.txt"]}]}"#;
+        let plan = r#"{"parallel":true,"tasks":[{"title":"A","brief":"wait","files":["a.txt"]},{"title":"B","brief":"wait","files":["b.txt"]}]}"#;
         let provider = Arc::new(Scripted::new(vec![
             call("l1", "delegate", plan),
             call("d1", "run_command", r#"{"command":"sleep 1"}"#),
@@ -1263,6 +1273,33 @@ mod tests {
         assert!(disjoint(&[Task { title: "a".into(), brief: "".into(), files: vec!["x".into()], model: None, effort: None, skills: vec![] }]));
         let same = |f: &str| Task { title: "t".into(), brief: "".into(), files: vec![f.into()], model: None, effort: None, skills: vec![] };
         assert!(!disjoint(&[same("x"), same("./x")]));
+    }
+
+    /// What happened on 2027-01-01: a task that built and committed ran at
+    /// the same time as the task that wrote the code, because their files
+    /// differed. The build held none of the code.
+    #[tokio::test]
+    async fn tasks_are_done_in_order_unless_the_lead_says_they_do_not_need_one_another() {
+        let dir = repo();
+        let plan = r#"{"tasks":[{"title":"Code","brief":"write it","files":["code.txt"]},{"title":"Build","brief":"build it","files":["build.txt"]}]}"#;
+        let provider = Arc::new(Scripted::new(vec![
+            call("l1", "delegate", plan),
+            call("d1", "run_command", r#"{"command":"sleep 0.5; echo written > code.txt"}"#),
+            say("Code written."),
+            call("d2", "run_command", r#"{"command":"cp code.txt build.txt"}"#),
+            say("Built."),
+            call("r1", "submit_review", r#"{"approved":true,"remarks":[]}"#),
+            say("Done."),
+        ]));
+        let chain = chain(dir.path(), provider.clone(), Access::Full);
+        let mut history = vec![Message::user("Write the code, then build it")];
+        let outcome = run_chain(&chain, &mut history, &Recorder::default()).await;
+        assert_eq!(outcome.reason, EndReason::Done);
+        // The build was made from the code: the second task started after the first had finished.
+        assert_eq!(std::fs::read_to_string(dir.path().join("build.txt")).unwrap(), "written\n");
+        let requests = provider.requests.lock().unwrap();
+        assert!(matches!(&requests[3].messages[1], Message::User { content, .. } if content.contains("you do only number 2") && content.contains("The tasks before yours are finished")));
+        assert!(requests[0].tools.iter().any(|t| t.name == "delegate" && t.parameters["properties"]["parallel"]["description"].as_str().unwrap().contains("Never true when a task builds")));
     }
 
     #[tokio::test]

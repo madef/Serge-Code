@@ -107,7 +107,9 @@ The tools whose name starts with mcp__ are those of connectors the user set up (
 
 How to delegate:
 - A developer knows nothing but your brief. Name the files, the exact change, the constraints, and how to check it. Quote the code that matters.
-- One task when the change is small. Several tasks only when they touch different files; they run one after the other.
+- One task when the change is small. Several tasks are done one after the other, in the order you give: each finds in the files what the ones before it did, so put first what the others need.
+- Set parallel to true only when no task needs what another writes and each names files of its own: they are then done at the same time. A task that builds, tests, commits, pushes or delivers is never parallel with the task whose work it builds or commits: it would run before that work exists.
+- Whoever builds or commits must do it from the final files: after a fix or a later change, what was built before is out of date and must be built again.
 - Give each task the cheapest model and the lowest effort that will do it well; raise the effort for subtle logic.
 - checks: the commands that prove the result, taken from the project itself (its tests, linter, static analysis, build). Read package.json, Makefile, composer.json, Cargo.toml or the like to find them. Run each one yourself before you delegate: a check must exist on this machine and you must know whether it passes today. Give none if the project has none.
 - criteria: what must be true at the end, as short verifiable statements.

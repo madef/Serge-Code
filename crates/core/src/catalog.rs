@@ -81,8 +81,19 @@ const MODELS: &[ModelInfo] = &[
 /// The context window assumed for a model the catalogue does not know.
 pub const UNKNOWN_CONTEXT: u64 = 128_000;
 
+/// The context windows the providers themselves announced, for the models
+/// the catalogue does not know (those of OpenRouter, of a local server).
+static LEARNED: std::sync::RwLock<std::collections::BTreeMap<String, u64>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Keeps the context window a provider announced for one of its models.
+pub fn learn_context(reference: &str, tokens: u64) {
+    if tokens > 0 {
+        LEARNED.write().unwrap().insert(reference.to_string(), tokens);
+    }
+}
+
 pub fn context(reference: &str) -> u64 {
-    lookup(reference).map(|m| m.context).unwrap_or(UNKNOWN_CONTEXT)
+    lookup(reference).map(|m| m.context).or_else(|| LEARNED.read().unwrap().get(reference).copied()).unwrap_or(UNKNOWN_CONTEXT)
 }
 
 /// The models of the catalogue for one provider, by its name in the configuration.
@@ -133,6 +144,16 @@ pub fn fit_effort(reference: &str, effort: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_the_catalogue_does_not_know_has_the_size_its_provider_tells() {
+        assert_eq!(context("openrouter/somebody/some-model"), UNKNOWN_CONTEXT);
+        learn_context("openrouter/somebody/some-model", 1_000_000);
+        assert_eq!(context("openrouter/somebody/some-model"), 1_000_000);
+        // What the catalogue knows is not replaced.
+        learn_context("mistral/mistral-5-flash", 5);
+        assert_eq!(context("mistral/mistral-5-flash"), 1_000_000);
+    }
 
     #[test]
     fn cost_counts_cached_input_at_a_tenth() {

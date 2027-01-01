@@ -118,6 +118,7 @@ impl Service {
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
         crate::site::start(&self).await;
+        tokio::spawn(self.clone().learn_contexts());
         if self.shared.config.read().unwrap().remote.open {
             if let Err(error) = crate::remote::host::open(&self, false, Default::default()).await {
                 tracing::error!("remote access could not be opened: {error:#}");
@@ -228,8 +229,33 @@ impl Service {
         }
     }
 
+    /// Asks the providers how much the models the catalogue does not know
+    /// can read at once. Without it such a model is taken for a small one,
+    /// and its conversation is summarized long before it has to be.
+    pub(crate) async fn learn_contexts(self: Arc<Self>) {
+        let providers = self.shared.config.read().unwrap().providers.clone();
+        for (name, provider) in providers {
+            if provider.models.iter().all(|model| crate::catalog::lookup(&format!("{name}/{model}")).is_some()) {
+                continue;
+            }
+            match crate::provider::list_models(&self.shared.paths, &name, &provider).await {
+                Ok(listed) => Self::learn(&name, &listed),
+                Err(error) => tracing::warn!("{name}: the size of its models could not be asked: {error:#}"),
+            }
+        }
+    }
+
+    fn learn(provider: &str, listed: &[crate::provider::Listed]) {
+        for model in listed {
+            if let Some(context) = model.context {
+                crate::catalog::learn_context(&format!("{provider}/{}", model.id), context);
+            }
+        }
+    }
+
     /// The models a provider lists, with what the catalogue knows of each.
     fn describe(provider: &str, listed: Vec<crate::provider::Listed>) -> Vec<Value> {
+        Self::learn(provider, &listed);
         let mut models: Vec<Value> = listed
             .into_iter()
             .map(|model| {

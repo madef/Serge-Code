@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1 (2027-01-01)
+
+- A model the catalogue does not know (every model of OpenRouter, those of a
+  local server) was taken for a 128,000-token one, so its conversation was
+  summarized again and again long before it had to be: a developer on a
+  1,000,000-token model lost its place every few minutes. The service now
+  asks the provider how much each such model reads, at its start and each
+  time the models of a provider are listed.
+
 ## 0.9.0 (2027-01-01)
 
 - Watches: a model that depends on something not ready yet (a version to be

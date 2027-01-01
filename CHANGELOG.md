@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.16.0 (2027-01-01)
+
+A delivery went wrong: a reviewer refused good work three times, a test was
+deleted to please it, and `main` was rewritten with a forced push. Four
+causes, all in Serge Code.
+
+- The reviewer is shown what the work changed, and nothing else. What it is
+  compared with now holds the files Git does not know yet: a new file left
+  by an earlier delegation of the same turn was shown to the next reviewer
+  as that delegation's work once it was committed, and the rest of the
+  earlier work was not shown at all. A file Git did not know that a
+  developer changes, or deletes, is shown too; it was invisible. The user's
+  index is not touched. Files over 4 MB that Git does not know are named
+  when they appear or change, not copied.
+- The reviewer and the lead are told where the repository stands: the
+  branch, the commits made during the work with the files each holds, what
+  is not committed, what is not pushed, and whether the history was
+  rewritten. A reviewer only reads: it used to refuse a delivery because it
+  could not check the commit and the push.
+- A verdict separates what must be fixed (`remarks`) from what would only be
+  better (`suggestions`). Nobody is sent to work on a suggestion; the lead
+  reads them. A verdict that holds only suggestions is an approval. The
+  `review` event carries `suggestions`.
+- The reviewer judges the step it is given. A lead that does a request in
+  several delegations had its first one refused because the rest of the
+  request was not done yet.
+- A forced push, the removal of a remote branch or tag, and the amendment of
+  a commit that is already pushed are put to the user before the command
+  runs, whoever asks for it, developers included. Refused, or with nobody to
+  ask, the command is not run and the model is told to add a commit instead.
+  The developers are told never to rewrite what is pushed to answer a
+  remark, and to say so when a remark is wrong.
+- An empty answer of a model no longer ends the turn at once: the request is
+  sent again, twice at most.
+
 ## 0.15.0 (2027-01-01)
 
 - Connectors: Serge Code speaks to MCP servers (Streamable HTTP) and hands

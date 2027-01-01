@@ -426,7 +426,14 @@ pub enum EventKind {
     Report { text: String, model: String, exchanges: u32 },
     /// Text written by a member of the team other than the lead: detail, not conversation.
     AgentText { role: String, text: String },
-    Review { approved: bool, remarks: Vec<String> },
+    /// `remarks` must be fixed before the work is handed over; `suggestions`
+    /// would only make it better, and nobody is sent to act on them.
+    Review {
+        approved: bool,
+        remarks: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        suggestions: Vec<String>,
+    },
     /// A command of the project run to check the work.
     Check {
         command: String,

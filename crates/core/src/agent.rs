@@ -158,6 +158,9 @@ pub fn answer_handoff(history: &mut Vec<Message>, calls: &[ToolCall], index: usi
     }
 }
 
+/// How many times a request whose answer came back empty is sent again.
+const EMPTY_RETRIES: u32 = 2;
+
 /// Runs a turn. `history` already ends with the user's message; the model's
 /// messages and the tool results are appended to it.
 pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) -> Outcome {
@@ -169,6 +172,8 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
     let mut measured = turn.start_tokens;
     // A summary that failed is not asked for again at every step of the turn.
     let mut summarize = true;
+    // Answers in a row with neither text nor tool call.
+    let mut empty = 0;
     for _ in 0..turn.max_steps.max(1) {
         if let Some(compaction) = turn.compaction.as_ref().filter(|_| summarize) {
             let size = measured.max(estimate_tokens(history));
@@ -227,9 +232,15 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
         // An answer with neither text nor tool call is not kept: providers
         // refuse a conversation that holds one, and every later turn would fail.
         if answer.tool_calls.is_empty() && answer.content.trim().is_empty() {
+            // It happens now and then for no reason: the same request is sent again, twice at most.
+            empty += 1;
+            if empty <= EMPTY_RETRIES {
+                continue;
+            }
             sink.event(EventKind::Error { message: "the model returned an empty answer".into() });
             return Outcome { summary_usage, context_tokens: measured, ..Outcome::ended(EndReason::Error, usage) };
         }
+        empty = 0;
         history.push(Message::Assistant { content: answer.content.clone(), tool_calls: answer.tool_calls.clone(), raw: answer.raw.clone() });
         if answer.tool_calls.is_empty() {
             sink.checkpoint(history);

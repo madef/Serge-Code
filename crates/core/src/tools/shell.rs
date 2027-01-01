@@ -143,10 +143,114 @@ async fn follow(tap: std::path::PathBuf, counting: Arc<Mutex<Counting>>, over: C
     }
 }
 
+/// What a command would do to work that is already published, when it
+/// would: the words put to the user before it runs.
+#[derive(Debug, PartialEq)]
+pub enum Rewrite {
+    /// `git push` told to replace what the remote holds.
+    ForcedPush,
+    /// `git push` told to remove a branch or a tag of the remote.
+    RemoteDelete,
+    /// `git commit --amend`: asked only when the commit is already pushed.
+    Amend,
+}
+
+/// The Git commands of a shell text that replace or remove published work.
+/// Read from the words of the command: it catches a model's mistake, not
+/// somebody who hides what they run.
+pub fn rewrites(command: &str) -> Vec<(Rewrite, String)> {
+    let mut found = Vec::new();
+    // A commit made earlier in the same text: what is amended after it is not published yet.
+    let mut committed = false;
+    for simple in command.split(['\n', ';', '&', '|', '(', ')', '{', '}', '`']) {
+        let words: Vec<String> = simple.split_whitespace().map(|word| word.trim_matches(|c| c == '"' || c == '\'').to_string()).collect();
+        let Some(start) = words.iter().position(|word| word == "git" || word.ends_with("/git")) else {
+            continue;
+        };
+        // Git's own options come before the name of the command.
+        let mut rest = words[start + 1..].iter();
+        let mut name = None;
+        while let Some(word) = rest.next() {
+            if matches!(word.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+                rest.next();
+            } else if !word.starts_with('-') {
+                name = Some(word.as_str());
+                break;
+            }
+        }
+        let arguments: Vec<&str> = rest.map(String::as_str).collect();
+        let short = |letter: char| arguments.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letter));
+        let what = match name {
+            Some("push") => {
+                let refs = || arguments.iter().filter(|a| !a.starts_with('-'));
+                if short('f') || arguments.iter().any(|a| *a == "--force" || a.starts_with("--force-with-lease") || *a == "--mirror") || refs().any(|a| a.starts_with('+')) {
+                    Some(Rewrite::ForcedPush)
+                } else if short('d') || arguments.contains(&"--delete") || refs().skip(1).any(|a| a.starts_with(':')) {
+                    Some(Rewrite::RemoteDelete)
+                } else {
+                    None
+                }
+            }
+            Some("commit") if arguments.contains(&"--amend") => (!committed).then_some(Rewrite::Amend),
+            Some("commit") => {
+                committed = true;
+                None
+            }
+            _ => None,
+        };
+        if let Some(what) = what {
+            found.push((what, words[start..].join(" ")));
+        }
+    }
+    found
+}
+
+/// Puts to the user a command that would replace or remove published work.
+/// `None`: the command may run. Otherwise what the model is told instead.
+pub async fn guard(ctx: &ToolContext, command: &str) -> Option<ToolOutput> {
+    let mut asked = Vec::new();
+    for (what, line) in rewrites(command) {
+        if what == Rewrite::Amend {
+            // Amending a commit nobody else has is nobody's business.
+            let published = tokio::process::Command::new("git").args(["branch", "-r", "--contains", "HEAD"]).current_dir(&ctx.cwd).stdin(Stdio::null()).stderr(Stdio::null()).output().await;
+            if !published.is_ok_and(|out| out.status.success() && !out.stdout.iter().all(u8::is_ascii_whitespace)) {
+                continue;
+            }
+        }
+        asked.push((what, line));
+    }
+    let (what, line) = asked.into_iter().next()?;
+    const INSTEAD: &str = "Do not get around it: keep what is published and add a new commit on top, or report that you could not.";
+    let Some(asker) = &ctx.asker else {
+        return Some(ToolOutput::error(format!("`{line}` would replace or remove work that is already published: that needs the user's agreement, and there is nobody to ask here. {INSTEAD}")));
+    };
+    let french = crate::prompt::language() == Some("French");
+    let shown = first_line(&line, 300);
+    let (yes, no) = if french { ("Oui", "Non") } else { ("Yes", "No") };
+    let question = match (&what, french) {
+        (Rewrite::ForcedPush, true) => format!("Serge Code veut forcer un envoi : « {shown} ». Cela remplace des commits déjà publiés sur le dépôt distant. D'accord ?"),
+        (Rewrite::ForcedPush, false) => format!("Serge Code wants to force a push: \"{shown}\". It replaces commits already published on the remote. Agreed?"),
+        (Rewrite::RemoteDelete, true) => format!("Serge Code veut supprimer une branche ou une étiquette du dépôt distant : « {shown} ». D'accord ?"),
+        (Rewrite::RemoteDelete, false) => format!("Serge Code wants to remove a branch or a tag of the remote: \"{shown}\". Agreed?"),
+        (Rewrite::Amend, true) => format!("Serge Code veut réécrire un commit déjà publié : « {shown} ». Il faudra ensuite forcer l'envoi pour le publier. D'accord ?"),
+        (Rewrite::Amend, false) => format!("Serge Code wants to rewrite a commit that is already published: \"{shown}\". Publishing it will then take a forced push. Agreed?"),
+    };
+    match asker.ask(&question, &[yes.to_string(), no.to_string()]).await {
+        Some(answer) if answer == yes => None,
+        Some(answer) if answer == no => Some(ToolOutput::error(format!("the user refused `{line}`: nothing was run. {INSTEAD}"))),
+        // Anything else is the user's own words: nothing is run, and the model reads them.
+        Some(answer) => Some(ToolOutput::error(format!("the user did not agree to `{line}` and answered: {answer}\nNothing was run."))),
+        None => Some(ToolOutput::error("the user did not answer: the work was stopped")),
+    }
+}
+
 pub async fn run_command(ctx: &ToolContext, args: &Value, cancel: &CancellationToken) -> ToolOutput {
     let Some(command) = text_arg(args, &["command", "cmd"]) else {
         return ToolOutput::error("missing \"command\"");
     };
+    if let Some(refused) = guard(ctx, command).await {
+        return refused;
+    }
     // A day at most: beyond, a number is a mistake, and the wait could not be computed.
     let timeout = Duration::from_secs(args["timeout_seconds"].as_u64().filter(|t| *t > 0).unwrap_or(DEFAULT_TIMEOUT).min(86_400));
     let mut launcher = launcher(ctx);
@@ -281,6 +385,112 @@ mod tests {
         std::fs::write(dir.path().join("f.txt"), "one\ntwo\n").unwrap();
         let out = run_command(&ctx, &json!({"command": "tail -1 f.txt; echo x | grep -q y"}), &CancellationToken::new()).await;
         assert!(!out.ok && out.content.contains("exit code 1") && out.content.contains("two"), "{}", out.content);
+    }
+
+    #[test]
+    fn a_forced_push_is_told_from_an_ordinary_one() {
+        let kinds = |command: &str| rewrites(command).into_iter().map(|(what, _)| what).collect::<Vec<_>>();
+        for forced in [
+            "git push --force-with-lease origin main",
+            "set -e\ncd android && ./gradlew assembleDebug\ngit add -A && git commit --no-edit -q && git push -f",
+            "git -C /somewhere push origin +main",
+            "git push --force-with-lease=main:abc origin main",
+            "/usr/bin/git push -uf origin main",
+            "git push --mirror",
+        ] {
+            assert!(kinds(forced).contains(&Rewrite::ForcedPush), "{forced}");
+        }
+        assert_eq!(kinds("git push origin --delete old"), [Rewrite::RemoteDelete]);
+        assert_eq!(kinds("git push origin :old"), [Rewrite::RemoteDelete]);
+        assert_eq!(kinds("git commit --amend --no-edit && git push origin main"), [Rewrite::Amend]);
+        assert!(kinds("git commit -qm new && git commit --amend --no-edit").is_empty());
+        for plain in [
+            "git push origin main",
+            "git push -u origin main",
+            "git push --follow-tags",
+            "git commit -m 'never push --force here'",
+            "git log --format=%f -n 3",
+            "echo git push; grep -rn -- --force docs",
+            "git fetch --force origin",
+        ] {
+            assert!(kinds(plain).is_empty(), "{plain}");
+        }
+    }
+
+    struct Answers(&'static str, Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Asker for Answers {
+        async fn authorize(&self, _folder: &std::path::Path, _path: &std::path::Path) -> bool {
+            false
+        }
+
+        async fn ask(&self, question: &str, _options: &[String]) -> Option<String> {
+            self.1.lock().unwrap().push(question.to_string());
+            Some(self.0.to_string())
+        }
+    }
+
+    /// A repository with one commit pushed to a remote of its own.
+    fn pushed() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (remote, work) = (dir.path().join("remote.git"), dir.path().join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |folder: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "init.defaultBranch=main"]).args(args).current_dir(folder).output().unwrap();
+            assert!(status.status.success(), "{args:?}: {}", String::from_utf8_lossy(&status.stderr));
+        };
+        git(dir.path(), &["init", "-q", "--bare", "remote.git"]);
+        git(&work, &["init", "-q"]);
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-qm", "one"]);
+        git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&work, &["push", "-q", "-u", "origin", "main"]);
+        (dir, work)
+    }
+
+    #[tokio::test]
+    async fn a_forced_push_waits_for_the_user_and_is_not_run_when_refused() {
+        let (_dir, work) = pushed();
+        let head = |folder: &std::path::Path, name: &str| String::from_utf8(std::process::Command::new("git").args(["rev-parse", name]).current_dir(folder).output().unwrap().stdout).unwrap();
+        let published = head(&work, "origin/main");
+        let amend = "git -c user.name=t -c user.email=t@example.org commit -q --amend -m rewritten";
+        let cancel = CancellationToken::new();
+
+        // Refused: the published commit is neither rewritten nor replaced.
+        let mut ctx = test_context(&work);
+        let no = Arc::new(Answers("No", Mutex::default()));
+        ctx.asker = Some(no.clone());
+        let out = run_command(&ctx, &json!({"command": amend}), &cancel).await;
+        assert!(!out.ok && out.content.contains("the user refused") && out.content.contains("add a new commit"), "{}", out.content);
+        assert_eq!(head(&work, "HEAD"), published);
+        let out = run_command(&ctx, &json!({"command": "git push --force-with-lease origin main"}), &cancel).await;
+        assert!(!out.ok && out.content.contains("nothing was run"), "{}", out.content);
+        assert_eq!(no.1.lock().unwrap().len(), 2);
+        assert!(no.1.lock().unwrap()[1].contains("git push --force-with-lease origin main"));
+
+        // Nobody to ask: refused too.
+        ctx.asker = None;
+        let out = run_command(&ctx, &json!({"command": "git push -f"}), &cancel).await;
+        assert!(!out.ok && out.content.contains("nobody to ask"), "{}", out.content);
+
+        // An ordinary push, and the amendment of a commit nobody has, ask nothing.
+        let yes = Arc::new(Answers("Yes", Mutex::default()));
+        ctx.asker = Some(yes.clone());
+        std::fs::write(work.join("b.txt"), "two\n").unwrap();
+        let commit = "git add -A && git -c user.name=t -c user.email=t@example.org commit -qm two";
+        let out = run_command(&ctx, &json!({"command": format!("{commit} && {amend} && git push -q origin main")}), &cancel).await;
+        assert!(out.ok, "{}", out.content);
+        assert!(yes.1.lock().unwrap().is_empty());
+
+        // Agreed: the commands run.
+        assert!(run_command(&ctx, &json!({"command": amend}), &cancel).await.ok);
+        let out = run_command(&ctx, &json!({"command": "git push -q --force-with-lease origin main"}), &cancel).await;
+        assert!(out.ok, "{}", out.content);
+        assert_eq!(yes.1.lock().unwrap().len(), 2);
+        assert_eq!(head(&work, "HEAD"), head(&work, "origin/main"));
+        assert_ne!(head(&work, "HEAD"), published);
     }
 
     #[tokio::test]

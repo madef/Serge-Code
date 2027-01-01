@@ -421,7 +421,7 @@ impl Renderer {
                     out.push(self.dim(&format!("    {short}")));
                 }
             }
-            EventKind::Review { approved, remarks } => {
+            EventKind::Review { approved, remarks, suggestions } => {
                 if *approved {
                     out.push(self.dim(&format!("  ✓ {}", t(self.lang, Msg::ReviewOk))));
                 } else {
@@ -430,6 +430,10 @@ impl Renderer {
                         let short: String = remark.lines().next().unwrap_or("").chars().take(200).collect();
                         out.push(self.dim(&format!("    - {short}")));
                     }
+                }
+                for suggestion in suggestions {
+                    let short: String = suggestion.lines().next().unwrap_or("").chars().take(200).collect();
+                    out.push(self.dim(&format!("    ~ {short}")));
                 }
             }
             EventKind::Check { command, ok, summary, tests } => {
@@ -576,9 +580,9 @@ mod tests {
         assert_eq!(r.handle(&event(1, stage)), ["◆ développeur · mistral/mistral-5-flash (high) · 1/2 Corriger le total"]);
         assert_eq!(r.handle(&event(2, EventKind::AgentText { role: "developer".into(), text: "\nChanged a.py.\nRan tests.".into() })), ["    Changed a.py."]);
         assert_eq!(r.handle(&event(3, EventKind::Check { command: "make test".into(), ok: false, summary: "exit 2".into(), tests: None })), ["  ✗ $ make test — exit 2"]);
-        let review = r.handle(&event(4, EventKind::Review { approved: false, remarks: vec!["a.py: off by one".into()] }));
+        let review = r.handle(&event(4, EventKind::Review { approved: false, remarks: vec!["a.py: off by one".into()], suggestions: vec![] }));
         assert_eq!(review, ["  ✗ relecture : à reprendre", "    - a.py: off by one"]);
-        assert_eq!(r.handle(&event(5, EventKind::Review { approved: true, remarks: vec![] })), ["  ✓ relecture : accord"]);
+        assert_eq!(r.handle(&event(5, EventKind::Review { approved: true, remarks: vec![], suggestions: vec!["a.py: a test of the empty list would help".into()] })), ["  ✓ relecture : accord", "    ~ a.py: a test of the empty list would help"]);
     }
 
     #[test]

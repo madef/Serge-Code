@@ -254,10 +254,13 @@ fn tell(number: usize, of: usize, exchange: &Exchange, all: &[Event], legacy: &m
                 }
                 out.push('\n');
             }
-            EventKind::Review { approved, remarks } => {
+            EventKind::Review { approved, remarks, suggestions } => {
                 out.push_str(&format!("{at}verdict of the {actor}: {}\n", if *approved { "approved" } else { "NOT approved" }));
                 for remark in remarks {
                     out.push_str(&format!("    - {}\n", shorten(remark, detail.cap)));
+                }
+                for suggestion in suggestions {
+                    out.push_str(&format!("    - suggestion, not blocking: {}\n", shorten(suggestion, detail.cap)));
                 }
             }
             EventKind::Watching { watch } => out.push_str(&format!(
@@ -375,7 +378,7 @@ mod tests {
             EventKind::AgentText { role: "developer".into(), text: "Colours changed.".into() },
             EventKind::Check { command: "test -f index.html".into(), ok: true, summary: String::new(), tests: None },
             EventKind::Stage { role: "reviewer".into(), title: String::new(), model: "a/small".into(), effort: None },
-            EventKind::Review { approved: false, remarks: vec!["index.html: the title is cut".into()] },
+            EventKind::Review { approved: false, remarks: vec!["index.html: the title is cut".into()], suggestions: vec![] },
             EventKind::Changes { stat: " index.html | 4 ++--\n".into() },
             EventKind::ToolCall { call_id: "c3".into(), name: "read_file".into(), summary: "read index.html".into(), role: None },
             EventKind::AssistantText { text: "The page is restyled.".into() },

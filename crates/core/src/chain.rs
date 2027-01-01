@@ -141,7 +141,8 @@ fn review_spec() -> ToolSpec {
         description: "Give your verdict on the change. Call it once, at the end.",
         parameters: json!({"type": "object", "properties": {
             "approved": {"type": "boolean", "description": "True only if the change can go to the user as it is"},
-            "remarks": {"type": "array", "items": {"type": "string"}, "description": "One remark per problem: the file, the problem, what to do instead. Empty when approved."}
+            "remarks": {"type": "array", "items": {"type": "string"}, "description": "Only what must be fixed before the change goes to the user. One remark per problem: the file, the problem, what to do instead. Empty when approved."},
+            "suggestions": {"type": "array", "items": {"type": "string"}, "description": "What would be better but does not prevent the change from going to the user, and what you could not verify. Nobody is sent to act on them: the lead reads them."}
         }, "required": ["approved", "remarks"]}),
     }
 }
@@ -186,24 +187,83 @@ async fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// The state of the working tree before the developers touch it.
-struct Baseline {
-    /// A commit holding the tracked files as they were, uncommitted changes included.
-    commit: Option<String>,
-    untracked: Vec<String>,
+/// Git working on an index of its own, so that the user's is never touched.
+/// `input` is what the command reads.
+async fn git_aside(top: &Path, index: &Path, args: &[&str], input: &[u8]) -> Option<String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("git").args(args).current_dir(top).env("GIT_INDEX_FILE", index).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    stdin.write_all(input).await.ok()?;
+    drop(stdin);
+    let output = child.wait_with_output().await.ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-async fn baseline(cwd: &Path) -> Option<Baseline> {
-    if git(cwd, &["rev-parse", "--is-inside-work-tree"]).await?.trim() != "true" {
-        return None;
+/// A file Git does not know that is too big to be copied into the
+/// repository for a comparison: only whether it changed is known.
+#[derive(Debug, Clone, PartialEq)]
+struct Large {
+    path: String,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Beyond this size a file Git does not know is not copied into the
+/// repository's objects: a command may have left a file of several gigabytes.
+const LARGE: u64 = 4 * 1024 * 1024;
+
+/// The files of the working tree at one moment: those Git follows as they
+/// are on disk, and those it does not know yet, which a `git stash` leaves
+/// out. Comparing two of them shows what was done in between and nothing
+/// else, whether or not it was committed meanwhile.
+struct Snapshot {
+    /// The top of the repository: every path is told from there.
+    top: std::path::PathBuf,
+    /// A Git tree holding the files.
+    tree: String,
+    large: Vec<Large>,
+    /// The commit the branch was at.
+    head: Option<String>,
+}
+
+async fn snapshot(cwd: &Path) -> Option<Snapshot> {
+    static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let top = std::path::PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"]).await?.trim_end_matches('\n'));
+    let folder = std::path::PathBuf::from(git(&top, &["rev-parse", "--absolute-git-dir"]).await?.trim_end_matches('\n'));
+    // A copy of the user's index: Git then reads again only the files that changed.
+    let index = folder.join(format!("serge-code-index-{}-{}", std::process::id(), TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    if let Some(current) = git(&top, &["rev-parse", "--git-path", "index"]).await {
+        let _ = tokio::fs::copy(top.join(current.trim_end_matches('\n')), &index).await;
     }
-    // `stash create` writes a commit object and changes nothing else.
-    let mut commit = git(cwd, &["stash", "create"]).await.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    if commit.is_none() {
-        commit = git(cwd, &["rev-parse", "HEAD"]).await.map(|s| s.trim().to_string());
+    let mut small = Vec::new();
+    let mut large = Vec::new();
+    for path in git(&top, &["ls-files", "--others", "--exclude-standard", "-z"]).await.unwrap_or_default().split('\0') {
+        if path.is_empty() || is_artefact(path) {
+            continue;
+        }
+        // A folder listed as one thing is another repository: not ours to read.
+        let Some(about) = tokio::fs::symlink_metadata(top.join(path)).await.ok().filter(|about| !about.is_dir()) else {
+            continue;
+        };
+        if about.is_file() && about.len() > LARGE {
+            large.push(Large { path: path.to_string(), size: about.len(), modified: about.modified().ok() });
+        } else {
+            small.extend_from_slice(path.as_bytes());
+            small.push(0);
+        }
     }
-    let untracked = untracked(cwd).await;
-    Some(Baseline { commit, untracked })
+    let taken = async {
+        git_aside(&top, &index, &["add", "-u"], b"").await?;
+        if !small.is_empty() {
+            git_aside(&top, &index, &["update-index", "--add", "-z", "--stdin"], &small).await?;
+        }
+        git_aside(&top, &index, &["write-tree"], b"").await
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&index).await;
+    let _ = tokio::fs::remove_file(index.with_extension("lock")).await;
+    let head = git(&top, &["rev-parse", "--verify", "-q", "HEAD"]).await.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Some(Snapshot { tree: taken?.trim().to_string(), top, large, head })
 }
 
 /// The first bytes of a regular file, at most `limit` of them.
@@ -224,30 +284,103 @@ fn is_artefact(path: &str) -> bool {
     path.split('/').any(|part| FOLDERS.contains(&part)) || path.ends_with(".pyc") || path.ends_with(".pyo") || path.ends_with(".DS_Store")
 }
 
-async fn untracked(cwd: &Path) -> Vec<String> {
-    git(cwd, &["ls-files", "--others", "--exclude-standard"]).await.map(|out| out.lines().filter(|path| !is_artefact(path)).map(str::to_string).collect()).unwrap_or_default()
-}
-
-/// What changed since the baseline: a short summary and the full diff.
-async fn changes(cwd: &Path, base: &Baseline) -> (String, String) {
-    let (mut stat, mut diff) = (String::new(), String::new());
-    if let Some(commit) = &base.commit {
-        stat = git(cwd, &["diff", "--stat", commit]).await.unwrap_or_default();
-        diff = git(cwd, &["diff", commit]).await.unwrap_or_default();
+/// What changed in the files since `base`: a short summary and the full diff.
+async fn changes(cwd: &Path, base: &Snapshot) -> (String, String) {
+    let Some(now) = snapshot(cwd).await else {
+        return (String::new(), String::new());
+    };
+    // A big file that was there and did not change is no part of the work,
+    // even if it was committed meanwhile.
+    let same: Vec<String> = base.large.iter().filter(|before| now.large.contains(before) || unchanged(&base.top, before)).map(|before| format!(":(exclude,top,literal){}", before.path)).collect();
+    let mut stat = String::new();
+    let mut diff = String::new();
+    for (text, option) in [(&mut stat, "--stat"), (&mut diff, "--patch")] {
+        let mut args = vec!["diff", option, base.tree.as_str(), now.tree.as_str(), "--", "."];
+        args.extend(same.iter().map(String::as_str));
+        *text = git(&base.top, &args).await.unwrap_or_default();
     }
-    for file in untracked(cwd).await {
-        if base.untracked.contains(&file) {
-            continue;
-        }
-        stat.push_str(&format!(" {file} (new file)\n"));
-        // Only the beginning is read: a command may have left a file of several gigabytes.
-        let content = match read_start(&cwd.join(&file), 80_000).await {
+    for file in &now.large {
+        let what = match base.large.iter().find(|before| before.path == file.path) {
+            Some(before) if before == file => continue,
+            Some(_) => "changed",
+            None => "new file",
+        };
+        stat.push_str(&format!(" {} ({what})\n", file.path));
+        // Only the beginning is read.
+        let content = match read_start(&base.top.join(&file.path), 80_000).await {
             Some(bytes) if !bytes.iter().take(8192).any(|b| *b == 0) => String::from_utf8_lossy(&bytes).chars().take(20_000).collect(),
             _ => "[binary or unreadable]".to_string(),
         };
-        diff.push_str(&format!("\n--- new file: {file} ---\n{content}\n"));
+        diff.push_str(&format!("\n--- {what}: {} ---\n{content}\n", file.path));
+    }
+    for before in &base.large {
+        if tokio::fs::symlink_metadata(base.top.join(&before.path)).await.is_err() {
+            stat.push_str(&format!(" {} (deleted)\n", before.path));
+            diff.push_str(&format!("\n--- deleted: {} ---\n", before.path));
+        }
     }
     (stat, diff)
+}
+
+/// True when a big file is on disk as it was.
+fn unchanged(top: &Path, before: &Large) -> bool {
+    std::fs::symlink_metadata(top.join(&before.path)).map(|about| about.len() == before.size && about.modified().ok() == before.modified).unwrap_or(false)
+}
+
+/// What the reviewer and the lead cannot see in a diff and must not have to
+/// guess: the branch, the commits this work made, what is left uncommitted,
+/// and whether the branch is where its remote one is.
+async fn repository_state(base: &Snapshot) -> String {
+    let top = &base.top;
+    let mut text = String::new();
+    let branch = git(top, &["branch", "--show-current"]).await.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    text.push_str(&format!("- Branch: {}\n", branch.as_deref().unwrap_or("none (detached HEAD)")));
+    let head = git(top, &["rev-parse", "--verify", "-q", "HEAD"]).await.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    match (&base.head, &head) {
+        (before, now) if before == now => text.push_str("- Commits made during this work: none\n"),
+        (Some(before), Some(_)) => {
+            if git(top, &["merge-base", "--is-ancestor", before, "HEAD"]).await.is_none() {
+                let was = git(top, &["log", "-1", "--format=%h %s", before]).await.unwrap_or_default();
+                text.push_str(&format!("- HISTORY REWRITTEN during this work: the commit the branch was at when it started ({}) is no longer part of it (amended, rebased or reset).\n", was.trim()));
+            }
+            let range = format!("{before}..HEAD");
+            let made = git(top, &["log", "--format=%h %s", "--stat", "--stat-width=100", "-n", "20", &range]).await.unwrap_or_default();
+            text.push_str(&format!("- Commits made during this work, with the files each holds:\n{}\n", indent(made.trim_end())));
+        }
+        (None, Some(_)) => {
+            let made = git(top, &["log", "--format=%h %s", "-n", "20"]).await.unwrap_or_default();
+            text.push_str(&format!("- Commits made during this work (the first of the repository):\n{}\n", indent(made.trim_end())));
+        }
+        _ => {}
+    }
+    let left = git(top, &["status", "--short"]).await.unwrap_or_default();
+    let left: Vec<&str> = left.lines().filter(|line| !is_artefact(line.get(3..).unwrap_or(""))).collect();
+    if left.is_empty() {
+        text.push_str("- Not committed: nothing, the working tree is clean\n");
+    } else {
+        let more = if left.len() > 60 { format!("\n  … and {} more", left.len() - 60) } else { String::new() };
+        text.push_str(&format!("- Not committed (git status --short):\n{}{more}\n", indent(&left[..left.len().min(60)].join("\n"))));
+    }
+    match git(top, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).await.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(upstream) => {
+            let counts = git(top, &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]).await.unwrap_or_default();
+            let mut counts = counts.split_whitespace().map(|n| n.parse::<u64>().unwrap_or(0));
+            let (behind, ahead) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
+            let place = match (behind, ahead) {
+                (0, 0) => "at the same commit: everything committed is pushed".to_string(),
+                (0, ahead) => format!("{ahead} commit(s) of the branch are not pushed"),
+                (behind, 0) => format!("the branch is {behind} commit(s) behind it"),
+                (behind, ahead) => format!("they diverge: {ahead} commit(s) not pushed, {behind} on the remote that the branch does not have"),
+            };
+            text.push_str(&format!("- Remote branch {upstream}, as this machine last saw it: {place}\n"));
+        }
+        None => text.push_str("- Remote branch: the branch follows none\n"),
+    }
+    text
+}
+
+fn indent(text: &str) -> String {
+    text.lines().map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")
 }
 
 fn last_text(history: &[Message]) -> Option<String> {
@@ -272,6 +405,33 @@ impl CheckResult {
     /// check is wrong, not the code, and no developer can fix that.
     fn unrunnable(&self) -> bool {
         !self.ok && (self.output.starts_with("exit code 127") || self.output.starts_with("exit code 126"))
+    }
+}
+
+/// What a reviewer decided: whether the change can go to the user, what
+/// must be fixed first, and what would only be better.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Verdict {
+    approved: bool,
+    remarks: Vec<String>,
+    suggestions: Vec<String>,
+}
+
+impl Verdict {
+    fn read(arguments: &str) -> Self {
+        let verdict: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+        let list = |name: &str| -> Vec<String> {
+            verdict[name].as_array().map(|list| list.iter().map(|r| r.as_str().map(str::to_string).unwrap_or_else(|| r.to_string())).filter(|r| !r.trim().is_empty()).collect()).unwrap_or_default()
+        };
+        let (remarks, suggestions) = (list("remarks"), list("suggestions"));
+        // A verdict with remarks is not an approval, whatever the flag says;
+        // and one that names nothing to fix, only what would be better, is one.
+        let approved = remarks.is_empty() && (verdict["approved"].as_bool().unwrap_or(false) || !suggestions.is_empty());
+        Self { approved, remarks, suggestions }
+    }
+
+    fn event(&self) -> EventKind {
+        EventKind::Review { approved: self.approved, remarks: self.remarks.clone(), suggestions: self.suggestions.clone() }
     }
 }
 
@@ -338,7 +498,7 @@ impl Delegation<'_> {
     }
 
     /// Asks the reviewer. `None`: no verdict could be had.
-    async fn review(&mut self, plan: &Plan, stat: &str, diff: &str, checks: &[CheckResult], earlier: &[String]) -> Option<(bool, Vec<String>)> {
+    async fn review(&mut self, plan: &Plan, stat: &str, diff: &str, state: &str, checks: &[CheckResult], earlier: &[String]) -> Option<Verdict> {
         let role = self.chain.config.roles.reviewer_role();
         let (provider, model) = match self.chain.providers.resolve(&role.model) {
             Ok(resolved) => resolved,
@@ -350,7 +510,7 @@ impl Delegation<'_> {
         let effort = crate::config::effort_picked(plan.reviewer_effort.as_deref(), &role, &self.chain.config.roles.member("reviewer").1).map(|e| catalog::fit_effort(&role.model, &e));
         self.sink.event(EventKind::Stage { role: "reviewer".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
         let cwd = &self.chain.tools.cwd;
-        let mut input = format!("The user's request:\n{}\n\nThe lead's plan:\n", self.request);
+        let mut input = format!("The user's request, which the lead may carry out in several steps:\n{}\n\nThe lead's plan for this step, the work you judge:\n", self.request);
         for (index, task) in plan.tasks.iter().enumerate() {
             input.push_str(&format!("{}. {}: {}\n", index + 1, task.title, task.brief));
         }
@@ -366,7 +526,10 @@ impl Delegation<'_> {
         if !earlier.is_empty() {
             input.push_str(&format!("\nRemarks of the previous review; make sure they were dealt with:\n{}\n", bullet(earlier)));
         }
-        input.push_str(&format!("\nFiles changed:\n{stat}\nThe diff:\n{}", clip(diff)));
+        if !state.is_empty() {
+            input.push_str(&format!("\nState of the repository, read by Serge Code just now (you need not check it, and cannot):\n{state}"));
+        }
+        input.push_str(&format!("\nFiles this work changed:\n{stat}\nThe diff:\n{}", clip(diff)));
         let turn = Turn {
             provider,
             model,
@@ -384,15 +547,9 @@ impl Delegation<'_> {
             let outcome = run_turn(&turn, &mut history, &RoleSink { inner: self.sink, role: "reviewer" }).await;
             self.ledger.add("reviewer", &role.model, &outcome.usage);
             if let Some((calls, index)) = outcome.handoff {
-                let verdict: Value = serde_json::from_str(&calls[index].arguments).unwrap_or(Value::Null);
-                let remarks: Vec<String> = verdict["remarks"]
-                    .as_array()
-                    .map(|list| list.iter().map(|r| r.as_str().map(str::to_string).unwrap_or_else(|| r.to_string())).filter(|r| !r.trim().is_empty()).collect())
-                    .unwrap_or_default();
-                // A verdict with remarks is not an approval, whatever the flag says.
-                let approved = verdict["approved"].as_bool().unwrap_or(false) && remarks.is_empty();
-                self.sink.event(EventKind::Review { approved, remarks: remarks.clone() });
-                return Some((approved, remarks));
+                let verdict = Verdict::read(&calls[index].arguments);
+                self.sink.event(verdict.event());
+                return Some(verdict);
             }
             if outcome.reason != EndReason::Done {
                 break;
@@ -466,11 +623,12 @@ impl Delegation<'_> {
             let outcome = run_turn(&turn, &mut history, &RoleSink { inner: self.sink, role: "integrator" }).await;
             self.ledger.add("integrator", &role.model, &outcome.usage);
             if let Some((calls, index)) = outcome.handoff {
-                let verdict: Value = serde_json::from_str(&calls[index].arguments).unwrap_or(Value::Null);
-                let remarks: Vec<String> = verdict["remarks"].as_array().map(|l| l.iter().filter_map(|r| r.as_str().map(str::to_string)).filter(|r| !r.trim().is_empty()).collect()).unwrap_or_default();
-                let approved = verdict["approved"].as_bool().unwrap_or(false) && remarks.is_empty();
-                self.sink.event(EventKind::Review { approved, remarks: remarks.clone() });
-                told.push_str(&if approved { "Visual review by the integrator: the pages look right.\n".to_string() } else { format!("Visual review by the integrator: NOT approved. Remarks:\n{}\n", bullet(&remarks)) });
+                let verdict = Verdict::read(&calls[index].arguments);
+                self.sink.event(verdict.event());
+                told.push_str(&if verdict.approved { "Visual review by the integrator: the pages look right.\n".to_string() } else { format!("Visual review by the integrator: NOT approved. Remarks:\n{}\n", bullet(&verdict.remarks)) });
+                if !verdict.suggestions.is_empty() {
+                    told.push_str(&format!("Suggestions of the integrator, which do not prevent showing the pages:\n{}\n", bullet(&verdict.suggestions)));
+                }
                 return told;
             }
             if outcome.reason != EndReason::Done {
@@ -506,7 +664,7 @@ impl Delegation<'_> {
         let cwd = self.chain.tools.cwd.clone();
         let roots = self.chain.tools.roots.clone();
         let listing = skills::listing(&self.chain.tools.skills);
-        let base = baseline(&cwd).await;
+        let base = snapshot(&cwd).await;
         let total = plan.tasks.len();
         let outline: Vec<String> = plan.tasks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t.title)).collect();
 
@@ -595,7 +753,8 @@ impl Delegation<'_> {
         let mut round = 0;
         let (mut stat, mut diff);
         let mut checks: Vec<CheckResult>;
-        let mut verdict: Option<(bool, Vec<String>)> = None;
+        let mut verdict: Option<Verdict> = None;
+        let mut state = String::new();
         let mut earlier: Vec<String> = Vec::new();
         // The diff of the previous round, to see whether a fix changed anything.
         let mut reviewed: Option<String> = None;
@@ -609,11 +768,16 @@ impl Delegation<'_> {
             if self.stopped() {
                 return "Stopped by the user.".into();
             }
+            if let Some(base) = &base {
+                state = repository_state(base).await;
+            }
             if base.is_some() && stat.trim().is_empty() {
                 verdict = None;
                 break;
             }
-            let same_diff = base.is_some() && reviewed.as_deref() == Some(diff.as_str());
+            // What was reviewed is the files and where the repository stands.
+            let seen = format!("{diff}\n{state}");
+            let same_diff = base.is_some() && reviewed.as_deref() == Some(seen.as_str());
             // The same diff gets the same verdict: no second review of it.
             if !(same_diff && verdict.is_some()) {
                 let shown = if base.is_some() {
@@ -622,21 +786,21 @@ impl Delegation<'_> {
                     let reports: Vec<String> = workers.iter().map(|w| w.report.clone()).collect();
                     format!("[this folder is not a Git repository: no diff. Read the files the developers name in their reports.]\n{}", reports.join("\n\n"))
                 };
-                verdict = self.review(&plan, &stat, &shown, &checks, &earlier).await;
+                verdict = self.review(&plan, &stat, &shown, &state, &checks, &earlier).await;
                 if self.stopped() {
                     return "Stopped by the user.".into();
                 }
             }
             let failed: Vec<&CheckResult> = checks.iter().filter(|c| !c.ok && !c.unrunnable()).collect();
-            let approved = verdict.as_ref().map(|(approved, _)| *approved).unwrap_or(true);
+            let approved = verdict.as_ref().map(|verdict| verdict.approved).unwrap_or(true);
             // Stop when all is well, when the rounds are spent, or when the
             // last fix changed nothing: asking again would only cost more.
             if (approved && failed.is_empty()) || round >= rounds || (same_diff && round > 1) {
                 break;
             }
-            reviewed = Some(diff.clone());
-            let remarks = verdict.as_ref().map(|(_, remarks)| remarks.clone()).unwrap_or_default();
-            let mut fix = String::from("Your work was reviewed and checked. Fix what follows, run the checks again, then report.\n");
+            reviewed = Some(seen);
+            let remarks = verdict.as_ref().map(|verdict| verdict.remarks.clone()).unwrap_or_default();
+            let mut fix = String::from("Your work was reviewed and checked. Fix what follows, run the checks again, then report. If a remark is wrong, say why instead of obeying it. Never undo or rewrite what is already pushed to answer a remark: add a commit.\n");
             if !remarks.is_empty() {
                 fix.push_str(&format!("\nRemarks of the reviewer:\n{}\n", bullet(&remarks)));
             }
@@ -693,10 +857,13 @@ impl Delegation<'_> {
             report.push_str(&format!("{}. {title} ({}):\n{}\n\n", index + 1, worker.model, worker.report));
         }
         match &verdict {
-            Some((true, _)) => report.push_str(&format!("Review: approved at round {round}.\n")),
-            Some((false, remarks)) => report.push_str(&format!("Review: NOT approved after {round} round(s). Open remarks:\n{}\n", bullet(remarks))),
+            Some(verdict) if verdict.approved => report.push_str(&format!("Review: approved at round {round}.\n")),
+            Some(verdict) => report.push_str(&format!("Review: NOT approved after {round} round(s). Open remarks:\n{}\n", bullet(&verdict.remarks))),
             None if base.is_some() && stat.trim().is_empty() => report.push_str("Review: none, because no file was changed.\n"),
             None => report.push_str("Review: the reviewer gave no verdict.\n"),
+        }
+        if let Some(suggestions) = verdict.as_ref().map(|verdict| &verdict.suggestions).filter(|list| !list.is_empty()) {
+            report.push_str(&format!("Suggestions of the reviewer, which do not prevent handing the work over and which nobody acted on:\n{}\n", bullet(suggestions)));
         }
         if checks.is_empty() {
             report.push_str("Checks: none were given.\n");
@@ -711,7 +878,7 @@ impl Delegation<'_> {
             }
         }
         if base.is_some() {
-            report.push_str(&format!("\nFiles changed:\n{stat}\nThe diff:\n{}\n", clip(&diff)));
+            report.push_str(&format!("\nState of the repository:\n{state}\nFiles this work changed:\n{stat}\nThe diff:\n{}\n", clip(&diff)));
         } else {
             report.push_str("\nThis folder is not a Git repository: there is no diff. Read the files to verify.\n");
         }
@@ -895,13 +1062,123 @@ mod tests {
         assert!(names(3).contains(&"submit_review") && !names(3).contains(&"run_command"));
         // The reviewer sees the request, the new file and the failed check.
         let Message::User { content: review_input, .. } = &requests[3].messages[1] else { panic!("no review input") };
-        assert!(review_input.contains("Create out.txt saying good") && review_input.contains("new file: out.txt") && review_input.contains("FAILED"));
+        assert!(review_input.contains("Create out.txt saying good") && review_input.contains("out.txt") && review_input.contains("+bad") && review_input.contains("FAILED"));
         // The developer gets the remark and the failing check back.
         let Message::User { content: fix, .. } = requests[4].messages.last().unwrap() else { panic!("no fix") };
         assert!(fix.contains("it must say good") && fix.contains("grep -q good out.txt"));
         // The lead gets the whole report.
         let Message::Tool { content: report, .. } = requests[7].messages.last().unwrap() else { panic!("no report") };
-        assert!(report.contains("Review: approved at round 2") && report.contains("Check passed: $ grep -q good out.txt") && report.contains("out.txt (new file)"));
+        assert!(report.contains("Review: approved at round 2") && report.contains("Check passed: $ grep -q good out.txt") && report.contains("out.txt") && report.contains("+good") && report.contains("Not committed (git status --short):\n  ?? out.txt"));
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.org"]).args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// What happened on 2027-01-01: a first delegation left a new test file
+    /// in the working tree, a second one only had to bump a version and
+    /// commit. The reviewer of the second was shown the test file as its
+    /// work and none of the rest, had it removed, and the fix rewrote main.
+    #[tokio::test]
+    async fn a_second_delegation_is_shown_only_what_it_changed_itself() {
+        let dir = repo();
+        let feature = r#"{"tasks":[{"title":"Feature","brief":"Change README.md and add its test."}]}"#;
+        let delivery = r#"{"tasks":[{"title":"Deliver","brief":"Write VERSION, then commit everything. Touch no other file."}]}"#;
+        let provider = Arc::new(Scripted::new(vec![
+            call("l1", "delegate", feature),
+            call("d1", "write_file", r#"{"path":"feature_test.txt","content":"the test of the feature\n"}"#),
+            call("d2", "edit_file", r#"{"path":"README.md","old_string":"start","new_string":"started"}"#),
+            say("Feature done, with its test."),
+            call("r1", "submit_review", r#"{"approved":true,"remarks":[]}"#),
+            call("l2", "delegate", delivery),
+            call("d3", "write_file", r#"{"path":"VERSION","content":"2\n"}"#),
+            call("d4", "run_command", r#"{"command":"git add -A && git -c user.name=t -c user.email=t@example.org commit -qm 'Release 2'"}"#),
+            say("Committed."),
+            call("r2", "submit_review", r#"{"approved":false,"remarks":[],"suggestions":["VERSION: a changelog line would help"]}"#),
+            say("Delivered."),
+        ]));
+        let chain = chain(dir.path(), provider.clone(), Access::Full);
+        let mut history = vec![Message::user("Add the feature and deliver it")];
+        let sink = Recorder::default();
+        let outcome = run_chain(&chain, &mut history, &sink).await;
+        assert_eq!(outcome.reason, EndReason::Done);
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 11, "no fix round: a suggestion sends nobody back to work");
+        // The first reviewer sees the feature, test included.
+        let Message::User { content: first, .. } = &requests[4].messages[1] else { panic!("no review input") };
+        assert!(first.contains("feature_test.txt") && first.contains("README.md") && first.contains("Commits made during this work: none"), "{first}");
+        // The second sees the version and the commit, and nothing of the feature.
+        let Message::User { content: second, .. } = &requests[9].messages[1] else { panic!("no review input") };
+        let shown = second.split("Files this work changed:").nth(1).unwrap();
+        assert!(shown.contains("VERSION") && !shown.contains("feature_test.txt") && !shown.contains("README.md"), "{shown}");
+        // What it could not go and look at is given to it: the commit holds the feature and nothing is left out.
+        assert!(second.contains("Commits made during this work, with the files each holds:") && second.contains("Release 2"), "{second}");
+        assert!(second.contains("feature_test.txt |") && second.contains("nothing, the working tree is clean") && second.contains("the branch follows none"), "{second}");
+        // A verdict that only suggests is an approval; the lead reads the suggestion.
+        let events = sink.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(e, EventKind::Review { approved: true, suggestions, .. } if suggestions.len() == 1)));
+        let Message::Tool { content: report, .. } = requests[10].messages.last().unwrap() else { panic!("no report") };
+        assert!(report.contains("Review: approved at round 1") && report.contains("Suggestions of the reviewer") && report.contains("a changelog line would help"), "{report}");
+        assert!(dir.path().join("feature_test.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_holds_the_files_git_does_not_know_and_leaves_the_index_alone() {
+        let dir = repo();
+        let path = dir.path();
+        std::fs::write(path.join("known.txt"), "a\n").unwrap();
+        std::fs::write(path.join("gone.txt"), "to delete\n").unwrap();
+        std::fs::write(path.join("big.bin"), vec![7u8; LARGE as usize + 1]).unwrap();
+        std::fs::create_dir_all(path.join("node_modules/x")).unwrap();
+        std::fs::write(path.join("node_modules/x/index.js"), "x").unwrap();
+        let before = snapshot(path).await.unwrap();
+        assert_eq!(before.large.len(), 1);
+        assert_eq!(changes(path, &before).await, (String::new(), String::new()), "nothing was done yet");
+
+        // A file Git did not know is changed, another removed, a new one written, the README changed.
+        std::fs::write(path.join("known.txt"), "b\n").unwrap();
+        std::fs::remove_file(path.join("gone.txt")).unwrap();
+        std::fs::write(path.join("new.txt"), "n\n").unwrap();
+        std::fs::write(path.join("README.md"), "start\nmore\n").unwrap();
+        std::fs::write(path.join("node_modules/x/other.js"), "y").unwrap();
+        let (stat, diff) = changes(path, &before).await;
+        for file in ["known.txt", "gone.txt", "new.txt", "README.md"] {
+            assert!(stat.contains(file), "{file} in {stat}");
+        }
+        assert!(diff.contains("-a\n+b") && diff.contains("-to delete") && diff.contains("+n") && diff.contains("+more"), "{diff}");
+        assert!(!stat.contains("big.bin") && !stat.contains("node_modules"), "{stat}");
+        // The user's index and working tree are as they were.
+        assert_eq!(git_in(path, &["diff", "--cached", "--stat"]), "");
+        assert!(git_in(path, &["status", "--short"]).contains("?? known.txt"));
+        assert!(std::fs::read_dir(path.join(".git")).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().starts_with("serge-code-index")));
+
+        // Committing it all changes nothing to what the work is: the big file is still not part of it.
+        git_in(path, &["add", "-A", "--", ".", ":(exclude)node_modules"]);
+        git_in(path, &["commit", "-qm", "all"]);
+        let (committed, _) = changes(path, &before).await;
+        assert!(committed.contains("known.txt") && committed.contains("new.txt") && !committed.contains("big.bin"), "{committed}");
+
+        // A big file written during the work is named, not copied.
+        let later = snapshot(path).await.unwrap();
+        std::fs::write(path.join("huge.bin"), vec![0u8; LARGE as usize + 1]).unwrap();
+        let (stat, diff) = changes(path, &later).await;
+        assert_eq!(stat, " huge.bin (new file)\n");
+        assert!(diff.contains("[binary or unreadable]"));
+    }
+
+    #[tokio::test]
+    async fn a_rewritten_history_is_told() {
+        let dir = repo();
+        let path = dir.path();
+        let before = snapshot(path).await.unwrap();
+        assert!(repository_state(&before).await.contains("Commits made during this work: none"));
+        std::fs::write(path.join("README.md"), "other\n").unwrap();
+        git_in(path, &["commit", "-qa", "--amend", "-m", "rewritten"]);
+        let state = repository_state(&before).await;
+        assert!(state.contains("HISTORY REWRITTEN") && state.contains("start"), "{state}");
     }
 
     #[tokio::test]

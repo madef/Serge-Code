@@ -516,7 +516,7 @@ rebuilds the whole display, which is how several screens show the same thing.
 | `stage` | `role`, `title`, `model`, `effort`? | A member of the team starts: `developer`, `reviewer`, `integrator`, `reporter` |
 | `report` | `text`, `model`, `exchanges` | The report a reporter wrote, complete, in Markdown: see Reports |
 | `agent_text` | `role`, `text` | Text of a team member other than the lead: detail |
-| `review` | `approved`, `remarks` | The verdict of the reviewer, or of the integrator on the screenshots |
+| `review` | `approved`, `remarks`, `suggestions`? | The verdict of the reviewer, or of the integrator on the screenshots. `remarks` must be fixed before the work is handed over, and a developer is sent to fix them; `suggestions` (since 0.16.0, absent when there is none) would only make it better: nobody acts on them, the lead reads them. A verdict that holds only suggestions is an approval |
 | `check` | `command`, `ok`, `summary`, `tests`? | A project command run to check the work; `tests` as for `tool_result` |
 | `watching` | `watch` | The session armed a watch: it will take its work up again by itself. See Watches |
 | `woke` | `number`, `reason`, `output`? | A watch woke the session: a turn starts without a message of the user (`turn_started` follows, with no `messages`). `output`: the first line of what the command printed |

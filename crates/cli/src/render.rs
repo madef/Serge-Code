@@ -302,6 +302,15 @@ impl Renderer {
                 let base = self.site.clone().unwrap_or_default();
                 out.push(format!("{} V{version} · {pages} · {base}{path}", t(self.lang, Msg::CapturesReady)));
             }
+            // Sent while the work runs: it is read at once, it does not wait in the queue.
+            EventKind::Interjected { text, .. } => {
+                let mine = !replay && self.own.front().map(|own| own == text).unwrap_or(false);
+                if mine {
+                    self.own.pop_front();
+                } else {
+                    out.push(format!("› {text}"));
+                }
+            }
             EventKind::Queued { id, text, attachments } => {
                 for joined in attachments {
                     out.push(self.dim(&format!("  📎 {} ({}, {})", joined.name, joined.media_type, number(self.lang, joined.size))));

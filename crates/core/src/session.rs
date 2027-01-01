@@ -59,6 +59,11 @@ struct Inner {
     running: Option<CancellationToken>,
     /// A start was asked while a turn was running: start again when it ends.
     go_again: bool,
+    /// While a turn of the team or of a single model runs: how a message
+    /// of the user reaches it without waiting for its end.
+    mail: Option<Arc<crate::agent::Mail>>,
+    /// What answering such messages cost, added to the turn when it ends.
+    asides: Vec<RoleUsage>,
     /// Questions put to the screens and not answered yet.
     /// The questions waiting for an answer; the flag marks an authorization, answered by yes or no.
     questions: HashMap<u64, (oneshot::Sender<Reply>, bool)>,
@@ -149,7 +154,7 @@ impl Session {
         if mode != Mode::Auto {
             journal.append(EventKind::ModeChanged { mode })?;
         }
-        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, questions: HashMap::new(), next_question: 1, context_tokens: 0, roles: RoleOverrides::default(), watches: Vec::new(), next_watch: 1, looking: HashSet::new(), woken_since: None, armed: false, tested: None };
+        let inner = Inner { journal, history: Vec::new(), queue: Vec::new(), next_id: 1, mode, cwd, title: String::new(), running: None, go_again: false, mail: None, asides: Vec::new(), questions: HashMap::new(), next_question: 1, context_tokens: 0, roles: RoleOverrides::default(), watches: Vec::new(), next_watch: 1, looking: HashSet::new(), woken_since: None, armed: false, tested: None };
         Ok(Self::build(shared, id, dir, inner))
     }
 
@@ -211,7 +216,7 @@ impl Session {
         // The watches armed before the service stopped go on: one whose time
         // has passed meanwhile fires at once.
         let watches: Vec<Watch> = std::fs::read_to_string(dir.join("watches.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, questions: HashMap::new(), next_question, context_tokens: 0, roles, watches, next_watch, looking: HashSet::new(), woken_since: None, armed: false, tested: None };
+        let inner = Inner { journal, history, queue, next_id, mode, cwd, title, running: None, go_again: false, mail: None, asides: Vec::new(), questions: HashMap::new(), next_question, context_tokens: 0, roles, watches, next_watch, looking: HashSet::new(), woken_since: None, armed: false, tested: None };
         Ok(Self::build(shared, id, dir.to_path_buf(), inner))
     }
 
@@ -293,6 +298,21 @@ impl Session {
                 attachments.push(Attachment { name: upload.name.clone(), media_type, path });
             }
             inner.next_id += 1;
+            // While the team works, a message does not wait for the end of
+            // the turn: it goes to the model that talks to the user.
+            if let (true, true, Some(mail)) = (go && attachments.is_empty(), inner.running.is_some(), inner.mail.clone()) {
+                self.emit_locked(&mut inner, EventKind::Interjected { id, text: text.clone() });
+                let delegating = mail.delegation.lock().unwrap().is_some();
+                drop(inner);
+                if delegating {
+                    // The lead waits for its developers: a stand-in reads the message.
+                    let session = self.clone();
+                    tokio::spawn(async move { session.aside(id, text, mail).await });
+                } else {
+                    mail.lead.lock().unwrap().push(text);
+                }
+                return Ok(id);
+            }
             if inner.title.is_empty() {
                 inner.title = title_of(&text);
                 let title = inner.title.clone();
@@ -777,7 +797,7 @@ impl Session {
             self.emit_locked(&mut inner, EventKind::Stage { role: "reporter".into(), title: String::new(), model: role.model.clone(), effort: effort.clone(), at: Default::default() });
             let cancel = CancellationToken::new();
             inner.running = Some(cancel.clone());
-            let turn = Turn { provider, model, bills: ("reporter", role.model.clone()), effort, tools, max_steps: config.chain.max_steps, cancel, compaction: None, start_tokens: 0, handoff_tools: Vec::new() };
+            let turn = Turn { provider, model, bills: ("reporter", role.model.clone()), effort, tools, max_steps: config.chain.max_steps, cancel, compaction: None, start_tokens: 0, handoff_tools: Vec::new(), inbox: None };
             (turn, input, role.model, held)
         };
         let reply = json!({"started": true, "exchanges": held, "model": reference});
@@ -912,13 +932,18 @@ impl Session {
                 texts.insert(0, tested);
             }
             inner.history.push(Message::User { content: texts.join("\n\n"), attachments });
+            // Where the conversation stands is kept from the first moment: a
+            // message sent while the team works is answered from it.
+            self.save_history(&inner.history);
+            let mail = Arc::new(crate::agent::Mail::default());
+            inner.mail = Some(mail.clone());
             let mode = inner.mode;
             self.emit_locked(&mut inner, EventKind::TurnStarted { messages, model: role.model.clone(), mode });
             let cancel = CancellationToken::new();
             inner.running = Some(cancel.clone());
             inner.go_again = false;
             let work = if team {
-                Work::Team(Box::new(Chain { providers, config, tools, cancel, start_tokens: inner.context_tokens }))
+                Work::Team(Box::new(Chain { mail: Some(mail.clone()), providers, config, tools, cancel, start_tokens: inner.context_tokens }))
             } else {
                 let system = Message::System { content: system_prompt(&inner.cwd, &roots, inner.mode, &skills::listing(&found)) };
                 match inner.history.first_mut() {
@@ -927,7 +952,7 @@ impl Session {
                 }
                 let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
                 let compaction = Self::compaction(&config, &providers, &role.model);
-                let turn = Turn { provider, model, bills: ("solo", role.model.clone()), effort, tools, max_steps: config.chain.max_steps, cancel, compaction, start_tokens: inner.context_tokens, handoff_tools: Vec::new() };
+                let turn = Turn { provider, model, bills: ("solo", role.model.clone()), effort, tools, max_steps: config.chain.max_steps, cancel, compaction, start_tokens: inner.context_tokens, handoff_tools: Vec::new(), inbox: Some(mail.lead.clone()) };
                 Work::Solo(Box::new(turn), role.model)
             };
             (work, std::mem::take(&mut inner.history))
@@ -980,6 +1005,31 @@ impl Session {
             }
             inner.running = None;
             self.withdraw_questions(&mut inner);
+            // What the user wrote too late for this turn to read starts the next one.
+            if let Some(mail) = inner.mail.take() {
+                let unread: Vec<String> = std::mem::take(&mut *mail.lead.lock().unwrap());
+                for text in unread {
+                    let id = inner.next_id;
+                    inner.next_id += 1;
+                    inner.queue.push(Waiting { id, text: text.clone(), attachments: Vec::new() });
+                    self.emit_locked(&mut inner, EventKind::Queued { id, text, attachments: Vec::new() });
+                    inner.go_again = true;
+                }
+            }
+            // What answering the user during the work cost is part of the turn.
+            let mut by_role = by_role;
+            for aside in std::mem::take(&mut inner.asides) {
+                match by_role.iter_mut().find(|role| role.role == aside.role && role.model == aside.model) {
+                    Some(role) => {
+                        role.usage.add(&aside.usage);
+                        role.cost_usd = match (role.cost_usd, aside.cost_usd) {
+                            (Some(a), Some(b)) => Some(a + b),
+                            _ => None,
+                        };
+                    }
+                    None => by_role.push(aside),
+                }
+            }
             let mut usage = Usage::default();
             let mut cost_usd = Some(0.0);
             for role in &by_role {
@@ -1021,6 +1071,129 @@ impl Session {
         };
         if again {
             self.go();
+        }
+    }
+}
+
+/// Where the stand-in of the lead writes: on the screens of the session,
+/// like the lead, but its conversation is not the session's and is not kept.
+struct Aside<'a>(&'a Session);
+
+impl Sink for Aside<'_> {
+    fn event(&self, kind: EventKind) {
+        self.0.emit(kind);
+    }
+
+    fn delta(&self, text: &str) {
+        Sink::delta(self.0, text);
+    }
+}
+
+const ASIDE: &str = "The user just wrote to you while your developers are at work on the delegation you started: you cannot act on the files yourself, and the team goes on while you answer. Below are the work in progress, as recorded so far, and the user's message. Decide which of these it is, and do that one thing:\n\
+1. A question you can answer now (where the work is, what was decided, a reminder of the request, an address, what is left): answer in a few sentences, from the record and the conversation. You may read files to check a point. Call no other tool: the work goes on.\n\
+2. A precision or a small change that fits in the work in progress: call tell_developers with exactly what they must know; they read it at their next step. Say in one sentence what you passed on.\n\
+3. A change that makes the work in progress wrong or useless: call interrupt; the developers stop, and you take the hand back with the user's message to plan again. Say so in one sentence.\n\
+4. Another request, or a change so large that much of what is done would be redone: do not decide alone. Ask the user with ask_user whether to take it now or after this work, saying in one sentence what taking it now would cost (what is thrown away, what waits). Then call interrupt (now) or later (after).\n\
+When in doubt between 2 and 4, ask. Never say you did something you did not do: you only answer, pass on, interrupt or put aside.";
+
+fn aside_tools() -> Vec<crate::provider::ToolSpec> {
+    use crate::provider::ToolSpec;
+    vec![
+        ToolSpec {
+            name: "tell_developers",
+            description: "Pass a precision to the developers at work: they read it at their next step and take it into account. For what fits in the work in progress.",
+            parameters: json!({"type": "object", "properties": {"message": {"type": "string", "description": "What they must know, complete: they do not see the user's message"}}, "required": ["message"]}),
+        },
+        ToolSpec {
+            name: "interrupt",
+            description: "Stop the delegation in progress now: you take the hand back with the user's message and plan again. What the developers did stays in the files, unfinished.",
+            parameters: json!({"type": "object", "properties": {"why": {"type": "string", "description": "What must change, for yourself when you take the hand back"}}, "required": ["why"]}),
+        },
+        ToolSpec {
+            name: "later",
+            description: "Keep the user's message for after the work in progress: it starts the next turn by itself.",
+            parameters: json!({"type": "object", "properties": {}}),
+        },
+    ]
+}
+
+impl Session {
+    /// Reads a message the user sent while the lead waits for its
+    /// developers: a stand-in of the lead, with the same model and the
+    /// conversation as it was, answers it, passes it on, interrupts the
+    /// work or keeps the message for later.
+    async fn aside(self: Arc<Self>, id: u64, text: String, mail: Arc<crate::agent::Mail>) {
+        let later = |session: &Arc<Self>, text: String| {
+            let mut inner = session.inner.lock().unwrap();
+            inner.queue.push(Waiting { id, text: text.clone(), attachments: Vec::new() });
+            session.emit_locked(&mut inner, EventKind::Queued { id, text, attachments: Vec::new() });
+            inner.go_again = true;
+        };
+        let prepared = {
+            let inner = self.inner.lock().unwrap();
+            let mut config = self.shared.config.read().unwrap().clone();
+            crate::project::Project::load(&inner.cwd).roles.apply(&mut config.roles);
+            inner.roles.apply(&mut config.roles);
+            let providers = self.shared.providers.read().unwrap().clone();
+            let role = config.roles.lead.clone();
+            let record = crate::report::in_progress(inner.journal.events(), 60_000).unwrap_or_default();
+            let tools = ToolContext {
+                denied: vec![self.shared.paths.config_dir.canonicalize().unwrap_or_else(|_| self.shared.paths.config_dir.clone())],
+                asker: Some(Arc::new(Screens(self.clone()))),
+                asks: true,
+                sandbox: self.sandbox(&config),
+                ..ToolContext::new(inner.cwd.clone(), config.allowed_roots(), Access::Read)
+            };
+            match (providers.resolve(&role.model), inner.running.clone()) {
+                (Ok((provider, model)), Some(cancel)) => Some((provider, model, role, record, tools, cancel.child_token(), config.chain.max_steps)),
+                _ => None,
+            }
+        };
+        // No model to read it, or the turn just ended: it waits like any message.
+        let Some((provider, model, role, record, tools, cancel, max_steps)) = prepared else {
+            later(&self, text);
+            return;
+        };
+        let mut history: Vec<Message> = std::fs::read_to_string(self.dir.join("history.json")).ok().and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default();
+        let asked = format!("{ASIDE}\n\nThe work in progress:\n{record}\n\nThe user's message:\n{text}");
+        match history.last_mut() {
+            Some(Message::User { content, .. }) => {
+                content.push_str("\n\n");
+                content.push_str(&asked);
+            }
+            _ => history.push(Message::user(asked)),
+        }
+        let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
+        let turn = Turn { provider, model, bills: ("lead", role.model.clone()), effort, tools, max_steps, cancel, compaction: None, start_tokens: 0, handoff_tools: aside_tools(), inbox: None };
+        let outcome = run_turn(&turn, &mut history, &Aside(&self)).await;
+        let cost_usd = catalog::cost_usd(&role.model, &outcome.usage);
+        self.inner.lock().unwrap().asides.push(RoleUsage { role: "lead".into(), model: role.model.clone(), usage: outcome.usage, cost_usd });
+        let Some((calls, index)) = outcome.handoff else {
+            // It answered, or could not: a message nobody answered is not lost.
+            if outcome.reason != EndReason::Done {
+                later(&self, text);
+            }
+            return;
+        };
+        let arguments: Value = serde_json::from_str(&calls[index].arguments).unwrap_or(Value::Null);
+        // The delegation may have ended while the stand-in was thinking.
+        let running = mail.delegation.lock().unwrap().clone();
+        match (calls[index].name.as_str(), running) {
+            ("tell_developers", Some(_)) => {
+                let message = arguments["message"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or(&text).to_string();
+                mail.passed.lock().unwrap().push(format!("the user wrote: {text} — passed on as: {message}"));
+                mail.developers.lock().unwrap().push(message.clone());
+                self.emit(EventKind::Notice { text: format!("passed on to the developers: {}", crate::tools::first_line(&message, 300)) });
+            }
+            ("interrupt", Some(halt)) => {
+                let why = arguments["why"].as_str().unwrap_or("");
+                *mail.interrupted.lock().unwrap() = Some(format!("The user wrote: {text}\nWhat you noted when you interrupted: {why}"));
+                self.emit(EventKind::Notice { text: "the work in progress is interrupted: the lead takes the hand back".into() });
+                halt.cancel();
+            }
+            // The developers are done: the lead, which has the hand again, reads it itself.
+            ("tell_developers" | "interrupt", None) if self.inner.lock().unwrap().running.is_some() => mail.lead.lock().unwrap().push(text),
+            _ => later(&self, text),
         }
     }
 }

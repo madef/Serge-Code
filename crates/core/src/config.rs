@@ -560,13 +560,11 @@ pub struct Chain {
     pub max_steps: u32,
     /// True: lead, developers, reviewer, checks. False: one model works alone.
     pub team: bool,
-    /// Times the lead may hand work to developers in one turn before a pause.
-    pub max_delegations: u32,
 }
 
 impl Default for Chain {
     fn default() -> Self {
-        Self { review_rounds: 3, max_steps: 200, team: true, max_delegations: 4 }
+        Self { review_rounds: 3, max_steps: 200, team: true }
     }
 }
 
@@ -725,6 +723,12 @@ fn find_key(paths: &Paths, name: &str, provider: &ProviderConfig) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setting_that_no_longer_exists_does_not_stop_the_file_from_being_read() {
+        let config: Config = toml::from_str("[chain]\nreview_rounds = 2\nmax_delegations = 4\n").unwrap();
+        assert_eq!(config.chain.review_rounds, 2);
+    }
 
     #[test]
     fn default_config_round_trips() {

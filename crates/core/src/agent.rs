@@ -43,6 +43,43 @@ pub struct Turn {
     /// Tools the turn does not run itself: calling one ends the turn and hands
     /// the call to whoever started it.
     pub handoff_tools: Vec<ToolSpec>,
+    /// What the user writes while this turn works: read at its next step.
+    pub inbox: Option<Inbox>,
+}
+
+/// Messages waiting for a model at work.
+pub type Inbox = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// What the user writes while a turn works, and how it reaches the team.
+#[derive(Default)]
+pub struct Mail {
+    /// For the model that talks to the user, when it has the hand.
+    pub lead: Inbox,
+    /// For the developers at work: what the lead's stand-in passes on.
+    pub developers: Inbox,
+    /// Set while a delegation runs: stops it without stopping the turn.
+    pub delegation: std::sync::Mutex<Option<CancellationToken>>,
+    /// Why the delegation was stopped: told to the lead when it takes the hand back.
+    pub interrupted: std::sync::Mutex<Option<String>>,
+    /// What was passed on to the developers, for the lead to know.
+    pub passed: std::sync::Mutex<Vec<String>>,
+}
+
+/// Puts what the user wrote meanwhile in the conversation. Two messages of
+/// the user in a row are refused by some providers: it joins the last one.
+fn add_mail(history: &mut Vec<Message>, added: &[String]) {
+    let text = format!("[The user adds, while you work:\n{}\n]", added.join("\n\n"));
+    match history.last_mut() {
+        Some(Message::User { content, .. }) => {
+            content.push_str("\n\n");
+            content.push_str(&text);
+        }
+        _ => history.push(Message::user(text)),
+    }
+}
+
+fn take_mail(turn: &Turn) -> Vec<String> {
+    turn.inbox.as_ref().map(|inbox| std::mem::take(&mut *inbox.lock().unwrap())).unwrap_or_default()
 }
 
 /// Replaces a conversation that grew too long by its summary.
@@ -175,6 +212,10 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
     // Answers in a row with neither text nor tool call.
     let mut empty = 0;
     for _ in 0..turn.max_steps.max(1) {
+        let added = take_mail(turn);
+        if !added.is_empty() {
+            add_mail(history, &added);
+        }
         if let Some(compaction) = turn.compaction.as_ref().filter(|_| summarize) {
             let size = measured.max(estimate_tokens(history));
             // Never in the middle of a tool round: here every call has its result.
@@ -244,6 +285,10 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
         history.push(Message::Assistant { content: answer.content.clone(), tool_calls: answer.tool_calls.clone(), raw: answer.raw.clone() });
         if answer.tool_calls.is_empty() {
             sink.checkpoint(history);
+            // The user wrote while this last answer was being written: it is read before the turn ends.
+            if turn.inbox.as_ref().is_some_and(|inbox| !inbox.lock().unwrap().is_empty()) {
+                continue;
+            }
             return Outcome { summary_usage, context_tokens: measured, ..Outcome::ended(EndReason::Done, usage) };
         }
         if let Some(index) = answer.tool_calls.iter().position(|c| turn.handoff_tools.iter().any(|t| t.name == c.name)) {
@@ -338,6 +383,7 @@ pub(crate) mod tests {
             compaction: None,
             start_tokens: 0,
             handoff_tools: Vec::new(),
+            inbox: None,
         }
     }
 

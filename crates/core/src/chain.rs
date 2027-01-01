@@ -25,6 +25,8 @@ pub struct Chain {
     pub cancel: CancellationToken,
     /// Size of the lead's conversation at the end of the previous turn.
     pub start_tokens: u64,
+    /// What the user writes while the team works, when it can reach it.
+    pub mail: Option<std::sync::Arc<crate::agent::Mail>>,
 }
 
 pub struct ChainOutcome {
@@ -472,11 +474,14 @@ struct Delegation<'a> {
     sink: &'a dyn Sink,
     ledger: &'a mut Ledger,
     request: &'a str,
+    /// Stops this delegation: the user stopped the turn, or wrote something
+    /// that makes this work wrong, and the lead takes the hand back.
+    halt: CancellationToken,
 }
 
 impl Delegation<'_> {
     fn stopped(&self) -> bool {
-        self.chain.cancel.is_cancelled()
+        self.halt.is_cancelled()
     }
 
     fn developer(&self, model: &str, effort: Option<String>) -> Result<Turn, String> {
@@ -488,10 +493,11 @@ impl Delegation<'_> {
             effort,
             tools: ToolContext { access: Access::Full, asks: false, notes: Default::default(), sees: catalog::lookup(model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
-            cancel: self.chain.cancel.clone(),
+            cancel: self.halt.clone(),
             compaction: crate::session::Session::compaction(&self.chain.config, &self.chain.providers, model),
             start_tokens: 0,
             handoff_tools: Vec::new(),
+            inbox: self.chain.mail.as_ref().map(|mail| mail.developers.clone()),
         })
     }
 
@@ -515,7 +521,7 @@ impl Delegation<'_> {
                 break;
             }
             let arguments = json!({"command": command, "timeout_seconds": 900}).to_string();
-            let output = tools::run(&self.chain.tools, "run_command", &arguments, &self.chain.cancel).await;
+            let output = tools::run(&self.chain.tools, "run_command", &arguments, &self.halt).await;
             self.sink.event(EventKind::Check { command: command.clone(), ok: output.ok, summary: output.summary.clone(), tests: output.tests.clone() });
             results.push(CheckResult { command: command.clone(), ok: output.ok, output: output.content });
         }
@@ -571,10 +577,11 @@ impl Delegation<'_> {
             effort,
             tools: ToolContext { access: Access::Read, asker: None, asks: false, sees: catalog::lookup(&role.model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
-            cancel: self.chain.cancel.clone(),
+            cancel: self.halt.clone(),
             compaction: None,
             start_tokens: 0,
             handoff_tools: vec![review_spec()],
+            inbox: None,
         };
         let mut history = vec![Message::System { content: prompt::reviewer_prompt(cwd, &self.chain.tools.roots) }, Message::user(input)];
         for _ in 0..2 {
@@ -642,10 +649,11 @@ impl Delegation<'_> {
             effort,
             tools,
             max_steps: config.chain.max_steps,
-            cancel: self.chain.cancel.clone(),
+            cancel: self.halt.clone(),
             compaction: None,
             start_tokens: 0,
             handoff_tools: vec![review_spec()],
+            inbox: None,
         };
         let mut input = format!("The user's request:\n{}\n\nThe lead's plan:\n", self.request);
         for (index, task) in plan.tasks.iter().enumerate() {
@@ -894,7 +902,7 @@ impl Delegation<'_> {
         if let Some(watch) = self.chain.tools.watch.clone() {
             let only = crate::captures::Scope { pages: plan.pages.clone(), widths: plan.widths.clone() };
             let only = Some(&only).filter(|scope| scope.pages.is_some() || scope.widths.is_some());
-            if let Some(taken) = watch.after_change(&self.chain.tools, only, &self.chain.cancel).await {
+            if let Some(taken) = watch.after_change(&self.chain.tools, only, &self.halt).await {
                 visual = self.look(&plan, &taken, only, &watch.session_dir).await;
             }
             if self.stopped() {
@@ -1006,9 +1014,10 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         compaction: crate::session::Session::compaction(config, &chain.providers, &lead_model),
         start_tokens: chain.start_tokens,
         handoff_tools: if plan_only { Vec::new() } else { vec![delegate_spec(config, &skill_names)] },
+        inbox: chain.mail.as_ref().map(|mail| mail.lead.clone()),
     };
     let summarizer = lead.compaction.as_ref().map(|c| c.reference.clone());
-    let (mut delegations, mut refused) = (0, 0);
+    let mut refused = 0;
     loop {
         let outcome = run_turn(&lead, history, sink).await;
         ledger.add("lead", &lead_model, &outcome.usage);
@@ -1018,11 +1027,29 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
         let Some((calls, index)) = outcome.handoff else {
             return ChainOutcome { reason: outcome.reason, roles: ledger.finish(), context_tokens: outcome.context_tokens };
         };
-        if delegations >= config.chain.max_delegations {
-            answer_handoff(history, &calls, index, "Not run: the limit of delegations for one turn is reached.".into());
-            return ChainOutcome { reason: EndReason::StepLimit, roles: ledger.finish(), context_tokens: outcome.context_tokens };
+        // The user wrote while the lead was deciding: it reads that first.
+        if chain.mail.as_ref().is_some_and(|mail| !mail.lead.lock().unwrap().is_empty()) {
+            answer_handoff(history, &calls, index, "Not run: the user wrote to you meanwhile. Read their message, which follows, then call delegate again, changed if need be.".into());
+            continue;
         }
-        let report = Delegation { chain, sink, ledger: &mut ledger, request: &request }.run(&calls[index].arguments).await;
+        let halt = chain.cancel.child_token();
+        if let Some(mail) = &chain.mail {
+            *mail.delegation.lock().unwrap() = Some(halt.clone());
+        }
+        let mut report = Delegation { chain, sink, ledger: &mut ledger, request: &request, halt }.run(&calls[index].arguments).await;
+        if let Some(mail) = &chain.mail {
+            *mail.delegation.lock().unwrap() = None;
+            let passed = std::mem::take(&mut *mail.passed.lock().unwrap());
+            let unread = std::mem::take(&mut *mail.developers.lock().unwrap());
+            if let Some(why) = mail.interrupted.lock().unwrap().take() {
+                report = format!("This delegation was interrupted before its end, because of what the user wrote while the developers worked. What they had done is in the files, unfinished and not reviewed: look at it before going on, then decide what to do (delegate again with the change, or ask the user).\n\n{why}");
+            } else if !passed.is_empty() {
+                report.push_str(&format!("\n\nWhile this work ran the user wrote, and this was passed on to the developers:\n{}", bullet(&passed)));
+            }
+            if !unread.is_empty() {
+                report.push_str(&format!("\n\nThis was meant for the developers and none of them read it, their work was over:\n{}", bullet(&unread)));
+            }
+        }
         if report.starts_with("Error:") {
             // Refused before any work: shown, sent back to the lead, and not
             // counted. A lead that cannot get it right is stopped all the same.
@@ -1032,8 +1059,6 @@ pub async fn run_chain(chain: &Chain, history: &mut Vec<Message>, sink: &dyn Sin
                 answer_handoff(history, &calls, index, report);
                 return ChainOutcome { reason: EndReason::StepLimit, roles: ledger.finish(), context_tokens: outcome.context_tokens };
             }
-        } else {
-            delegations += 1;
         }
         answer_handoff(history, &calls, index, report);
         if chain.cancel.is_cancelled() {
@@ -1065,7 +1090,7 @@ mod tests {
         config.roles.reviewer = Some(crate::config::Role { model: "test/reviewer".into(), ..Default::default() });
         let mut tools = crate::tools::test_context(dir);
         tools.access = access;
-        Chain { providers: Providers::single("test", provider), config, tools, cancel: CancellationToken::new(), start_tokens: 0 }
+        Chain { providers: Providers::single("test", provider), config, tools, cancel: CancellationToken::new(), start_tokens: 0, mail: None }
     }
 
     #[tokio::test]

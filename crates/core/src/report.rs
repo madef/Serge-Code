@@ -45,6 +45,25 @@ fn exchanges(events: &[Event]) -> Vec<Exchange<'_>> {
     found
 }
 
+/// The turn that is running, told as a report tells a finished one: what
+/// the lead asked, who did what, what the reviews said. `None` when no turn
+/// runs. Shortened to fit in `budget` characters.
+pub fn in_progress(events: &[Event], budget: usize) -> Option<String> {
+    let from = events.iter().rposition(|event| matches!(event.kind, EventKind::TurnStarted { .. }))?;
+    if events[from..].iter().any(|event| matches!(event.kind, EventKind::TurnEnded { .. })) {
+        return None;
+    }
+    let exchange = Exchange { events: &events[from..] };
+    let mut text = String::new();
+    for detail in [Detail { each_call: false, cap: Some(6000) }, Detail { each_call: false, cap: Some(2000) }, Detail { each_call: false, cap: Some(700) }] {
+        text = tell(1, 1, &exchange, events, &mut Vec::new(), detail);
+        if text.len() <= budget {
+            break;
+        }
+    }
+    Some(text)
+}
+
 /// How many exchanges a session has to report on.
 pub fn count(events: &[Event]) -> usize {
     exchanges(events).len()
@@ -292,6 +311,7 @@ fn tell(number: usize, of: usize, exchange: &Exchange, all: &[Event], legacy: &m
                 _ => format!("{at}the question was withdrawn without an answer\n"),
             }),
             EventKind::Notice { text } => out.push_str(&format!("{at}note of Serge Code: {text}\n")),
+            EventKind::Interjected { text, .. } => out.push_str(&format!("{at}the user wrote while the work ran, and it was read at once: {}\n", shorten(text, detail.cap))),
             EventKind::Error { message } => out.push_str(&format!("{at}ERROR: {message}\n")),
             EventKind::ModeChanged { mode } => out.push_str(&format!("{at}the user changed the mode to {mode:?}\n")),
             EventKind::FolderChanged { cwd } => out.push_str(&format!("{at}the session now works in {}\n", cwd.display())),

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.18.0 (2027-01-01)
+
+- Writing during the work. A message sent while a turn runs no longer
+  waits for its end: it goes to the model that talks to the user. When the
+  lead waits for its developers, a stand-in of the lead reads it while the
+  team goes on, and answers, passes a precision on to the developers,
+  interrupts the delegation so that the lead plans again, or keeps the
+  message for after; before a large change it asks the user whether to
+  take it now or after. New event `interjected`.
+- No more limit on the delegations of one turn: a turn that needed a fifth
+  one stopped there, its work unfinished. `[chain] max_delegations` is
+  gone; a file that still names it is read as before.
+
 ## 0.17.0 (2027-01-01)
 
 - The work says where it stands. A `stage` event carries its place: the

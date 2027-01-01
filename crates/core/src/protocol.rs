@@ -375,6 +375,9 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Joined>,
     },
+    /// A message the user sent while the work was running: it did not wait
+    /// for the end of the turn, it went to the model at once.
+    Interjected { id: u64, text: String },
     /// A question put to every screen of the session; the first answer wins
     /// and the work waits for it. With `path`, it asks to authorize writing in
     /// that folder and is answered by `allow`. Without, it is a question of

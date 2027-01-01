@@ -209,22 +209,122 @@ async fn a_folder_must_be_authorized_first() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_sent_during_the_work_starts_when_it_ends() {
+async fn a_message_sent_during_the_work_is_read_at_the_next_step() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let paths = Paths::under(home.path());
-    let provider = Arc::new(Scripted::new(vec![call("run_command", "{\"command\":\"sleep 0.5\"}"), say("One."), say("Two.")]));
+    let provider = Arc::new(Scripted::new(vec![call("run_command", "{\"command\":\"sleep 0.5\"}"), say("I am at the first step. One."), say("Three.")]));
     start(&paths, config(project.path(), SendMode::Direct), provider.clone()).await;
     let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
     let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
     client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
     client.request(RequestBody::Send { session: id.clone(), text: "one".into(), go: None, attachments: vec![] }).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    client.request(RequestBody::Send { session: id.clone(), text: "two".into(), go: None, attachments: vec![] }).await.unwrap();
-    until_turn_end(&mut events).await;
+    client.request(RequestBody::Send { session: id.clone(), text: "where are you?".into(), go: None, attachments: vec![] }).await.unwrap();
+    // A message only queued waits for the end of the turn, as before.
+    client.request(RequestBody::Send { session: id.clone(), text: "three".into(), go: Some(false), attachments: vec![] }).await.unwrap();
+    let first = until_turn_end(&mut events).await;
+    // It did not wait for the end of the turn: the model read it after its command.
+    assert!(first.iter().any(|(_, kind)| matches!(kind, EventKind::Interjected { text, .. } if text == "where are you?")));
+    assert!(first.iter().any(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text.starts_with("I am at the first step"))));
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(requests[1].messages.last().unwrap(), Message::User { content, .. } if content == "[The user adds, while you work:\nwhere are you?\n]"));
+    }
+    client.request(RequestBody::Go { session: id.clone() }).await.unwrap();
     let second = until_turn_end(&mut events).await;
-    assert!(second.iter().any(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text == "Two.")));
-    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    assert!(second.iter().any(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text == "Three.")));
+}
+
+/// A team of one model: the lead delegates, the developer runs `command`,
+/// and the user writes `message` while it runs. `aside` is what the lead's
+/// stand-in answers; `rest` what the models say afterwards.
+async fn written_to_during_a_delegation(command: &str, message: &str, aside: ChatResponse, rest: Vec<ChatResponse>) -> (Vec<(u64, EventKind)>, Arc<Scripted>) {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let paths = Paths::under(home.path());
+    let mut script = vec![call("delegate", r#"{"tasks":[{"title":"Paint","brief":"Paint the wall."}]}"#), call("run_command", &format!("{{\"command\":\"{command}\"}}")), aside];
+    script.extend(rest);
+    let provider = Arc::new(Scripted::new(script));
+    let mut config = config(project.path(), SendMode::Direct);
+    config.chain.team = true;
+    config.roles.developer.models = vec!["test/model".into()];
+    start(&paths, config, provider.clone()).await;
+    let (client, mut events) = Client::connect(&paths.socket).await.unwrap();
+    let id = session_id(&client.request(RequestBody::NewSession { cwd: project.path().to_path_buf(), mode: None }).await.unwrap());
+    client.request(RequestBody::Attach { session: id.clone(), after_seq: 0 }).await.unwrap();
+    client.request(RequestBody::Send { session: id.clone(), text: "paint the wall".into(), go: None, attachments: vec![] }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.request(RequestBody::Send { session: id.clone(), text: message.into(), go: None, attachments: vec![] }).await.unwrap();
+    (until_turn_end(&mut events).await, provider)
+}
+
+fn last_user(request: &serge_code_core::provider::ChatRequest) -> String {
+    request.messages.iter().rev().find_map(|m| match m { Message::User { content, .. } => Some(content.clone()), _ => None }).unwrap_or_default()
+}
+
+fn last_tool(request: &serge_code_core::provider::ChatRequest) -> String {
+    request.messages.iter().rev().find_map(|m| match m { Message::Tool { content, .. } => Some(content.clone()), _ => None }).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_asked_while_the_developers_work_is_answered_at_once() {
+    let rest = vec![say("Painted."), call("submit_review", r#"{"approved":true,"remarks":[]}"#), say("The wall is painted.")];
+    let (seen, provider) = written_to_during_a_delegation("sleep 1", "where are you?", say("The developer is painting the wall."), rest).await;
+    let at = |wanted: &str| seen.iter().position(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text == wanted)).unwrap_or_else(|| panic!("{wanted} was not said"));
+    // Answered while the work ran, which then went on to its end.
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Interjected { text, .. } if text == "where are you?")));
+    assert!(at("The developer is painting the wall.") < at("The wall is painted."));
+    assert!(matches!(&seen.last().unwrap().1, EventKind::TurnEnded { reason: EndReason::Done, by_role, .. } if by_role.iter().any(|role| role.role == "lead" && role.usage.requests == 3)));
+    let requests = provider.requests.lock().unwrap();
+    // The stand-in read the request, the work in progress and the message; it can answer, pass on, interrupt or put aside.
+    let asked = last_user(&requests[2]);
+    assert!(asked.starts_with("paint the wall") && asked.contains("The work in progress:") && asked.contains("Paint the wall.") && asked.ends_with("The user's message:\nwhere are you?"), "{asked}");
+    let names: Vec<&str> = requests[2].tools.iter().map(|tool| tool.name).collect();
+    assert!(["tell_developers", "interrupt", "later", "ask_user", "read_file"].iter().all(|name| names.contains(name)) && !names.contains(&"run_command") && !names.contains(&"delegate"), "{names:?}");
+    // The conversation of the lead does not hold the aside.
+    assert!(!last_tool(&requests[5]).contains("where are you"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_precision_is_passed_on_to_the_developers_at_work() {
+    let rest = vec![say("Painted blue."), call("submit_review", r#"{"approved":true,"remarks":[]}"#), say("The wall is blue.")];
+    let (seen, provider) = written_to_during_a_delegation("sleep 1", "blue, please", call("tell_developers", r#"{"message":"The wall must be blue."}"#), rest).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Notice { text } if text == "passed on to the developers: The wall must be blue.")));
+    let requests = provider.requests.lock().unwrap();
+    // The developer reads it after its command; the lead learns it with the report.
+    assert_eq!(last_user(&requests[3]), "[The user adds, while you work:\nThe wall must be blue.\n]");
+    assert!(last_tool(&requests[5]).contains("the user wrote: blue, please — passed on as: The wall must be blue."), "{}", last_tool(&requests[5]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_makes_the_work_wrong_interrupts_it() {
+    let (seen, provider) = written_to_during_a_delegation("sleep 20", "stop, it is the ceiling", call("interrupt", r#"{"why":"the ceiling, not the wall"}"#), vec![say("I plan the ceiling instead.")]).await;
+    // The developers stop, nobody reviews, and the lead goes on with the message.
+    assert!(!seen.iter().any(|(_, kind)| matches!(kind, EventKind::Review { .. })));
+    assert!(matches!(&seen.last().unwrap().1, EventKind::TurnEnded { reason: EndReason::Done, .. }));
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::AssistantText { text } if text == "I plan the ceiling instead.")));
+    let requests = provider.requests.lock().unwrap();
+    let told = last_tool(&requests[3]);
+    assert!(told.starts_with("This delegation was interrupted") && told.contains("The user wrote: stop, it is the ceiling") && told.contains("the ceiling, not the wall"), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_put_aside_starts_the_next_turn() {
+    let rest = vec![say("Painted."), call("submit_review", r#"{"approved":true,"remarks":[]}"#), say("The wall is painted."), say("Now the door.")];
+    let (seen, provider) = written_to_during_a_delegation("sleep 1", "then the door", call("later", "{}"), rest).await;
+    assert!(seen.iter().any(|(_, kind)| matches!(kind, EventKind::Queued { text, .. } if text == "then the door")));
+    // The next turn starts by itself on it.
+    for _ in 0..100 {
+        if provider.requests.lock().unwrap().len() == 7 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    assert_eq!(last_user(&requests[6]), "then the door");
 }
 
 #[tokio::test(flavor = "multi_thread")]

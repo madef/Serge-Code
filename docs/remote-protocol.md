@@ -389,6 +389,30 @@ a role, for the session, the project or everything. That is the whole path
 from "no key" to "this session runs on that model", and all of it is open
 to a paired device.
 
+### Writing during the work
+
+A `send` that starts the work (`go` true, or absent with the console in
+direct mode), made while a turn is running and without attachments, does
+not wait for the end of the turn. The session emits `interjected` instead
+of `queued`, and the message goes to the model that talks to the user:
+
+- When that model has the hand (a single model, or the lead between two
+  delegations), it reads the message at its next step, and answers, adapts
+  or asks.
+- When the lead waits for its developers, a stand-in of the lead (same
+  model, the conversation as it was, the record of the work in progress)
+  reads it, while the team goes on. It does one of four things: it answers
+  (`assistant_text`); it passes a precision on to the developers, who read
+  it at their next step (a `notice` says so); it interrupts the delegation,
+  and the lead takes the hand back with the message; or it keeps the
+  message for after the work, which is then `queued` and starts the next
+  turn. Before a large change it asks the user, by an ordinary question,
+  whether to take it now or after.
+
+A message with attachments, a `send` with `go` false, and a message sent
+while a report or `/test` runs are queued as before. What the stand-in
+costs is counted in the `turn_ended` of the turn, under `lead`.
+
 ### Connectors
 
 A connector is an MCP server (Streamable HTTP) whose tools are offered to
@@ -513,6 +537,7 @@ rebuilds the whole display, which is how several screens show the same thing.
 | `tool_result` | `call_id`, `ok`, `summary`, `tests`? | `tests`: the count of tests the command printed, when it printed one. See Progress of a command |
 | `delegated` | `tasks`, `checks`?, `criteria`?, `steps`?, `step`? | The lead hands the work out. Each task: `title`, `brief` (what the developer is asked, word for word), `files`?, `model`, `effort`?, `skills`?. `steps`: the delegations the lead foresees for the whole request, this one included, a few words each; `step`: which of them this one is, from 1. Both are absent when the lead gave no plan |
 | `changes` | `stat` | The files a delegation changed, as `git diff --stat` lists them |
+| `interjected` | `id`, `text` | A message the user sent while the work was running: it did not wait in the queue, it went to the model at once. See Writing during the work |
 | `stage` | `role`, `title`, `model`, `effort`?, `step`?, `steps`?, `task`?, `tasks`?, `round`?, `rounds`? | A member of the team starts: `developer`, `reviewer`, `integrator`, `reporter`. Where it stands, each field only when it means something: `step` of `steps` in the lead's plan; `task` of `tasks` in the delegation (a developer); `round`, for a reviewer which reading of this work, for a developer sent back to it which correction (its `title` is then `fix N`), and `rounds`, how many readings there can be at most. A screen can show "step 2/4 · reading 2/3" and count the readings refused |
 | `report` | `text`, `model`, `exchanges` | The report a reporter wrote, complete, in Markdown: see Reports |
 | `agent_text` | `role`, `text` | Text of a team member other than the lead: detail |

@@ -7,7 +7,7 @@ use crate::agent::{answer_handoff, run_turn, Sink, Turn};
 use crate::catalog;
 use crate::config::Config;
 use crate::prompt;
-use crate::protocol::{Brief, EndReason, EventKind, RoleUsage, Usage};
+use crate::protocol::{Brief, EndReason, EventKind, Place, RoleUsage, Usage};
 use crate::provider::{Message, Providers, ToolSpec};
 use crate::skills;
 use crate::tools::{self, clip, Access, ToolContext};
@@ -83,6 +83,24 @@ struct Plan {
     reviewer_effort: Option<String>,
     #[serde(default)]
     integrator_effort: Option<String>,
+    /// The delegations the lead foresees for the whole request, and which
+    /// of them this one is: told to the user, who then knows how far it is.
+    #[serde(default)]
+    steps: Vec<String>,
+    #[serde(default)]
+    step: Option<u32>,
+}
+
+impl Plan {
+    /// Where this delegation stands in the lead's plan, when it said so
+    /// and the number fits the list.
+    fn place(&self) -> Place {
+        let steps = self.steps.len() as u32;
+        match self.step {
+            Some(step) if steps > 1 && (1..=steps).contains(&step) => Place { step: Some(step), steps: Some(steps), ..Place::default() },
+            _ => Place::default(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +138,8 @@ fn delegate_spec(config: &Config, skill_names: &[&str]) -> ToolSpec {
         "parallel": {"type": "boolean", "description": "True only when no task needs what another one writes: the tasks are then done at the same time, each on the files it names, which must all differ. Never true when a task builds, tests, commits or delivers the work of another: it would run before that work exists. Default false."},
         "checks": {"type": "array", "items": {"type": "string"}, "description": "Shell commands that prove the result, run from the working directory"},
         "criteria": {"type": "array", "items": {"type": "string"}, "description": "What must be true at the end"},
+        "steps": {"type": "array", "items": {"type": "string"}, "description": "When the request needs several calls to delegate one after the other: a few words for each of them, this one included, in order. The user is shown this list and where the work is in it. Give it again at each call, changed if the plan changed. Leave it out when one call does the whole request."},
+        "step": {"type": "integer", "description": "Which entry of steps this call is, from 1"},
         "pages": {"type": "array", "items": {"type": "string"}, "description": "When the project has pages Serge Code photographs: the ones this work can alter, written exactly as the project's preview lists them. Only those are photographed again and looked at; the others are kept as they were. Give an empty list when no page can change (a document, a script, a file no page uses). Leave it out when any page may change, for instance after a change to a shared stylesheet that is not confined to one place."},
         "widths": {"type": "array", "items": {"type": "integer"}, "description": "The window widths this work can alter, among those of the preview: for instance only the narrowest for a change inside a mobile media query. Leave it out when any width may change."}
     });
@@ -503,7 +523,8 @@ impl Delegation<'_> {
     }
 
     /// Asks the reviewer. `None`: no verdict could be had.
-    async fn review(&mut self, plan: &Plan, stat: &str, diff: &str, state: &str, checks: &[CheckResult], earlier: &[String]) -> Option<Verdict> {
+    #[allow(clippy::too_many_arguments)]
+    async fn review(&mut self, plan: &Plan, stat: &str, diff: &str, state: &str, checks: &[CheckResult], earlier: &[String], at: Place) -> Option<Verdict> {
         let role = self.chain.config.roles.reviewer_role();
         let (provider, model) = match self.chain.providers.resolve(&role.model) {
             Ok(resolved) => resolved,
@@ -513,7 +534,7 @@ impl Delegation<'_> {
             }
         };
         let effort = crate::config::effort_picked(plan.reviewer_effort.as_deref(), &role, &self.chain.config.roles.member("reviewer").1).map(|e| catalog::fit_effort(&role.model, &e));
-        self.sink.event(EventKind::Stage { role: "reviewer".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
+        self.sink.event(EventKind::Stage { role: "reviewer".into(), title: String::new(), model: role.model.clone(), effort: effort.clone(), at });
         let cwd = &self.chain.tools.cwd;
         let mut input = format!("The user's request, which the lead may carry out in several steps:\n{}\n\nThe lead's plan for this step, the work you judge:\n", self.request);
         for (index, task) in plan.tasks.iter().enumerate() {
@@ -603,7 +624,7 @@ impl Delegation<'_> {
             return told;
         }
         let effort = crate::config::effort_picked(plan.integrator_effort.as_deref(), &role, &config.roles.member("integrator").1).map(|e| catalog::fit_effort(&role.model, &e));
-        self.sink.event(EventKind::Stage { role: "integrator".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
+        self.sink.event(EventKind::Stage { role: "integrator".into(), title: String::new(), model: role.model.clone(), effort: effort.clone(), at: Default::default() });
         let mut tools = ToolContext { access: Access::Read, asker: None, asks: false, sees: true, ..self.chain.tools.clone() };
         tools.readable.push(session_dir.join("captures"));
         let turn = Turn {
@@ -671,6 +692,7 @@ impl Delegation<'_> {
         let listing = skills::listing(&self.chain.tools.skills);
         let base = snapshot(&cwd).await;
         let total = plan.tasks.len();
+        let place = plan.place();
         let outline: Vec<String> = plan.tasks.iter().enumerate().map(|(i, t)| format!("{}. {}", i + 1, t.title)).collect();
 
         let mut workers: Vec<Worker> = Vec::new();
@@ -698,6 +720,8 @@ impl Delegation<'_> {
                 .collect(),
             checks: plan.checks.clone(),
             criteria: plan.criteria.clone(),
+            steps: if place.step.is_some() { plan.steps.clone() } else { Vec::new() },
+            step: place.step,
         });
         for (index, task) in plan.tasks.iter().enumerate() {
             let (model, effort) = given[index].clone();
@@ -732,12 +756,13 @@ impl Delegation<'_> {
             }
             let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots, &listing) }, Message::user(brief)];
             let mut worker = Worker { turn, history, model: model.clone(), report: String::new() };
+            let doing = Place { task: Some(index as u32 + 1), tasks: Some(total as u32), ..place.clone() };
             if together {
-                self.sink.event(EventKind::Stage { role: "developer".into(), title, model, effort });
+                self.sink.event(EventKind::Stage { role: "developer".into(), title, model, effort, at: doing.clone() });
                 workers.push(worker);
                 continue;
             }
-            self.sink.event(EventKind::Stage { role: "developer".into(), title, model, effort });
+            self.sink.event(EventKind::Stage { role: "developer".into(), title, model, effort, at: doing });
             self.work(&mut worker).await;
             workers.push(worker);
             if self.stopped() {
@@ -796,7 +821,7 @@ impl Delegation<'_> {
                     let reports: Vec<String> = workers.iter().map(|w| w.report.clone()).collect();
                     format!("[this folder is not a Git repository: no diff. Read the files the developers name in their reports.]\n{}", reports.join("\n\n"))
                 };
-                verdict = self.review(&plan, &stat, &shown, &state, &checks, &earlier).await;
+                verdict = self.review(&plan, &stat, &shown, &state, &checks, &earlier, Place { round: Some(round), rounds: Some(rounds), ..place.clone() }).await;
                 if self.stopped() {
                     return "Stopped by the user.".into();
                 }
@@ -820,7 +845,7 @@ impl Delegation<'_> {
             earlier = remarks;
             if workers.len() == 1 {
                 let mut worker = workers.remove(0);
-                self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: worker.model.clone(), effort: worker.turn.effort.clone() });
+                self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: worker.model.clone(), effort: worker.turn.effort.clone(), at: Place { round: Some(round), rounds: Some(rounds), ..place.clone() } });
                 worker.history.push(Message::user(fix));
                 self.work(&mut worker).await;
                 workers.push(worker);
@@ -832,7 +857,7 @@ impl Delegation<'_> {
                     Ok(turn) => turn,
                     Err(error) => return format!("Error: {error}"),
                 };
-                self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: model.clone(), effort });
+                self.sink.event(EventKind::Stage { role: "developer".into(), title: format!("fix {round}"), model: model.clone(), effort, at: Place { round: Some(round), rounds: Some(rounds), ..place.clone() } });
                 let brief = format!("Other developers did this work:\n{}\n\n{fix}\nThe changes so far:\n{}", outline.join("\n"), clip(&diff));
                 let history = vec![Message::System { content: prompt::developer_prompt(&cwd, &roots, &listing) }, Message::user(brief)];
                 let mut worker = Worker { turn, history, model, report: String::new() };
@@ -1030,7 +1055,7 @@ mod tests {
     #[tokio::test]
     async fn a_remark_and_a_failed_check_go_back_to_the_developer() {
         let dir = repo();
-        let plan = r#"{"tasks":[{"title":"Create the file","brief":"Write out.txt saying good."}],"checks":["test -f out.txt","grep -q good out.txt"],"criteria":["out.txt says good"]}"#;
+        let plan = r#"{"tasks":[{"title":"Create the file","brief":"Write out.txt saying good."}],"checks":["test -f out.txt","grep -q good out.txt"],"criteria":["out.txt says good"],"steps":["Create the file","Publish it"],"step":1}"#;
         let provider = Arc::new(Scripted::new(vec![
             call("l1", "delegate", plan),
             call("d1", "write_file", r#"{"path":"out.txt","content":"bad\n"}"#),
@@ -1057,9 +1082,22 @@ mod tests {
         let reviews: Vec<bool> = events.iter().filter_map(|e| match e { EventKind::Review { approved, .. } => Some(*approved), _ => None }).collect();
         assert_eq!(reviews, [false, true]);
         // What the lead asked is kept word for word, with who got it, and what the work changed.
-        assert!(events.iter().any(|e| matches!(e, EventKind::Delegated { tasks, checks, criteria } if tasks[0].brief == "Write out.txt saying good." && tasks[0].model == "test/dev" && checks.len() == 2 && criteria.len() == 1)));
+        assert!(events.iter().any(|e| matches!(e, EventKind::Delegated { tasks, checks, criteria, .. } if tasks[0].brief == "Write out.txt saying good." && tasks[0].model == "test/dev" && checks.len() == 2 && criteria.len() == 1)));
         assert!(events.iter().any(|e| matches!(e, EventKind::Changes { stat } if stat.contains("out.txt"))));
         assert!(events.iter().any(|e| matches!(e, EventKind::ToolCall { role: Some(role), name, .. } if role == "developer" && name == "write_file")));
+        // Each stage says where it stands: the step of the lead's plan, the task, the reading or the correction.
+        assert!(events.iter().any(|e| matches!(e, EventKind::Delegated { steps, step: Some(1), .. } if steps == &["Create the file", "Publish it"])));
+        let places: Vec<(String, Place)> = events.iter().filter_map(|e| match e { EventKind::Stage { role, at, .. } => Some((role.clone(), at.clone())), _ => None }).collect();
+        let at = |task: Option<u32>, round: Option<u32>| Place { step: Some(1), steps: Some(2), task, tasks: task, round, rounds: round.map(|_| 3) };
+        assert_eq!(
+            places,
+            [("developer".to_string(), at(Some(1), None)), ("reviewer".to_string(), at(None, Some(1))), ("developer".to_string(), at(None, Some(1))), ("reviewer".to_string(), at(None, Some(2)))]
+        );
+        // On the wire the place is flat, and absent when there is nothing to say.
+        let stage = serde_json::to_value(EventKind::Stage { role: "reviewer".into(), title: String::new(), model: "m".into(), effort: None, at: at(None, Some(2)) }).unwrap();
+        assert_eq!(stage, serde_json::json!({"kind": "stage", "role": "reviewer", "title": "", "model": "m", "step": 1, "steps": 2, "round": 2, "rounds": 3}));
+        let old: EventKind = serde_json::from_str(r#"{"kind":"stage","role":"developer","title":"fix 1","model":"m"}"#).unwrap();
+        assert!(matches!(old, EventKind::Stage { at, .. } if at == Place::default()));
         // Only the lead speaks to the user.
         let said: Vec<&String> = events.iter().filter_map(|e| match e { EventKind::AssistantText { text } => Some(text), _ => None }).collect();
         assert_eq!(said, ["Done: out.txt is there and says good."]);

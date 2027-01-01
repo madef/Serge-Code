@@ -377,19 +377,33 @@ impl Renderer {
                 }
             }
             EventKind::Unwatched { number } => out.push(self.dim(&format!("  ◷ watch {number} · {}", if self.lang == Lang::Fr { "abandonnée" } else { "given up" }))),
-            EventKind::Stage { role, title, model, effort } => {
+            EventKind::Stage { role, title, model, effort, at } => {
                 self.flush(&mut out);
                 let mut line = format!("◆ {} · {model}", self.role(role));
                 if let Some(effort) = effort {
                     line.push_str(&format!(" ({effort})"));
                 }
-                if !title.is_empty() {
+                // The place says a correction better than its title does.
+                if !title.is_empty() && !(at.round.is_some() && title.starts_with("fix ")) {
                     line.push_str(&format!(" · {title}"));
+                }
+                for part in place(self.lang, role, at) {
+                    line.push_str(&format!(" · {part}"));
                 }
                 out.push(self.dim(&line));
             }
-            EventKind::Delegated { tasks, .. } => {
+            EventKind::Delegated { tasks, steps, step, .. } => {
                 self.flush(&mut out);
+                // The lead's plan, with where the work is in it.
+                for (index, title) in steps.iter().enumerate() {
+                    let number = index as u32 + 1;
+                    let mark = match step {
+                        Some(step) if number < *step => "✓",
+                        Some(step) if number == *step => "▶",
+                        _ => " ",
+                    };
+                    out.push(self.dim(&format!("  {mark} {number}. {title}")));
+                }
                 // What the lead asks of each developer: the start of the brief, the whole is for /report.
                 for task in tasks {
                     let brief: String = task.brief.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -512,6 +526,26 @@ impl Renderer {
     }
 }
 
+/// Where a stage stands, in words: the step of the plan, the reading or
+/// the correction. The task is already in the title ("2/3 …").
+pub fn place(lang: Lang, role: &str, at: &serge_code_core::protocol::Place) -> Vec<String> {
+    let fr = lang == Lang::Fr;
+    let mut parts = Vec::new();
+    if let (Some(step), Some(steps)) = (at.step, at.steps) {
+        parts.push(format!("{} {step}/{steps}", if fr { "étape" } else { "step" }));
+    }
+    if let Some(round) = at.round {
+        let of = at.rounds.map(|rounds| format!("/{rounds}")).unwrap_or_default();
+        parts.push(match (role, fr) {
+            ("reviewer", true) => format!("relecture {round}{of}"),
+            ("reviewer", false) => format!("reading {round}{of}"),
+            (_, true) => format!("correction {round}"),
+            (_, false) => format!("fix {round}"),
+        });
+    }
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,10 +610,18 @@ mod tests {
     #[test]
     fn the_team_shows_as_quiet_stages() {
         let mut r = Renderer::new(Lang::Fr, false);
-        let stage = EventKind::Stage { role: "developer".into(), title: "1/2 Corriger le total".into(), model: "mistral/mistral-5-flash".into(), effort: Some("high".into()) };
+        let stage = EventKind::Stage { role: "developer".into(), title: "1/2 Corriger le total".into(), model: "mistral/mistral-5-flash".into(), effort: Some("high".into()), at: Default::default() };
         assert_eq!(r.handle(&event(1, stage)), ["◆ développeur · mistral/mistral-5-flash (high) · 1/2 Corriger le total"]);
         assert_eq!(r.handle(&event(2, EventKind::AgentText { role: "developer".into(), text: "\nChanged a.py.\nRan tests.".into() })), ["    Changed a.py."]);
         assert_eq!(r.handle(&event(3, EventKind::Check { command: "make test".into(), ok: false, summary: "exit 2".into(), tests: None })), ["  ✗ $ make test — exit 2"]);
+        // The plan of the lead, then where each stage stands in it.
+        let at = serge_code_core::protocol::Place { step: Some(2), steps: Some(3), round: Some(2), rounds: Some(3), ..Default::default() };
+        let handed = EventKind::Delegated { tasks: vec![], checks: vec![], criteria: vec![], steps: vec!["Modèle".into(), "Recherche".into(), "Affichage".into()], step: Some(2) };
+        assert_eq!(r.handle(&event(10, handed)), ["  ✓ 1. Modèle", "  ▶ 2. Recherche", "    3. Affichage"]);
+        let reading = EventKind::Stage { role: "reviewer".into(), title: String::new(), model: "m".into(), effort: None, at: at.clone() };
+        assert!(r.handle(&event(11, reading))[0].ends_with("· étape 2/3 · relecture 2/3"));
+        let fixing = EventKind::Stage { role: "developer".into(), title: "fix 2".into(), model: "m".into(), effort: None, at };
+        assert!(r.handle(&event(12, fixing))[0].ends_with("· m · étape 2/3 · correction 2"));
         let review = r.handle(&event(4, EventKind::Review { approved: false, remarks: vec!["a.py: off by one".into()], suggestions: vec![] }));
         assert_eq!(review, ["  ✗ relecture : à reprendre", "    - a.py: off by one"]);
         assert_eq!(r.handle(&event(5, EventKind::Review { approved: true, remarks: vec![], suggestions: vec!["a.py: a test of the empty list would help".into()] })), ["  ✓ relecture : accord", "    ~ a.py: a test of the empty list would help"]);

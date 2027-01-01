@@ -340,6 +340,29 @@ pub struct Event {
     pub kind: EventKind,
 }
 
+/// Where the work of a member of the team stands. Every field is there only
+/// when it means something: a screen shows what it is given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// Which delegation of the lead's plan, from 1, and of how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    /// Which task of the delegation, from 1, and of how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<u32>,
+    /// For a reviewer: which reading of this work, from 1. For a developer
+    /// sent back to it: which correction, from 1. `rounds`: how many
+    /// readings there can be at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
@@ -409,11 +432,20 @@ pub enum EventKind {
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// Where this work stands in the whole: see [`Place`].
+        #[serde(default, flatten)]
+        at: Place,
     },
     /// The lead hands the work out: what it asks of each developer, word
     /// for word, the checks it wants run and what must be true at the end.
     Delegated {
         tasks: Vec<Brief>,
+        /// The delegations the lead foresees for the whole request, this one
+        /// included, when it said so; and which of them this one is, from 1.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<u32>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checks: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

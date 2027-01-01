@@ -231,11 +231,11 @@ fn tell(number: usize, of: usize, exchange: &Exchange, all: &[Event], legacy: &m
                     calls.failed.push(format!("{} → {summary}", names.get(call_id).cloned().unwrap_or_default()));
                 }
             }
-            EventKind::Delegated { tasks, checks, criteria } => {
+            EventKind::Delegated { tasks, checks, criteria, .. } => {
                 actor = main.to_string();
                 out.push_str(&format!("{at}lead hands the work to {} developer(s):\n{}", tasks.len(), delegation(tasks, checks, criteria, detail)));
             }
-            EventKind::Stage { role, title, model, effort } => {
+            EventKind::Stage { role, title, model, effort, .. } => {
                 // Before delegations were recorded: found in the lead's conversation, by the title of the task.
                 if !recorded && role == "developer" {
                     let bare = title.split_once(' ').filter(|(count, _)| count.contains('/')).map(|(_, rest)| rest).unwrap_or(title);
@@ -371,13 +371,15 @@ mod tests {
                 tasks: vec![Brief { title: "Restyle".into(), brief: "Change the colours of index.html only.".into(), files: vec!["index.html".into()], model: "a/small".into(), effort: Some("high".into()), skills: vec![] }],
                 checks: vec!["test -f index.html".into()],
                 criteria: vec!["The page is elegant".into()],
+                steps: vec![],
+                step: None,
             },
-            EventKind::Stage { role: "developer".into(), title: "Restyle".into(), model: "a/small".into(), effort: Some("high".into()) },
+            EventKind::Stage { role: "developer".into(), title: "Restyle".into(), model: "a/small".into(), effort: Some("high".into()), at: Default::default() },
             EventKind::ToolCall { call_id: "c2".into(), name: "edit_file".into(), summary: "edit index.html".into(), role: Some("developer".into()) },
             EventKind::ToolResult { call_id: "c2".into(), ok: false, summary: "old_string not found".into(), tests: None },
             EventKind::AgentText { role: "developer".into(), text: "Colours changed.".into() },
             EventKind::Check { command: "test -f index.html".into(), ok: true, summary: String::new(), tests: None },
-            EventKind::Stage { role: "reviewer".into(), title: String::new(), model: "a/small".into(), effort: None },
+            EventKind::Stage { role: "reviewer".into(), title: String::new(), model: "a/small".into(), effort: None, at: Default::default() },
             EventKind::Review { approved: false, remarks: vec!["index.html: the title is cut".into()], suggestions: vec![] },
             EventKind::Changes { stat: " index.html | 4 ++--\n".into() },
             EventKind::ToolCall { call_id: "c3".into(), name: "read_file".into(), summary: "read index.html".into(), role: None },
@@ -427,7 +429,7 @@ mod tests {
         ];
         kinds.extend([
             EventKind::TurnStarted { messages: vec![], model: "a/big".into(), mode: Mode::Auto },
-            EventKind::Stage { role: "reporter".into(), title: String::new(), model: "a/big".into(), effort: None },
+            EventKind::Stage { role: "reporter".into(), title: String::new(), model: "a/big".into(), effort: None, at: Default::default() },
             EventKind::Report { text: "an earlier report".into(), model: "a/big".into(), exchanges: 1 },
             ended(0.3),
         ]);
@@ -462,9 +464,9 @@ mod tests {
         let events = journal(vec![
             EventKind::Queued { id: 1, text: "Fix it".into(), attachments: vec![] },
             EventKind::TurnStarted { messages: vec![1], model: "a/big".into(), mode: Mode::Auto },
-            EventKind::Stage { role: "developer".into(), title: "1/2 Fix the total".into(), model: "a/small".into(), effort: None },
+            EventKind::Stage { role: "developer".into(), title: "1/2 Fix the total".into(), model: "a/small".into(), effort: None, at: Default::default() },
             EventKind::ToolCall { call_id: "c".into(), name: "edit_file".into(), summary: "edit a.py".into(), role: None },
-            EventKind::Stage { role: "developer".into(), title: "2/2 Test it".into(), model: "a/small".into(), effort: None },
+            EventKind::Stage { role: "developer".into(), title: "2/2 Test it".into(), model: "a/small".into(), effort: None, at: Default::default() },
             ended(0.1),
         ]);
         let plan = r#"{"tasks":[{"title":"Fix the total","brief":"Sum the lines in a.py."},{"title":"Test it","brief":"Add a test."}],"criteria":["the total is right"]}"#;

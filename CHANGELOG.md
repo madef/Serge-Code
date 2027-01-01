@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.17.0 (2027-01-01)
+
+- The work says where it stands. A `stage` event carries its place: the
+  step of the lead's plan (`step`/`steps`), the task of the delegation
+  (`task`/`tasks`), and for a reviewer which reading this is, for a
+  developer sent back which correction (`round`/`rounds`). The console
+  shows "step 2/4 · reading 2/3".
+- The lead can say its plan: `delegate` takes `steps`, the delegations it
+  foresees for the whole request, and `step`, which one this is. The
+  `delegated` event carries them, and the console shows the list with what
+  is done and what is being done.
+
 ## 0.16.1 (2027-01-01)
 
 - The tasks of a delegation are done one after the other, in the order the

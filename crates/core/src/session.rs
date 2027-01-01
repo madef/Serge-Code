@@ -774,7 +774,7 @@ impl Session {
             let effort = role.effort.as_deref().map(|e| catalog::fit_effort(&role.model, e));
             let mode = inner.mode;
             self.emit_locked(&mut inner, EventKind::TurnStarted { messages: Vec::new(), model: role.model.clone(), mode });
-            self.emit_locked(&mut inner, EventKind::Stage { role: "reporter".into(), title: String::new(), model: role.model.clone(), effort: effort.clone() });
+            self.emit_locked(&mut inner, EventKind::Stage { role: "reporter".into(), title: String::new(), model: role.model.clone(), effort: effort.clone(), at: Default::default() });
             let cancel = CancellationToken::new();
             inner.running = Some(cancel.clone());
             let turn = Turn { provider, model, bills: ("reporter", role.model.clone()), effort, tools, max_steps: config.chain.max_steps, cancel, compaction: None, start_tokens: 0, handoff_tools: Vec::new() };

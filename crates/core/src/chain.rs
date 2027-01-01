@@ -524,7 +524,7 @@ impl Delegation<'_> {
 
     /// Asks the reviewer. `None`: no verdict could be had.
     #[allow(clippy::too_many_arguments)]
-    async fn review(&mut self, plan: &Plan, stat: &str, diff: &str, state: &str, checks: &[CheckResult], earlier: &[String], at: Place) -> Option<Verdict> {
+    async fn review(&mut self, plan: &Plan, stat: &str, diff: &str, state: &str, checks: &[CheckResult], earlier: &[String], since: Option<&str>, at: Place) -> Option<Verdict> {
         let role = self.chain.config.roles.reviewer_role();
         let (provider, model) = match self.chain.providers.resolve(&role.model) {
             Ok(resolved) => resolved,
@@ -551,6 +551,14 @@ impl Delegation<'_> {
         }
         if !earlier.is_empty() {
             input.push_str(&format!("\nRemarks of the previous review; make sure they were dealt with:\n{}\n", bullet(earlier)));
+        }
+        // A second reading begins with what the correction changed: a remark
+        // left as it was is seen at once, without reading the whole again.
+        if let Some(since) = since.filter(|since| !since.trim().is_empty()) {
+            input.push_str(&format!(
+                "\nThis work was read before, and sent back with the remarks above. What the developer changed since that reading:\n{}\n\nBegin with these changes. If a remark is not dealt with, or if these changes are wrong, submit your verdict at once, without reading further. Otherwise go over the rest of the diff below, which that reading found acceptable apart from its remarks: look for what the new changes may have broken in it, not for what was already judged.\n",
+                clip(since)
+            ));
         }
         if !state.is_empty() {
             input.push_str(&format!("\nState of the repository, read by Serge Code just now (you need not check it, and cannot):\n{state}"));
@@ -793,6 +801,9 @@ impl Delegation<'_> {
         let mut earlier: Vec<String> = Vec::new();
         // The diff of the previous round, to see whether a fix changed anything.
         let mut reviewed: Option<String> = None;
+        // The files as the reviewer last read them: the next reading is
+        // shown what changed since.
+        let mut read: Option<Snapshot> = None;
         loop {
             round += 1;
             (stat, diff) = match &base {
@@ -821,7 +832,12 @@ impl Delegation<'_> {
                     let reports: Vec<String> = workers.iter().map(|w| w.report.clone()).collect();
                     format!("[this folder is not a Git repository: no diff. Read the files the developers name in their reports.]\n{}", reports.join("\n\n"))
                 };
-                verdict = self.review(&plan, &stat, &shown, &state, &checks, &earlier, Place { round: Some(round), rounds: Some(rounds), ..place.clone() }).await;
+                let since = match &read {
+                    Some(read) => Some(changes(&cwd, read).await.1),
+                    None => None,
+                };
+                read = if base.is_some() { snapshot(&cwd).await } else { None };
+                verdict = self.review(&plan, &stat, &shown, &state, &checks, &earlier, since.as_deref(), Place { round: Some(round), rounds: Some(rounds), ..place.clone() }).await;
                 if self.stopped() {
                     return "Stopped by the user.".into();
                 }
@@ -1108,6 +1124,18 @@ mod tests {
         assert!(names(0).contains(&"delegate") && names(0).contains(&"run_command") && !names(0).contains(&"edit_file"));
         assert!(names(1).contains(&"edit_file") && !names(1).contains(&"delegate"));
         assert!(names(3).contains(&"submit_review") && !names(3).contains(&"run_command"));
+        // The second reading is shown first what the correction changed since the first.
+        let asked = |i: usize| match requests[i].messages.last() {
+            Some(Message::User { content, .. }) => content.clone(),
+            _ => String::new(),
+        };
+        assert!(!asked(3).contains("since that reading"));
+        let second = asked(6);
+        let since = second.split("since that reading:").nth(1).expect("the second reading is told what changed").split("Begin with these changes").next().unwrap().to_string();
+        assert!(since.contains("-bad") && since.contains("+good") && !since.contains("new file"), "{since}");
+        assert!(second.contains("submit your verdict at once"));
+        // The whole diff still follows, for what the correction may have broken.
+        assert!(second.split("The diff:").nth(1).unwrap().contains("new file"));
         // The reviewer sees the request, the new file and the failed check.
         let Message::User { content: review_input, .. } = &requests[3].messages[1] else { panic!("no review input") };
         assert!(review_input.contains("Create out.txt saying good") && review_input.contains("out.txt") && review_input.contains("+bad") && review_input.contains("FAILED"));

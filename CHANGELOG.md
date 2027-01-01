@@ -11,6 +11,10 @@
   foresees for the whole request, and `step`, which one this is. The
   `delegated` event carries them, and the console shows the list with what
   is done and what is being done.
+- A second reading begins with the correction. The reviewer is shown what
+  the developer changed since the reading before, is told to give its
+  verdict at once if a remark was not dealt with, and only then goes over
+  the rest, for what the correction may have broken.
 
 ## 0.16.1 (2027-01-01)
 

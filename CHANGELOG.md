@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.0 (2027-01-01)
+
+- Notes: a model that works (a developer, the lead, a model alone) has a
+  `note` tool to write down what it must not have to find out twice: where
+  the things it changes are, what it measured, what failed. When its
+  conversation is replaced by a summary, its notes come back word for word,
+  and it is told to work from them instead of reading everything again.
+
 ## 0.9.1 (2027-01-01)
 
 - A model the catalogue does not know (every model of OpenRouter, those of a

@@ -74,7 +74,7 @@ pub fn estimate_tokens(history: &[Message]) -> u64 {
 /// Nothing else is carried over: it is the shape providers recommend, and the
 /// only one that never replays a message out of the context it was written in.
 /// Returns what the summary cost, and whether the conversation was replaced.
-async fn compact(compaction: &Compaction, history: &mut Vec<Message>, tokens: u64, sink: &dyn Sink, cancel: &CancellationToken) -> (Usage, bool) {
+async fn compact(compaction: &Compaction, history: &mut Vec<Message>, tokens: u64, notes: &[String], sink: &dyn Sink, cancel: &CancellationToken) -> (Usage, bool) {
     // A message of the user that is still waiting for its answer is not
     // summarized away: it comes back whole after the summary.
     let waiting = match history.last() {
@@ -112,7 +112,15 @@ async fn compact(compaction: &Compaction, history: &mut Vec<Message>, tokens: u6
     let system = history.first().filter(|m| matches!(m, Message::System { .. })).cloned();
     history.clear();
     history.extend(system);
-    let recap = format!("This session continues from an earlier conversation that was too long to keep. Here is its summary.\n\n<summary>\n{summary}\n</summary>");
+    let mut recap = format!("This session continues from an earlier conversation that was too long to keep. Here is its summary.\n\n<summary>\n{summary}\n</summary>");
+    // What the model wrote down for itself comes back as it wrote it: a
+    // summary rounds off exactly what a note is there to keep.
+    if !notes.is_empty() {
+        recap.push_str("\n\nYour own notes, word for word. Trust them and work from them: do not read again what they already tell you.\n");
+        for note in notes {
+            recap.push_str(&format!("- {note}\n"));
+        }
+    }
     history.push(match waiting {
         Some(Message::User { content, attachments }) => Message::User { content: format!("{recap}\n\nThe user's new message, to answer now:\n\n{content}"), attachments },
         _ => Message::user(format!("{recap}\n\nGo on from where things stand, without asking the user to repeat anything.")),
@@ -167,7 +175,8 @@ pub async fn run_turn(turn: &Turn, history: &mut Vec<Message>, sink: &dyn Sink) 
             // Never in the middle of a tool round: here every call has its result.
             // And only when there is a real conversation to summarize, not a long system prompt alone.
             if size > compaction.limit && history.len() > 2 && estimate_tokens(&history[1..]) > compaction.limit / 4 {
-                let (summary, replaced) = compact(compaction, history, size, sink, &turn.cancel).await;
+                let notes = turn.tools.notes.lock().unwrap().clone();
+                let (summary, replaced) = compact(compaction, history, size, &notes, sink, &turn.cancel).await;
                 spent(sink, "summary", &compaction.reference, &summary);
                 summary_usage.add(&summary);
                 if replaced {
@@ -394,6 +403,22 @@ pub(crate) mod tests {
         assert_eq!(sent[0].messages.len(), 2);
         assert!(matches!(&sent[0].messages[1], Message::User { content, .. } if content.contains("The user wants X. Step 1 is done.") && content.ends_with("and now step 2")));
         assert_eq!(history.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_notes_of_a_model_come_back_word_for_word_after_a_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let summarizer = Arc::new(Scripted::new(vec![say("<summary>Labels are being moved.</summary>")]));
+        let worker = Arc::new(Scripted::new(vec![call("c1", "note", "{\"text\":\"styles.css:2296-2318 holds the mobile labels\"}"), say(&"z".repeat(400)), say("Done.")]));
+        let mut turn = turn(dir.path(), worker.clone(), 5);
+        let mut history = vec![Message::System { content: "system".into() }, Message::user("x".repeat(400))];
+        let sink = Recorder::default();
+        run_turn(&turn, &mut history, &sink).await;
+        turn.compaction = Some(Compaction { provider: summarizer, model: "s".into(), reference: "test/s".into(), limit: 50 });
+        history.push(Message::user("go on"));
+        run_turn(&turn, &mut history, &sink).await;
+        let sent = worker.requests.lock().unwrap();
+        assert!(matches!(&sent.last().unwrap().messages[1], Message::User { content, .. } if content.contains("Labels are being moved.") && content.contains("- styles.css:2296-2318 holds the mobile labels")));
     }
 
     #[tokio::test]

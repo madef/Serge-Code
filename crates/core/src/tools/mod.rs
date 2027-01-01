@@ -47,6 +47,9 @@ pub struct ToolContext {
     pub waker: Option<Arc<dyn Waker>>,
     /// Told how far a running command is, when its output counts.
     pub tell: Option<Tell>,
+    /// What the model wrote down for itself with the `note` tool: given back
+    /// word for word when its conversation is replaced by a summary.
+    pub notes: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// Where the progress of a running command goes: the command, its count,
@@ -367,6 +370,13 @@ pub fn specs(ctx: &ToolContext) -> Vec<ToolSpec> {
             }, "required": ["text", "scope"]}),
         });
     }
+    if access != Access::Read {
+        specs.push(ToolSpec {
+            name: "note",
+            description: "Write down, for yourself, something you must not have to find out twice during this task: where the things you change are (file and lines), a measure you took, what you tried and why it failed, what is left to do. Your notes are given back to you word for word when the conversation gets long and is replaced by a summary, so that you go on without reading everything again. One fact per note, short and exact.",
+            parameters: json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
+        });
+    }
     if access != Access::Read && ctx.watch.is_some() {
         specs.push(ToolSpec {
             name: "set_preview",
@@ -427,6 +437,7 @@ pub fn call_summary(ctx: &ToolContext, name: &str, arguments: &str) -> String {
         "remember" => format!("remember: {}", first_line(args["text"].as_str().unwrap_or(""), 80)),
         "set_preview" => format!("preview: {}", first_line(args["serve"].as_str().or(args["url"].as_str()).unwrap_or(""), 80)),
         "watch" => format!("watch: {}", first_line(args["reason"].as_str().unwrap_or(""), 100)),
+        "note" => format!("note: {}", first_line(args["text"].as_str().unwrap_or(""), 100)),
         other => other.to_string(),
     }
 }
@@ -482,6 +493,17 @@ async fn run_tool(ctx: &ToolContext, name: &str, arguments: &str, cancel: &Cance
     }
     if name == "set_preview" {
         return set_preview(ctx, &args, cancel).await;
+    }
+    if name == "note" {
+        let Some(text) = text_arg(&args, &["text"]).map(str::trim).filter(|text| !text.is_empty()) else {
+            return ToolOutput::error("missing \"text\"");
+        };
+        if ctx.access == Access::Read {
+            return ToolOutput::error("notes are not available to you here.");
+        }
+        let mut notes = ctx.notes.lock().unwrap();
+        notes.push(text.to_string());
+        return ToolOutput::ok(format!("Noted ({} so far).", notes.len()), "noted");
     }
     if name == "watch" {
         let (Some(waker), Some(reason)) = (&ctx.waker, text_arg(&args, &["reason"])) else {
@@ -596,7 +618,7 @@ fn folder_to_ask(path: &Path) -> PathBuf {
 impl ToolContext {
     /// A context with nothing but a folder: the starting point of every other.
     pub fn new(cwd: PathBuf, roots: Vec<PathBuf>, access: Access) -> Self {
-        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default(), watch: None, waker: None, tell: None }
+        Self { cwd, roots, denied: Vec::new(), access, readable: Vec::new(), skills: Arc::default(), granted: Arc::default(), asker: None, sees: false, asks: false, memory_dir: None, sandbox: None, frozen: Arc::default(), watch: None, waker: None, tell: None, notes: Arc::default() }
     }
 }
 
@@ -708,12 +730,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = test_context(dir.path());
         let names = |ctx: &ToolContext| specs(ctx).iter().map(|s| s.name).collect::<Vec<_>>();
-        assert_eq!(names(&ctx).len(), 7);
+        assert_eq!(names(&ctx).len(), 8);
         ctx.access = Access::of(Mode::Plan);
         assert_eq!(names(&ctx), ["read_file", "list_dir", "glob", "grep"]);
         // The lead may run commands but has no tool to write files.
         ctx.access = Access::ReadAndRun;
-        assert_eq!(names(&ctx), ["read_file", "list_dir", "glob", "grep", "run_command"]);
+        assert_eq!(names(&ctx), ["read_file", "list_dir", "glob", "grep", "note", "run_command"]);
     }
 
     #[tokio::test]

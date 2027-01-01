@@ -277,7 +277,7 @@ impl Delegation<'_> {
             model: name,
             bills: ("developer", model.to_string()),
             effort,
-            tools: ToolContext { access: Access::Full, asks: false, sees: catalog::lookup(model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
+            tools: ToolContext { access: Access::Full, asks: false, notes: Default::default(), sees: catalog::lookup(model).map(|m| m.images).unwrap_or(true), ..self.chain.tools.clone() },
             max_steps: self.chain.config.chain.max_steps,
             cancel: self.chain.cancel.clone(),
             compaction: crate::session::Session::compaction(&self.chain.config, &self.chain.providers, model),
